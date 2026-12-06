@@ -7,9 +7,9 @@ versions may break the API.
 
 ## Unreleased
 
-- Dependencies: every module requires agenttool v0.0.31, up from
+- Dependencies: every module requires agenttool v0.0.32, up from
   v0.0.30, and openresponses v0.0.22, up from v0.0.20; `session`
-  requires agentsession v0.0.42, up from v0.0.38.
+  requires agentsession v0.0.43, up from v0.0.38.
 
 ## v0.0.44 - 2026-11-27
 

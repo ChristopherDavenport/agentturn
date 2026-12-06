@@ -3,8 +3,8 @@ module github.com/ChristopherDavenport/agentturn/session
 go 1.25.0
 
 require (
-	github.com/ChristopherDavenport/agentsession v0.0.42
-	github.com/ChristopherDavenport/agenttool v0.0.31
+	github.com/ChristopherDavenport/agentsession v0.0.43
+	github.com/ChristopherDavenport/agenttool v0.0.32
 	github.com/ChristopherDavenport/agentturn v0.0.44
 	github.com/ChristopherDavenport/openresponses v0.0.22
 )

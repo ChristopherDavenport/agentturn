@@ -1,6 +1,6 @@
-github.com/ChristopherDavenport/agentsession v0.0.42 h1:cTGj0SGW5FI2FYouDFt7cV9k4MYd6c7R3zI/jmf7n8U=
-github.com/ChristopherDavenport/agentsession v0.0.42/go.mod h1:p1YUil1k6AlU0R5d8TogaYBuHQRNRSD5gN4ALAX2TWY=
-github.com/ChristopherDavenport/agenttool v0.0.31 h1:Cb918+RD+4aacD0OT75KLPI7CwpLum/rC8tNyqAgzzA=
-github.com/ChristopherDavenport/agenttool v0.0.31/go.mod h1:cpphK2z4/YK+VIJ0hl90Sq6Ac03QG6tGLnnFGN90kwU=
+github.com/ChristopherDavenport/agentsession v0.0.43 h1:G37BoT0aCk3A2/EVt5/ZJCZX6l3VNXrkkcB0HffsS9I=
+github.com/ChristopherDavenport/agentsession v0.0.43/go.mod h1:IvbVkGQmNRCxV6g96Y7XsGn8s0KK5AT6ZBNAvrhNqYY=
+github.com/ChristopherDavenport/agenttool v0.0.32 h1:MzG5IY9aR1VSaKKd0SaQD/saRSYW+uiUGskjN5cf1As=
+github.com/ChristopherDavenport/agenttool v0.0.32/go.mod h1:JJN6Iv9kELMzE1uM17xjrSAx/NIw2JvsdA0ZnX4Ld+U=
 github.com/ChristopherDavenport/openresponses v0.0.22 h1:8yhD3cgAtl9qxqNlSubwabFJu5gXcG/5UWFBa8gk1KM=
 github.com/ChristopherDavenport/openresponses v0.0.22/go.mod h1:oZT6GCySXw3+vL5LzrJrRI5qagBumqvwDZdp6Kr++a8=
