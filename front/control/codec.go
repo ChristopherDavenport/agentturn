@@ -182,6 +182,22 @@ func wireOf(ev agentturn.Event) (any, error) {
 		return wireNotesHeld{Type: e.EventType(), RunID: e.RunID, Notes: notes}, nil
 	case *agentturn.QuarantineAdded:
 		return wireQuarantineAdded{Type: e.EventType()}, nil
+	case *agentturn.QueueDropped:
+		// The items go without their marks, as a queued report's item
+		// does; a view clears its queued list by them.
+		base := make(openresponses.Items, 0, len(e.Items))
+		for _, item := range e.Items {
+			if item == nil {
+				continue
+			}
+			item, _ = agentturn.Unhide(item)
+			base = append(base, item)
+		}
+		items, err := itemsOut(base)
+		if err != nil {
+			return nil, err
+		}
+		return wireQueueDropped{Type: e.EventType(), Items: items}, nil
 	}
 	return nil, fmt.Errorf("control: event %T has no wire form", ev)
 }
@@ -354,6 +370,17 @@ var decoders = map[string]func([]byte) (agentturn.Event, error){
 			return nil, err
 		}
 		return &agentturn.Queued{RunID: w.RunID, Item: item, Mode: agentturn.QueueMode(w.Mode), Input: agentturn.InputMode(w.Input), Hidden: w.Hidden, Copied: w.Copied, Trigger: triggerIn(w.Trigger), Provenance: provenanceIn(w.Provenance)}, nil
+	},
+	agentturn.EventQueueDropped: func(data []byte) (agentturn.Event, error) {
+		var w wireQueueDropped
+		if err := json.Unmarshal(data, &w); err != nil {
+			return nil, err
+		}
+		items, err := itemsIn(w.Items)
+		if err != nil {
+			return nil, err
+		}
+		return &agentturn.QueueDropped{Items: items}, nil
 	},
 	agentturn.EventQuarantineAdded: func(data []byte) (agentturn.Event, error) {
 		var w wireQuarantineAdded
@@ -557,6 +584,13 @@ type wireQueued struct {
 	Copied     bool            `json:"copied,omitempty"`
 	Trigger    *wireTrigger    `json:"trigger,omitempty"`
 	Provenance *wireProvenance `json:"provenance,omitempty"`
+}
+
+// wireQueueDropped is [agentturn.QueueDropped]: the items dropped,
+// unmarked.
+type wireQueueDropped struct {
+	Type  string          `json:"type"`
+	Items json.RawMessage `json:"items"`
 }
 
 type wireQuestion struct {

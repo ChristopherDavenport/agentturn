@@ -65,6 +65,7 @@ func sampleEvents(t *testing.T) map[string]agentturn.Event {
 		"Queued":          &agentturn.Queued{RunID: "run_1", Item: openresponses.UserText("more"), Mode: agentturn.QueueSteer, Input: agentturn.InputDeliver, Hidden: true, Copied: true, Trigger: trigger, Provenance: prov},
 		"Question":        &agentturn.Question{ID: "question_1", RunID: "run_1", CallID: "call_0", Call: &agentturn.AskedCall{Parent: "call_0", CallID: "call_1", Name: "upper", Args: json.RawMessage(`{}`), Decision: decision}, Elicitation: agenttool.Elicitation{Message: "ok?", Schema: json.RawMessage(`{"type":"object"}`), URL: "https://example.test"}},
 		"QuarantineAdded": &agentturn.QuarantineAdded{},
+		"QueueDropped":    &agentturn.QueueDropped{Items: openresponses.Items{openresponses.UserText("more"), openresponses.UserText("later")}},
 		"NotesHeld":       &agentturn.NotesHeld{RunID: "run_1", Notes: []agentturn.Note{{Item: openresponses.DeveloperText("a ran in the sandbox"), Mode: agentturn.InputTool}}},
 		"QuestionClosed":  &agentturn.QuestionClosed{ID: "question_1", RunID: "run_1", Answer: &agenttool.Answer{Action: agenttool.ActionDecline, Content: json.RawMessage(`{"a":1}`), Note: "not now"}, By: trigger},
 	}

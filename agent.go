@@ -54,6 +54,12 @@ var (
 	// caller tells it from its own wait ending by ErrAborted. The items
 	// stay queued for the host's next run.
 	ErrAborted = errors.New("agentturn: aborted before a run took the delivery")
+	// ErrDropped is returned by [Agent.Deliver], and a [Delivery]'s
+	// Wait, when [Agent.DropQueued] dropped the delivery's items before
+	// a run took them: they are no longer queued, so no run takes them
+	// and none is started for them. A delivery a run took before the
+	// drop is settled as it would have been.
+	ErrDropped = errors.New("agentturn: queued input dropped before a run took the delivery")
 )
 
 // InputRequired is the error of a composition tool whose callee, a
@@ -155,9 +161,10 @@ type Agent struct {
 	// subscriber that tells sessions apart by the context, a recorder
 	// filing a host's child, finds the run's.
 	lastCtx context.Context
-	// quarantineOwed are the [QuarantineAdded] events Agent.Quarantine
-	// raised that have not been delivered yet.
-	quarantineOwed []*QuarantineAdded
+	// quarantineOwed are the events that belong to no run and have not
+	// been delivered yet: the [QuarantineAdded] events Agent.Quarantine
+	// raised and the [QueueDropped] events Agent.DropQueued did.
+	quarantineOwed []Event
 	// held is set while [Agent.WhileIdle] runs its function: no run
 	// starts, and nothing else is refused.
 	held bool
@@ -1895,6 +1902,7 @@ type deliveryMark struct {
 	drains int
 	end    *RunEnd
 	aborts int
+	drop   *dropMark
 }
 
 // acceptDelivery queues items as a delivery and returns the mark its
@@ -1920,6 +1928,10 @@ func (a *Agent) acceptDelivery(ctx context.Context, items openresponses.Items) (
 	if len(a.steer) == before {
 		return none, nil, ErrNoPrompt
 	}
+	mark.drop = &dropMark{}
+	for i := before; i < len(a.steer); i++ {
+		a.steer[i].drop = mark.drop
+	}
 	if a.running && !a.closing && ctx.Value(inRunKey{a}) == a.runID {
 		// Called from inside the run, by a tool, a hook, a subscriber or
 		// a child run a tool made, which the run waits on: the items
@@ -1941,6 +1953,12 @@ func (a *Agent) settleDelivery(ctx context.Context, mark deliveryMark) (joined b
 	drains := mark.drains
 	a.mu.Lock()
 	for {
+		if mark.drop != nil && mark.drop.dropped {
+			// The items were dropped before a run took them: no run
+			// takes them, and none is started for them.
+			a.mu.Unlock()
+			return false, nil, ErrDropped
+		}
 		if a.seen > drains {
 			// A request went out after the drain that took the items.
 			a.mu.Unlock()
@@ -1966,6 +1984,10 @@ func (a *Agent) settleDelivery(ctx context.Context, mark deliveryMark) (joined b
 			a.settleHook(true)
 		}
 		a.mu.Lock()
+	}
+	if mark.drop != nil && mark.drop.dropped {
+		a.mu.Unlock()
+		return false, nil, ErrDropped
 	}
 	if a.drains != drains {
 		// A run took the items and ended before a model call saw them.
@@ -2042,7 +2064,16 @@ type queuedItem struct {
 	item    openresponses.Item
 	mode    InputMode
 	trigger Trigger
+	// report is the item's [Queued] report, which a drop made before it
+	// was delivered withdraws, and drop the mark of the delivery that
+	// queued it, nil for an item queued otherwise.
+	report *Queued
+	drop   *dropMark
 }
+
+// dropMark says whether [Agent.DropQueued] dropped a delivery's items
+// before a run took them. It is read and set with a.mu held.
+type dropMark struct{ dropped bool }
 
 // queuedItems returns the items of q, as [State] hands a queue back.
 func queuedItems(q []queuedItem) openresponses.Items {
@@ -2088,7 +2119,8 @@ func (a *Agent) queue(trigger Trigger, mode QueueMode, how InputMode, outside bo
 		if prov != nil && !prov.Source.IsZero() {
 			itemTrigger = prov.Source
 		}
-		entry := queuedItem{item: item, mode: how, trigger: itemTrigger}
+		report := &Queued{RunID: runID, Item: base, Mode: mode, Input: how, Hidden: hidden, Copied: copied, Trigger: itemTrigger, Provenance: prov}
+		entry := queuedItem{item: item, mode: how, trigger: itemTrigger, report: report}
 		if mode == QueueSteer {
 			a.steer = append(a.steer, entry)
 			select {
@@ -2099,7 +2131,7 @@ func (a *Agent) queue(trigger Trigger, mode QueueMode, how InputMode, outside bo
 		} else {
 			a.followUp = append(a.followUp, entry)
 		}
-		a.queued = append(a.queued, &Queued{RunID: runID, Item: base, Mode: mode, Input: how, Hidden: hidden, Copied: copied, Trigger: itemTrigger, Provenance: prov})
+		a.queued = append(a.queued, report)
 		if outside {
 			a.queuedOutside++
 		}
@@ -2176,11 +2208,70 @@ func (a *Agent) drainFollowUp() []TurnInput {
 	return inputsOf(items)
 }
 
+// DropQueued empties both queues and returns what they held, steered
+// and delivered items first, then follow-ups, each in the order it was
+// queued and as it was given, marks included, so a front can put a
+// person's input back where they typed it. It is how a host withdraws
+// input it queued and no longer wants, a person's first ctrl+c among
+// them: [Agent.Abort] stops the run and leaves the queues for the next
+// one, which would otherwise take what the person meant to cancel.
+//
+// A [Agent.Deliver] or [Delivery] waiting on dropped items is settled
+// with [ErrDropped] and starts no run. An item whose [Queued] report
+// has not been delivered yet, one queued into an idle agent, is never
+// reported. When anything was dropped, a [QueueDropped] event carrying
+// it is delivered to the subscribers, at once or, from inside a
+// delivery, right after the event being delivered, as
+// [QuarantineAdded] is, so a view showing the queue clears it; an error
+// a subscriber returns for it is returned with the items, which are
+// dropped either way. Nothing is read from ctx.
+//
+// The queues live in memory, so a dropped item is gone from the agent;
+// a record that wrote it as queued still owes it. A session recorder's
+// Control drops through its own DropQueued, which records the
+// withdrawal first, so a resumed session does not hand it back.
+func (a *Agent) DropQueued(ctx context.Context) (openresponses.Items, error) {
+	a.mu.Lock()
+	q := append(append([]queuedItem(nil), a.steer...), a.followUp...)
+	if len(q) == 0 {
+		a.mu.Unlock()
+		return nil, nil
+	}
+	a.steer, a.followUp = nil, nil
+	// Nothing is waiting to be drained any more.
+	a.steered = make(chan struct{})
+	gone := make(map[*Queued]bool, len(q))
+	items := make(openresponses.Items, len(q))
+	for i, e := range q {
+		items[i] = e.item
+		gone[e.report] = true
+		if e.drop != nil {
+			e.drop.dropped = true
+		}
+	}
+	before := len(a.queued)
+	a.queued = slices.DeleteFunc(a.queued, func(r *Queued) bool { return gone[r] })
+	a.queuedOutside = max(0, a.queuedOutside-(before-len(a.queued)))
+	a.quarantineOwed = append(a.quarantineOwed, &QueueDropped{Items: slices.Clone(items)})
+	// A delivery waiting on the run in flight looks again.
+	a.signal()
+	a.mu.Unlock()
+	if !a.emitMu.TryLock() {
+		// The delivery under way reports it as it lets the barrier go.
+		return items, nil
+	}
+	err := a.flushQuarantine(a.eventContext())
+	if uerr := a.unlockEmit(); err == nil {
+		err = uerr
+	}
+	return items, err
+}
+
 // Abort cancels the active run, if any. The model stream and running
 // tools see the cancellation through their context and the run ends
 // with ReasonAborted and context.Canceled on RunEnd.Err. The queues are
 // untouched: anything steered or queued and not yet appended goes to
-// the next run. An abort with no run to stop, the run in flight past
+// the next run, unless the host drops it with [Agent.DropQueued]. An abort with no run to stop, the run in flight past
 // its last drain or ended, still stops a delivery accepted before it
 // from starting the run that takes its items, as [Agent.Deliver] says.
 func (a *Agent) Abort() { a.AbortCause(nil) }

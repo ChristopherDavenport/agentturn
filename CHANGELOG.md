@@ -10,6 +10,14 @@ versions may break the API.
 - Dependencies: every module requires agenttool v0.0.32, up from
   v0.0.30, and openresponses v0.0.22, up from v0.0.20; `session`
   requires agentsession v0.0.43, up from v0.0.38.
+- Added: `Agent.DropQueued` and the `Dropper` interface, which empty
+  the steer and follow-up queues and return what they held, so a
+  front's cancel can withdraw input queued behind a run; `Abort` still
+  leaves the queues for the next run. A delivery waiting on a dropped
+  item is settled with the new `ErrDropped` and starts no run, and the
+  new `QueueDropped` event (`queue_dropped`) tells views to clear their
+  queued list; a dropped item whose `Queued` report was not yet
+  delivered is never reported.
 
 ## v0.0.44 - 2026-11-27
 
