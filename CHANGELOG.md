@@ -13,6 +13,12 @@ versions may break the API.
   the signal only when it drops steers, as a drain does. It also no
   longer subtracts a subscriber's own withdrawn reports from the count
   of outside accepts a delivery under way keeps reporting.
+- Fixed: front/control's `Client.DropQueued` answers `ErrNoDrop` only
+  when the server says so with its `no_drop` code. It turned every bare
+  404 or 405 into `ErrNoDrop`, so a proxy's error or a wrong URL looked
+  like an agent with nothing to drop and the cancel silently skipped
+  the drop; such a status, from a server that predates `POST /drop`
+  too, is now an ordinary error naming it.
 - Added: `ErrNoDrop` in the root package, the answer to a drop when the
   Control asked is no `Dropper`; front/control's `no_drop` code decodes
   to it, so a client recognises it without importing front/control

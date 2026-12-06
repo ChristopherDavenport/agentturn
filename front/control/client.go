@@ -406,15 +406,15 @@ var _ agentturn.Accepter = (*Client)(nil)
 // a front's cancel can clear the input queued behind the run it aborts
 // and put it back in its own input; Abort leaves the queues. A delivery
 // waiting on a dropped item, here or on any other client, gets
-// agentturn.ErrDropped. A server whose Control offers no drop, or that
-// predates POST /drop, answers agentturn.ErrNoDrop.
+// agentturn.ErrDropped. A server whose Control offers no drop answers
+// agentturn.ErrNoDrop, carried by its no_drop code; nothing else does.
+// A bare 404 or 405, from a server that predates POST /drop, a proxy in
+// front of it or a wrong URL, is an ordinary error naming the status,
+// so a drop that did not happen is never mistaken for one there was
+// nothing to make.
 func (c *Client) DropQueued(ctx context.Context) (openresponses.Items, error) {
 	var out dropReply
 	if err := c.call(ctx, http.MethodPost, "drop", nil, &out); err != nil {
-		var se *statusError
-		if errors.As(err, &se) && (se.code == http.StatusNotFound || se.code == http.StatusMethodNotAllowed) {
-			return nil, fmt.Errorf("%w: POST drop: %s", agentturn.ErrNoDrop, se.status)
-		}
 		return nil, err
 	}
 	items, err := itemsIn(out.Items)
