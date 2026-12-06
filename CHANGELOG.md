@@ -5,6 +5,15 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed: `Agent.DropQueued` replaced the steer signal even when no
+  steer was queued, so a tool waiting on `Steered` while only
+  follow-ups were dropped never heard a later steer; it now replaces
+  the signal only when it drops steers, as a drain does. It also no
+  longer subtracts a subscriber's own withdrawn reports from the count
+  of outside accepts a delivery under way keeps reporting.
+
 ## v0.0.45 - 2026-12-05
 
 - Dependencies: every module requires agenttool v0.0.32, up from
