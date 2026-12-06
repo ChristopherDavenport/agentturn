@@ -15,7 +15,7 @@ import (
 // front's cancel empties the agent's queues and gets back what they
 // held, steers first; a principal who may only read cannot drop; and a
 // Control that offers no drop, or a server that predates the route,
-// answers ErrNoDrop.
+// answers agentturn.ErrNoDrop, which the deprecated ErrNoDrop matches.
 func TestADropOverTheWire(t *testing.T) {
 	t.Run("drops what is queued", func(t *testing.T) {
 		a := agentturn.New(agentturn.Config{Model: &echo.Adapter{}})
@@ -55,8 +55,12 @@ func TestADropOverTheWire(t *testing.T) {
 	})
 	t.Run("a Control without one", func(t *testing.T) {
 		c := serve(t, struct{ agentturn.Control }{agentturn.New(agentturn.Config{Model: &echo.Adapter{}})})
-		if _, err := c.DropQueued(t.Context()); !errors.Is(err, ErrNoDrop) {
-			t.Errorf("err = %v, want ErrNoDrop", err)
+		_, err := c.DropQueued(t.Context())
+		if !errors.Is(err, agentturn.ErrNoDrop) {
+			t.Errorf("err = %v, want agentturn.ErrNoDrop", err)
+		}
+		if !errors.Is(err, ErrNoDrop) {
+			t.Errorf("err = %v, want the deprecated ErrNoDrop to match", err)
 		}
 	})
 	t.Run("a server that predates the route", func(t *testing.T) {

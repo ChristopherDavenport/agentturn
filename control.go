@@ -92,7 +92,8 @@ var _ Accepter = (*Agent)(nil)
 // and returns what they held, so a person who cancels a run with
 // queued input behind it, a client's first ctrl+c, cancels that too;
 // [Control]'s Abort leaves the queues for the next run. A delivery
-// waiting on a dropped item is settled with [ErrDropped]. *Agent
+// waiting on a dropped item is settled with [ErrDropped]; a front asked
+// to drop for a Control that is no Dropper answers [ErrNoDrop]. *Agent
 // implements it, and so do front/control's Client and
 // agentturn/session's RecordedControl, which records the withdrawal
 // before it returns so a resumed session does not hand the input back.

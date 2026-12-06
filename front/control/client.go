@@ -407,13 +407,13 @@ var _ agentturn.Accepter = (*Client)(nil)
 // and put it back in its own input; Abort leaves the queues. A delivery
 // waiting on a dropped item, here or on any other client, gets
 // agentturn.ErrDropped. A server whose Control offers no drop, or that
-// predates POST /drop, answers [ErrNoDrop].
+// predates POST /drop, answers agentturn.ErrNoDrop.
 func (c *Client) DropQueued(ctx context.Context) (openresponses.Items, error) {
 	var out dropReply
 	if err := c.call(ctx, http.MethodPost, "drop", nil, &out); err != nil {
 		var se *statusError
 		if errors.As(err, &se) && (se.code == http.StatusNotFound || se.code == http.StatusMethodNotAllowed) {
-			return nil, fmt.Errorf("%w: POST drop: %s", ErrNoDrop, se.status)
+			return nil, fmt.Errorf("%w: POST drop: %s", agentturn.ErrNoDrop, se.status)
 		}
 		return nil, err
 	}

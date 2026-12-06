@@ -106,9 +106,13 @@ var ErrUnknownCommand = errors.New("control: no such command")
 // no agentturn.Accepter or the handler predates POST /accept.
 var ErrNoDelivery = errors.New("control: the agent offers no delivery")
 
-// ErrNoDrop is the answer to a drop when the Control the handler serves
-// is no agentturn.Dropper, or the handler predates POST /drop.
-var ErrNoDrop = errors.New("control: the agent offers no drop of queued input")
+// ErrNoDrop is agentturn.ErrNoDrop, the answer to a drop when the
+// Control the handler serves is no agentturn.Dropper, so errors.Is
+// matches either.
+//
+// Deprecated: use agentturn.ErrNoDrop, which needs no import of this
+// package.
+var ErrNoDrop = agentturn.ErrNoDrop
 
 // Option configures a Handler.
 type Option func(*handler)
@@ -628,7 +632,7 @@ type dropReply struct {
 func (h *handler) drop(w http.ResponseWriter, r *http.Request, _ Principal) {
 	d, ok := h.c.(agentturn.Dropper)
 	if !ok {
-		h.writeFailure(w, http.StatusNotImplemented, ErrNoDrop)
+		h.writeFailure(w, http.StatusNotImplemented, agentturn.ErrNoDrop)
 		return
 	}
 	items, err := d.DropQueued(r.Context())

@@ -60,6 +60,13 @@ var (
 	// and none is started for them. A delivery a run took before the
 	// drop is settled as it would have been.
 	ErrDropped = errors.New("agentturn: queued input dropped before a run took the delivery")
+	// ErrNoDrop is the answer to a drop of queued input when the
+	// [Control] asked offers none, one that is no [Dropper]: a front
+	// serving such a Control answers a drop with it, front/control's
+	// Handler as its no_drop code, which its Client decodes back to
+	// ErrNoDrop. A front that drops queued input as part of a cancel
+	// can treat it as nothing to withdraw.
+	ErrNoDrop = errors.New("agentturn: the agent offers no drop of queued input")
 )
 
 // InputRequired is the error of a composition tool whose callee, a

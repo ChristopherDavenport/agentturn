@@ -13,6 +13,13 @@ versions may break the API.
   the signal only when it drops steers, as a drain does. It also no
   longer subtracts a subscriber's own withdrawn reports from the count
   of outside accepts a delivery under way keeps reporting.
+- Added: `ErrNoDrop` in the root package, the answer to a drop when the
+  Control asked is no `Dropper`; front/control's `no_drop` code decodes
+  to it, so a client recognises it without importing front/control
+  (and net/http).
+- Deprecated: front/control's `ErrNoDrop`, now the same value as
+  `agentturn.ErrNoDrop`, so `errors.Is` matches either; use the root
+  one.
 
 ## v0.0.45 - 2026-12-05
 
