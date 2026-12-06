@@ -2239,7 +2239,13 @@ func (a *Agent) drainFollowUp() []TurnInput {
 // The queues live in memory, so a dropped item is gone from the agent;
 // a record that wrote it as queued still owes it. A session recorder's
 // Control drops through its own DropQueued, which records the
-// withdrawal first, so a resumed session does not hand it back.
+// withdrawal before it returns, so a resumed session does not hand it
+// back. The in-memory drop comes first and the record second, since
+// what is withdrawn is known only once the drop has taken it: a crash
+// between the two leaves the items dropped but not withdrawn on the
+// record, so a session resumed from it hands them back as queued input
+// and its next run takes them. The opposite gap, withdrawn on the
+// record while still queued and then run, cannot happen.
 func (a *Agent) DropQueued(ctx context.Context) (openresponses.Items, error) {
 	a.mu.Lock()
 	q := append(append([]queuedItem(nil), a.steer...), a.followUp...)

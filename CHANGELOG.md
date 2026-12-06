@@ -26,6 +26,11 @@ versions may break the API.
 - Deprecated: front/control's `ErrNoDrop`, now the same value as
   `agentturn.ErrNoDrop`, so `errors.Is` matches either; use the root
   one.
+- Docs: `Agent.DropQueued` and the session recorder's `DropQueued` say
+  which comes first, the in-memory drop or the record of the
+  withdrawal, and what a crash between the two leaves: the input
+  dropped but not withdrawn on the record, so a session resumed from
+  it hands it back as queued input. The order is unchanged.
 
 ## v0.0.45 - 2026-12-05
 
