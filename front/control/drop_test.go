@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/ChristopherDavenport/agentturn"
@@ -14,8 +15,10 @@ import (
 // TestADropOverTheWire pins POST /drop and Client.DropQueued: a remote
 // front's cancel empties the agent's queues and gets back what they
 // held, steers first; a principal who may only read cannot drop; and a
-// Control that offers no drop, or a server that predates the route,
-// answers ErrNoDrop.
+// Control that offers no drop answers agentturn.ErrNoDrop, which the
+// deprecated ErrNoDrop matches, while a bare 404 or 405, a server that
+// predates the route or anything else in the way, is an ordinary error
+// naming the status.
 func TestADropOverTheWire(t *testing.T) {
 	t.Run("drops what is queued", func(t *testing.T) {
 		a := agentturn.New(agentturn.Config{Model: &echo.Adapter{}})
@@ -55,28 +58,45 @@ func TestADropOverTheWire(t *testing.T) {
 	})
 	t.Run("a Control without one", func(t *testing.T) {
 		c := serve(t, struct{ agentturn.Control }{agentturn.New(agentturn.Config{Model: &echo.Adapter{}})})
-		if _, err := c.DropQueued(t.Context()); !errors.Is(err, ErrNoDrop) {
-			t.Errorf("err = %v, want ErrNoDrop", err)
+		_, err := c.DropQueued(t.Context())
+		if !errors.Is(err, agentturn.ErrNoDrop) {
+			t.Errorf("err = %v, want agentturn.ErrNoDrop", err)
+		}
+		if !errors.Is(err, ErrNoDrop) {
+			t.Errorf("err = %v, want the deprecated ErrNoDrop to match", err)
 		}
 	})
-	t.Run("a server that predates the route", func(t *testing.T) {
-		h := Handler(agentturn.New(agentturn.Config{Model: &echo.Adapter{}}), WithInsecureNoAuth())
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/drop" {
-				http.NotFound(w, r)
-				return
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   string
+	}{
+		{"a bare 404", http.StatusNotFound, "404"},
+		{"a bare 405", http.StatusMethodNotAllowed, "405"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := Handler(agentturn.New(agentturn.Config{Model: &echo.Adapter{}}), WithInsecureNoAuth())
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/drop" {
+					http.Error(w, http.StatusText(tc.status), tc.status)
+					return
+				}
+				h.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			c, err := Dial(t.Context(), srv.URL)
+			if err != nil {
+				t.Fatal(err)
 			}
-			h.ServeHTTP(w, r)
-		}))
-		t.Cleanup(srv.Close)
-		c, err := Dial(t.Context(), srv.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := c.DropQueued(t.Context()); !errors.Is(err, ErrNoDrop) {
-			t.Errorf("err = %v, want ErrNoDrop", err)
-		}
-	})
+			_, err = c.DropQueued(t.Context())
+			if err == nil || errors.Is(err, agentturn.ErrNoDrop) {
+				t.Fatalf("err = %v, want an error that is not ErrNoDrop", err)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %v, want it to name the status %s", err, tc.want)
+			}
+		})
+	}
 }
 
 func text(it openresponses.Item) string {

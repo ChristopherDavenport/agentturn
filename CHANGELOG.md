@@ -5,6 +5,39 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed: `Agent.DropQueued` replaced the steer signal even when no
+  steer was queued, so a tool waiting on `Steered` while only
+  follow-ups were dropped never heard a later steer; it now replaces
+  the signal only when it drops steers, as a drain does. It also no
+  longer subtracts a subscriber's own withdrawn reports from the count
+  of outside accepts a delivery under way keeps reporting.
+- Fixed: front/control's `Client.DropQueued` answers `ErrNoDrop` only
+  when the server says so with its `no_drop` code. It turned every bare
+  404 or 405 into `ErrNoDrop`, so a proxy's error or a wrong URL looked
+  like an agent with nothing to drop and the cancel silently skipped
+  the drop; such a status, from a server that predates `POST /drop`
+  too, is now an ordinary error naming it.
+- Fixed: front/control's `Client.Accept` answers `ErrNoDelivery` only
+  when the server says so with its `no_delivery` code, for the same
+  reason: a bare 404 or 405 from a proxy or a wrong URL made a caller
+  that falls back on `ErrNoDelivery` send the items another way past an
+  error it never saw. Such a status, from a server that predates
+  `POST /accept` too, is now an ordinary error naming it.
+- Added: `ErrNoDrop` in the root package, the answer to a drop when the
+  Control asked is no `Dropper`; front/control's `no_drop` code decodes
+  to it, so a client recognises it without importing front/control
+  (and net/http).
+- Deprecated: front/control's `ErrNoDrop`, now the same value as
+  `agentturn.ErrNoDrop`, so `errors.Is` matches either; use the root
+  one.
+- Docs: `Agent.DropQueued` and the session recorder's `DropQueued` say
+  which comes first, the in-memory drop or the record of the
+  withdrawal, and what a crash between the two leaves: the input
+  dropped but not withdrawn on the record, so a session resumed from
+  it hands it back as queued input. The order is unchanged.
+
 ## v0.0.45 - 2026-12-05
 
 - Dependencies: every module requires agenttool v0.0.32, up from

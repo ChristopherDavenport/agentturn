@@ -60,6 +60,13 @@ var (
 	// and none is started for them. A delivery a run took before the
 	// drop is settled as it would have been.
 	ErrDropped = errors.New("agentturn: queued input dropped before a run took the delivery")
+	// ErrNoDrop is the answer to a drop of queued input when the
+	// [Control] asked offers none, one that is no [Dropper]: a front
+	// serving such a Control answers a drop with it, front/control's
+	// Handler as its no_drop code, which its Client decodes back to
+	// ErrNoDrop. A front that drops queued input as part of a cancel
+	// can treat it as nothing to withdraw.
+	ErrNoDrop = errors.New("agentturn: the agent offers no drop of queued input")
 )
 
 // InputRequired is the error of a composition tool whose callee, a
@@ -2069,6 +2076,9 @@ type queuedItem struct {
 	// queued it, nil for an item queued otherwise.
 	report *Queued
 	drop   *dropMark
+	// outside says whether the accept came from outside the agent's
+	// subscribers, which a.queuedOutside counts while report is owed.
+	outside bool
 }
 
 // dropMark says whether [Agent.DropQueued] dropped a delivery's items
@@ -2120,7 +2130,7 @@ func (a *Agent) queue(trigger Trigger, mode QueueMode, how InputMode, outside bo
 			itemTrigger = prov.Source
 		}
 		report := &Queued{RunID: runID, Item: base, Mode: mode, Input: how, Hidden: hidden, Copied: copied, Trigger: itemTrigger, Provenance: prov}
-		entry := queuedItem{item: item, mode: how, trigger: itemTrigger, report: report}
+		entry := queuedItem{item: item, mode: how, trigger: itemTrigger, report: report, outside: outside}
 		if mode == QueueSteer {
 			a.steer = append(a.steer, entry)
 			select {
@@ -2229,7 +2239,13 @@ func (a *Agent) drainFollowUp() []TurnInput {
 // The queues live in memory, so a dropped item is gone from the agent;
 // a record that wrote it as queued still owes it. A session recorder's
 // Control drops through its own DropQueued, which records the
-// withdrawal first, so a resumed session does not hand it back.
+// withdrawal before it returns, so a resumed session does not hand it
+// back. The in-memory drop comes first and the record second, since
+// what is withdrawn is known only once the drop has taken it: a crash
+// between the two leaves the items dropped but not withdrawn on the
+// record, so a session resumed from it hands them back as queued input
+// and its next run takes them. The opposite gap, withdrawn on the
+// record while still queued and then run, cannot happen.
 func (a *Agent) DropQueued(ctx context.Context) (openresponses.Items, error) {
 	a.mu.Lock()
 	q := append(append([]queuedItem(nil), a.steer...), a.followUp...)
@@ -2237,21 +2253,35 @@ func (a *Agent) DropQueued(ctx context.Context) (openresponses.Items, error) {
 		a.mu.Unlock()
 		return nil, nil
 	}
+	if len(a.steer) > 0 {
+		// Nothing is waiting to be drained any more, so the next steer
+		// closes a fresh signal, as takeSteer replaces it. With no steer
+		// queued the signal is still open and a tool's batch may be
+		// waiting on it: replacing it would leave that tool deaf to the
+		// next steer.
+		a.steered = make(chan struct{})
+	}
 	a.steer, a.followUp = nil, nil
-	// Nothing is waiting to be drained any more.
-	a.steered = make(chan struct{})
+	// gone maps each dropped item's report to whether its accept came
+	// from outside, so only the outside reports withdrawn from
+	// a.queued leave a.queuedOutside.
 	gone := make(map[*Queued]bool, len(q))
 	items := make(openresponses.Items, len(q))
 	for i, e := range q {
 		items[i] = e.item
-		gone[e.report] = true
+		gone[e.report] = e.outside
 		if e.drop != nil {
 			e.drop.dropped = true
 		}
 	}
-	before := len(a.queued)
-	a.queued = slices.DeleteFunc(a.queued, func(r *Queued) bool { return gone[r] })
-	a.queuedOutside = max(0, a.queuedOutside-(before-len(a.queued)))
+	a.queued = slices.DeleteFunc(a.queued, func(r *Queued) bool {
+		outside, ok := gone[r]
+		if ok && outside {
+			a.queuedOutside--
+		}
+		return ok
+	})
+	a.queuedOutside = max(0, a.queuedOutside)
 	a.quarantineOwed = append(a.quarantineOwed, &QueueDropped{Items: slices.Clone(items)})
 	// A delivery waiting on the run in flight looks again.
 	a.signal()

@@ -582,7 +582,7 @@ func TestAcceptOverTheWire(t *testing.T) {
 			t.Errorf("user messages = %q, want the delivery taken", texts)
 		}
 	})
-	t.Run("a server without the route", func(t *testing.T) {
+	t.Run("a bare 404, as a server without the route answers", func(t *testing.T) {
 		h := Handler(agentturn.New(agentturn.Config{Model: &echo.Adapter{}}), WithInsecureNoAuth())
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/accept" {
@@ -596,8 +596,12 @@ func TestAcceptOverTheWire(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := c.Accept(t.Context(), openresponses.UserText("x")); !errors.Is(err, ErrNoDelivery) {
-			t.Errorf("err = %v, want ErrNoDelivery", err)
+		_, err = c.Accept(t.Context(), openresponses.UserText("x"))
+		if err == nil || errors.Is(err, ErrNoDelivery) {
+			t.Errorf("err = %v, want an ordinary error, not ErrNoDelivery", err)
+		}
+		if err != nil && !strings.Contains(err.Error(), "404") {
+			t.Errorf("err = %v, want the status named", err)
 		}
 	})
 }

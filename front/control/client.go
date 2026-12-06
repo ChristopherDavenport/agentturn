@@ -307,8 +307,11 @@ var _ agentturn.Deliverer = (*Client)(nil)
 // returned, ctx bounds nothing. A connection lost before the outcome
 // settles the delivery with an error wrapping [ErrConnectionLost], the
 // agent settling it all the same. A server whose Control offers no
-// two-step delivery, or that serves no POST /accept, answers
-// [ErrNoDelivery]. ctx's trigger is sent as the caller's claim, as
+// two-step delivery answers [ErrNoDelivery], by its no_delivery code
+// only: a bare 404 or 405, which a proxy or a wrong URL answers as well
+// as a server that serves no POST /accept, is an ordinary error naming
+// the status, since a caller that falls back on ErrNoDelivery would
+// otherwise send the items another way past an error it never saw. ctx's trigger is sent as the caller's claim, as
 // [Client.Prompt] does.
 func (c *Client) Accept(ctx context.Context, items ...openresponses.Item) (*agentturn.Delivery, error) {
 	raw, err := itemsOut(items)
@@ -354,10 +357,11 @@ func (c *Client) Accept(ctx context.Context, items ...openresponses.Item) (*agen
 		var e errReply
 		switch {
 		case json.Unmarshal(data, &e) == nil && e.Err != nil:
+			// A Control without a two-step delivery answers the
+			// no_delivery code, which decodes to ErrNoDelivery. A bare
+			// 404 or 405, from a proxy, a wrong URL or a server that
+			// predates the route, is an ordinary error below.
 			return fail(resp, errorIn(e.Err))
-		case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed:
-			// A server that predates the two-step delivery.
-			return fail(resp, fmt.Errorf("%w: POST accept: %s", ErrNoDelivery, resp.Status))
 		}
 		return fail(resp, fmt.Errorf("control: POST accept: %s", resp.Status))
 	}
@@ -406,15 +410,15 @@ var _ agentturn.Accepter = (*Client)(nil)
 // a front's cancel can clear the input queued behind the run it aborts
 // and put it back in its own input; Abort leaves the queues. A delivery
 // waiting on a dropped item, here or on any other client, gets
-// agentturn.ErrDropped. A server whose Control offers no drop, or that
-// predates POST /drop, answers [ErrNoDrop].
+// agentturn.ErrDropped. A server whose Control offers no drop answers
+// agentturn.ErrNoDrop, carried by its no_drop code; nothing else does.
+// A bare 404 or 405, from a server that predates POST /drop, a proxy in
+// front of it or a wrong URL, is an ordinary error naming the status,
+// so a drop that did not happen is never mistaken for one there was
+// nothing to make.
 func (c *Client) DropQueued(ctx context.Context) (openresponses.Items, error) {
 	var out dropReply
 	if err := c.call(ctx, http.MethodPost, "drop", nil, &out); err != nil {
-		var se *statusError
-		if errors.As(err, &se) && (se.code == http.StatusNotFound || se.code == http.StatusMethodNotAllowed) {
-			return nil, fmt.Errorf("%w: POST drop: %s", ErrNoDrop, se.status)
-		}
 		return nil, err
 	}
 	items, err := itemsIn(out.Items)

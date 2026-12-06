@@ -58,7 +58,7 @@ var sentinels = []struct {
 	{"unknown_command", ErrUnknownCommand},
 	{"no_delivery", ErrNoDelivery},
 	{"dropped", agentturn.ErrDropped},
-	{"no_drop", ErrNoDrop},
+	{"no_drop", agentturn.ErrNoDrop},
 	{"unauthenticated", ErrUnauthenticated},
 	{"forbidden", ErrForbidden},
 }

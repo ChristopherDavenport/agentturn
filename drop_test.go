@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/openresponses"
 	"github.com/ChristopherDavenport/openresponses/echo"
 )
@@ -119,5 +120,73 @@ func TestDropQueuedSettlesADelivery(t *testing.T) {
 	}
 	if n := calls.Load(); n != 1 {
 		t.Errorf("%d model calls, want the prompt's one", n)
+	}
+}
+
+// TestDropQueuedKeepsTheSteerSignalOfAWaitingTool pins that dropping
+// only follow-ups leaves the steer signal a waiting tool holds: no
+// steer was taken, so a later steer still reaches it.
+func TestDropQueuedKeepsTheSteerSignalOfAWaitingTool(t *testing.T) {
+	waiting := make(chan struct{})
+	heard := make(chan struct{}, 1)
+	var batches atomic.Int32
+	wait := agenttool.New("wait", "", func(ctx context.Context, _ echoArgs) (string, error) {
+		if batches.Add(1) > 1 {
+			return "done", nil
+		}
+		ch := Steered(ctx)
+		if ch == nil {
+			return "", errors.New("no steer signal")
+		}
+		close(waiting)
+		select {
+		case <-ch:
+			heard <- struct{}{}
+			return "interrupted by a steer", nil
+		case <-time.After(5 * time.Second):
+			return "", errors.New("never heard the steer")
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	})
+	a := New(Config{Model: callsTwice{}, Tools: []agenttool.Tool{wait}})
+	go func() {
+		<-waiting
+		a.FollowUp(openresponses.UserText("later"))
+		if items, err := a.DropQueued(context.Background()); err != nil || len(items) != 1 {
+			t.Errorf("drop = %v, %v; want the follow-up", items, err)
+		}
+		a.Steer(openresponses.UserText("stop waiting"))
+	}()
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-heard:
+	default:
+		t.Error("the waiting tool did not hear the steer made after the drop")
+	}
+}
+
+// TestDropQueuedCountsOnlyOutsideReports pins the accounting of
+// queuedOutside: a drop subtracts only the withdrawn reports whose
+// accepts came from outside the subscribers, not every report it
+// withdraws, so an outside report still owed keeps its count.
+func TestDropQueuedCountsOnlyOutsideReports(t *testing.T) {
+	a := New(Config{Model: &echo.Adapter{}})
+	a.mu.Lock()
+	// An outside steer a run has taken, its report still owed.
+	a.queue(Trigger{}, QueueSteer, InputSteer, true, openresponses.Items{openresponses.UserText("taken")})
+	a.takeSteer()
+	// A subscriber's own follow-up, which the drop withdraws.
+	a.queue(Trigger{}, QueueFollowUp, InputFollowUp, false, openresponses.Items{openresponses.UserText("inside")})
+	a.mu.Unlock()
+	if items, err := a.DropQueued(context.Background()); err != nil || len(items) != 1 {
+		t.Fatalf("drop = %v, %v; want the follow-up", items, err)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.queued) != 1 || a.queuedOutside != 1 {
+		t.Errorf("after the drop: %d reports owed, %d outside; want 1 and 1", len(a.queued), a.queuedOutside)
 	}
 }

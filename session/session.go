@@ -3841,6 +3841,16 @@ func (c recordedControl) Accept(ctx context.Context, items ...openresponses.Item
 // drops input otherwise, then writes nothing. An error writing the
 // entry is returned with the items: the agent no longer holds them,
 // and a resume from the path may hand them back.
+//
+// The agent drops first and the entry is written second: which queued
+// entries to name is known only once the agent's drop has taken them,
+// atomically against a run draining the queues. So a crash between the
+// two leaves the input gone from the agent but not withdrawn on the
+// path, and a session resumed from it hands the input back as queued
+// for its next run, as it would without the entry; it never leaves an
+// input withdrawn on the path that the agent still runs. A drop made on
+// the agent itself has the same window, from the drop to its
+// [agentturn.QueueDropped] report.
 func (c recordedControl) DropQueued(ctx context.Context) (openresponses.Items, error) {
 	items, err := c.Agent.DropQueued(ctx)
 	if len(items) == 0 {
