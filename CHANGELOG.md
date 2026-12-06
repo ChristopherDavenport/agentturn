@@ -19,6 +19,12 @@ versions may break the API.
   like an agent with nothing to drop and the cancel silently skipped
   the drop; such a status, from a server that predates `POST /drop`
   too, is now an ordinary error naming it.
+- Fixed: front/control's `Client.Accept` answers `ErrNoDelivery` only
+  when the server says so with its `no_delivery` code, for the same
+  reason: a bare 404 or 405 from a proxy or a wrong URL made a caller
+  that falls back on `ErrNoDelivery` send the items another way past an
+  error it never saw. Such a status, from a server that predates
+  `POST /accept` too, is now an ordinary error naming it.
 - Added: `ErrNoDrop` in the root package, the answer to a drop when the
   Control asked is no `Dropper`; front/control's `no_drop` code decodes
   to it, so a client recognises it without importing front/control

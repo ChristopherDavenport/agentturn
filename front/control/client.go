@@ -307,8 +307,11 @@ var _ agentturn.Deliverer = (*Client)(nil)
 // returned, ctx bounds nothing. A connection lost before the outcome
 // settles the delivery with an error wrapping [ErrConnectionLost], the
 // agent settling it all the same. A server whose Control offers no
-// two-step delivery, or that serves no POST /accept, answers
-// [ErrNoDelivery]. ctx's trigger is sent as the caller's claim, as
+// two-step delivery answers [ErrNoDelivery], by its no_delivery code
+// only: a bare 404 or 405, which a proxy or a wrong URL answers as well
+// as a server that serves no POST /accept, is an ordinary error naming
+// the status, since a caller that falls back on ErrNoDelivery would
+// otherwise send the items another way past an error it never saw. ctx's trigger is sent as the caller's claim, as
 // [Client.Prompt] does.
 func (c *Client) Accept(ctx context.Context, items ...openresponses.Item) (*agentturn.Delivery, error) {
 	raw, err := itemsOut(items)
@@ -354,10 +357,11 @@ func (c *Client) Accept(ctx context.Context, items ...openresponses.Item) (*agen
 		var e errReply
 		switch {
 		case json.Unmarshal(data, &e) == nil && e.Err != nil:
+			// A Control without a two-step delivery answers the
+			// no_delivery code, which decodes to ErrNoDelivery. A bare
+			// 404 or 405, from a proxy, a wrong URL or a server that
+			// predates the route, is an ordinary error below.
 			return fail(resp, errorIn(e.Err))
-		case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed:
-			// A server that predates the two-step delivery.
-			return fail(resp, fmt.Errorf("%w: POST accept: %s", ErrNoDelivery, resp.Status))
 		}
 		return fail(resp, fmt.Errorf("control: POST accept: %s", resp.Status))
 	}
