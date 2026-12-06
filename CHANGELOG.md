@@ -18,6 +18,16 @@ versions may break the API.
   new `QueueDropped` event (`queue_dropped`) tells views to clear their
   queued list; a dropped item whose `Queued` report was not yet
   delivered is never reported.
+- Added: session's `RecordedControl` is a `Dropper`: its `DropQueued`
+  writes the drop, a custom entry in the new `agentturn:dropped`
+  namespace (`DroppedNS`, data `Dropped`) naming the withdrawn queued
+  entries, before it returns, and the recorder writes the same for a
+  `QueueDropped` report of a drop made on the agent itself. The format
+  owes a resume every queued entry no run end closed, so without it a
+  session resumed after a cancel handed the dropped input back; the
+  recorder now skips the entries such an entry names wherever it reads
+  the input a path owes. Interim until agentsession defines a
+  withdrawal of queued input.
 
 ## v0.0.44 - 2026-11-27
 

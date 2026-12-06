@@ -95,7 +95,7 @@ var _ Accepter = (*Agent)(nil)
 // waiting on a dropped item is settled with [ErrDropped]. *Agent
 // implements it, and so do front/control's Client and
 // agentturn/session's RecordedControl, which records the withdrawal
-// first so a resumed session does not hand the input back.
+// before it returns so a resumed session does not hand the input back.
 type Dropper interface {
 	DropQueued(ctx context.Context) (dropped openresponses.Items, err error)
 }
