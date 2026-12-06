@@ -57,6 +57,8 @@ var sentinels = []struct {
 	{"remote_tool", ErrRemoteTool},
 	{"unknown_command", ErrUnknownCommand},
 	{"no_delivery", ErrNoDelivery},
+	{"dropped", agentturn.ErrDropped},
+	{"no_drop", ErrNoDrop},
 	{"unauthenticated", ErrUnauthenticated},
 	{"forbidden", ErrForbidden},
 }

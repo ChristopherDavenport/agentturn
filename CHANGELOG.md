@@ -28,6 +28,12 @@ versions may break the API.
   recorder now skips the entries such an entry names wherever it reads
   the input a path owes. Interim until agentsession defines a
   withdrawal of queued input.
+- Added: front/control serves `Dropper` as `POST /drop`, under the
+  control scope that queues, and its `Client` implements it with
+  `DropQueued`, so a remote front's cancel clears the input queued
+  behind the run it aborts. A Control that offers no drop, or a server
+  that predates the route, answers the new `ErrNoDrop`; `ErrDropped`
+  crosses the wire as the `dropped` code.
 
 ## v0.0.44 - 2026-11-27
 
