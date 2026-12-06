@@ -1219,6 +1219,12 @@ type writer struct {
 	// forked path owes that nobody has taken up. The agent's own
 	// outlive a rebase, since the agent still holds them.
 	inbox []*inboxItem
+	// dropsAhead holds the inputs, as their base items, whose drop
+	// [Recorder.Control]'s DropQueued wrote before the agent's
+	// [agentturn.QueueDropped] report of it arrived: the report then
+	// writes nothing for them, and an equal input queued again in
+	// between stays.
+	dropsAhead []openresponses.Item
 
 	// run is the ID of the run being written, "" between runs; open
 	// lists, in order, the calls of that run with no output yet;
@@ -1689,6 +1695,57 @@ const WithdrawnNS = "agentturn:withdrawn"
 // nothing a person said, and one that dies after the item does not say
 // it twice.
 const HeldNotesNS = "agentturn:held_notes"
+
+// DroppedNS is the namespace of the custom entry the recorder writes
+// when agentturn.Agent.DropQueued takes queued input out of the agent's
+// queues, a front's cancel withdrawing what a person queued behind the
+// run: its data is a [Dropped], naming the queued entries withdrawn.
+// The format has no withdrawal of a queued entry, only a run end
+// closing it, and a path whose run is still open owes its queued
+// entries to a resume, which would hand the dropped input back; the
+// recorder skips the entries a DroppedNS entry on the path names
+// wherever it reads the input a path owes. It is interim, as the
+// agentturn: members are: agentsession may define a withdrawal of
+// queued input, which the recorder would then write instead.
+const DroppedNS = "agentturn:dropped"
+
+// Dropped is the data of a [DroppedNS] custom entry.
+type Dropped struct {
+	// Queued is the IDs of the queued entries withdrawn, in the order
+	// the agent held their inputs.
+	Queued []string `json:"queued"`
+}
+
+// pendingQueued returns the queued entries on the path to s's leaf
+// still waiting, as agentsession.Session.PendingQueued does, less the
+// ones a [DroppedNS] entry on the path withdraws.
+func pendingQueued(s *agentsession.Session) ([]*agentsession.QueuedEntry, error) {
+	owed, err := s.PendingQueued(s.Leaf())
+	if err != nil || len(owed) == 0 {
+		return owed, err
+	}
+	var dropped map[string]bool
+	for _, e := range s.Path(s.Leaf()) {
+		c, ok := e.(*agentsession.CustomEntry)
+		if !ok || c.NS != DroppedNS {
+			continue
+		}
+		var d Dropped
+		if json.Unmarshal(c.Data, &d) != nil {
+			continue
+		}
+		for _, id := range d.Queued {
+			if dropped == nil {
+				dropped = map[string]bool{}
+			}
+			dropped[id] = true
+		}
+	}
+	if dropped == nil {
+		return owed, nil
+	}
+	return slices.DeleteFunc(owed, func(q *agentsession.QueuedEntry) bool { return dropped[q.ID] }), nil
+}
 
 // HeldNotes is the data of a [HeldNotesNS] custom entry.
 type HeldNotes struct {
@@ -3240,7 +3297,7 @@ func (w *writer) closeOpenRun(ctx context.Context, s *agentsession.Session, reas
 	if run == nil {
 		return nil
 	}
-	owed, err := s.PendingQueued(s.Leaf())
+	owed, err := pendingQueued(s)
 	if err != nil {
 		return fmt.Errorf("session: queued inputs at leaf: %w", err)
 	}
@@ -3372,7 +3429,7 @@ func (r *Recorder) Rebase(s *agentsession.Session, entryID string) error {
 	if s, err = r.held(ctx, s); err != nil {
 		return err
 	}
-	owed, err := s.PendingQueued(s.Leaf())
+	owed, err := pendingQueued(s)
 	if err != nil {
 		return fmt.Errorf("session: queued inputs at leaf: %w", err)
 	}
@@ -3738,14 +3795,16 @@ type RecordedControl interface {
 	agentturn.Control
 	agentturn.Deliverer
 	agentturn.Accepter
+	agentturn.Dropper
 }
 
 // Control returns a's Control with its Queue going through
 // [Recorder.Queue], its Deliver through [Recorder.Deliver] and its
 // Accept through [Recorder.Accept], so an input a remote party hands in
 // while the agent is idle or waits on an approval is on the record
-// before the agent takes it and survives a quit. Every other method is
-// a's own.
+// before the agent takes it and survives a quit, and its DropQueued
+// writing the drop before it returns, so a resume does not hand the
+// dropped input back. Every other method is a's own.
 func (r *Recorder) Control(a *agentturn.Agent) RecordedControl {
 	return recordedControl{Agent: a, r: r}
 }
@@ -3772,6 +3831,72 @@ func (c recordedControl) Deliver(ctx context.Context, items ...openresponses.Ite
 // take the items unwritten.
 func (c recordedControl) Accept(ctx context.Context, items ...openresponses.Item) (*agentturn.Delivery, error) {
 	return c.r.Accept(ctx, c.Agent, items...)
+}
+
+// DropQueued has the agent drop its queued input, as
+// agentturn.Agent.DropQueued does, and writes a [DroppedNS] entry
+// naming the queued entries of what it dropped before it returns, so a
+// session resumed after it does not hand the input back. The agent's
+// [agentturn.QueueDropped] report, which writes the same when the agent
+// drops input otherwise, then writes nothing. An error writing the
+// entry is returned with the items: the agent no longer holds them,
+// and a resume from the path may hand them back.
+func (c recordedControl) DropQueued(ctx context.Context) (openresponses.Items, error) {
+	items, err := c.Agent.DropQueued(ctx)
+	if len(items) == 0 {
+		return items, err
+	}
+	c.r.mu.Lock()
+	werr := c.r.root.dropQueued(ctx, items, false)
+	c.r.mu.Unlock()
+	return items, errors.Join(err, werr)
+}
+
+// dropQueued writes a [DroppedNS] entry naming the queued entries of
+// the inputs items are, as the agent dropped them, and forgets them.
+// An input never written, whose queued report the drop withdrew, writes
+// nothing. reported says items come from the agent's
+// [agentturn.QueueDropped] report, which skips an input
+// [Recorder.Control]'s DropQueued wrote already; that one remembers
+// the inputs it wrote for the report, which follows unless the report
+// was delivered first.
+func (w *writer) dropQueued(ctx context.Context, items openresponses.Items, reported bool) error {
+	var ids []string
+	var gone []*inboxItem
+	for _, item := range items {
+		base, _ := agentturn.Unhide(item)
+		if reported {
+			if i := slices.Index(w.dropsAhead, base); i >= 0 {
+				w.dropsAhead = slices.Delete(w.dropsAhead, i, i+1)
+				continue
+			}
+		}
+		for _, in := range w.inbox {
+			if in.held && in.item == base && !slices.Contains(gone, in) {
+				gone = append(gone, in)
+				if in.entry != "" {
+					ids = append(ids, in.entry)
+				}
+				break
+			}
+		}
+	}
+	if len(ids) > 0 {
+		raw, err := json.Marshal(Dropped{Queued: ids})
+		if err != nil {
+			return err
+		}
+		if _, err := w.append(context.WithoutCancel(ctx), &agentsession.CustomEntry{NS: DroppedNS, Data: raw}); err != nil {
+			return err
+		}
+	}
+	w.inbox = slices.DeleteFunc(w.inbox, func(in *inboxItem) bool { return slices.Contains(gone, in) })
+	if !reported {
+		for _, in := range gone {
+			w.dropsAhead = append(w.dropsAhead, in.item)
+		}
+	}
+	return nil
 }
 
 // decline marks inputs whose entries were written and which the agent
@@ -4347,7 +4472,7 @@ func (w *writer) seed(ctx context.Context, s *agentsession.Session, owed bool) e
 	if owed {
 		// The inputs the path still owes, for a recorder new to it:
 		// Requeue hands them to the agent.
-		queued, err := s.PendingQueued(s.Leaf())
+		queued, err := pendingQueued(s)
 		if err != nil {
 			return fmt.Errorf("session: queued inputs at leaf: %w", err)
 		}
@@ -4739,7 +4864,7 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 // child's reports of them write nothing: the path holds each, closed
 // and queued again by the end that closed the cut run.
 func handBack(cs *agentsession.Session, opts []ReadOption) ([]agent.QueuedInput, []*inboxItem, error) {
-	owed, err := cs.PendingQueued(cs.Leaf())
+	owed, err := pendingQueued(cs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("session: queued inputs of %s: %w", cs.ID(), err)
 	}
@@ -6119,6 +6244,8 @@ func (w *writer) handle(ctx context.Context, ev agentturn.Event) error {
 		return w.holdNotes(ctx, e.Notes)
 	case *agentturn.QuarantineAdded:
 		return w.recordQuarantine(ctx, e.Quarantined)
+	case *agentturn.QueueDropped:
+		return w.dropQueued(ctx, e.Items, true)
 	}
 	return nil
 }

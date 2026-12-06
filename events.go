@@ -14,8 +14,8 @@ import (
 // Event is one step of a run. Concrete types are [RunStart], [TurnStart],
 // [ModelRetry], [ModelBlocked], [ItemStart], [ItemUpdate], [ItemEnd],
 // [ResponseEnd], [ToolStart], [ToolDispatch], [ToolUpdate], [ToolEnd],
-// [TurnEnd] and [RunEnd], [Queued] and [QuarantineAdded], which
-// belong to no run, and
+// [TurnEnd] and [RunEnd], [Queued], [QueueDropped] and
+// [QuarantineAdded], which belong to no run, and
 // [Question] and [QuestionClosed], which a running call raises. Decoded
 // values are pointers, so switch on *ItemUpdate and so on.
 type Event interface {
@@ -39,6 +39,8 @@ const (
 	EventTurnEnd      = "turn_end"
 	EventRunEnd       = "run_end"
 	EventQueued       = "queued"
+	// EventQueueDropped names [QueueDropped].
+	EventQueueDropped = "queue_dropped"
 	EventNotesHeld    = "notes_held"
 	// EventQuarantineAdded names [QuarantineAdded].
 	EventQuarantineAdded = "quarantine_added"
@@ -1166,8 +1168,25 @@ type Queued struct {
 // EventType returns "queued".
 func (*Queued) EventType() string { return EventQueued }
 
+// QueueDropped reports the items [Agent.DropQueued] took out of the
+// queues before any run appended them, so a view that lists what is
+// queued, from the [Queued] reports, clears them, and a front can hand
+// a person's input back to them. Items are as they were queued, marks
+// included, steered and delivered items first, then follow-ups. An item
+// whose Queued report had not been delivered yet is among them and is
+// never reported as queued. It belongs to no run and is delivered
+// through the barrier at once, as [QuarantineAdded] is: from a
+// subscriber, right after the event being delivered.
+type QueueDropped struct {
+	Items openresponses.Items
+}
+
+// EventType returns "queue_dropped".
+func (*QueueDropped) EventType() string { return EventQueueDropped }
+
 var (
 	_ Event = (*Queued)(nil)
+	_ Event = (*QueueDropped)(nil)
 	_ Event = (*RunStart)(nil)
 	_ Event = (*TurnStart)(nil)
 	_ Event = (*ModelRetry)(nil)

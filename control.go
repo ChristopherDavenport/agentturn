@@ -87,6 +87,21 @@ type Accepter interface {
 
 var _ Accepter = (*Agent)(nil)
 
+// Dropper is what a [Control] may offer to withdraw queued input,
+// which [Agent.DropQueued] is: DropQueued empties the agent's queues
+// and returns what they held, so a person who cancels a run with
+// queued input behind it, a client's first ctrl+c, cancels that too;
+// [Control]'s Abort leaves the queues for the next run. A delivery
+// waiting on a dropped item is settled with [ErrDropped]. *Agent
+// implements it, and so do front/control's Client and
+// agentturn/session's RecordedControl, which records the withdrawal
+// before it returns so a resumed session does not hand the input back.
+type Dropper interface {
+	DropQueued(ctx context.Context) (dropped openresponses.Items, err error)
+}
+
+var _ Dropper = (*Agent)(nil)
+
 // Delivery is a delivery an [Accepter] took: its items are queued, and
 // its outcome, the one [Agent.Deliver] returns, arrives once the agent
 // has settled it. It is settled once and never changes after.

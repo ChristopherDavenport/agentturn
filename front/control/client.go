@@ -166,7 +166,7 @@ func (c *Client) call(ctx context.Context, method, path string, body, out any) e
 		if json.Unmarshal(data, &e) == nil && e.Err != nil {
 			return errorIn(e.Err)
 		}
-		return fmt.Errorf("control: %s %s: %s", method, path, resp.Status)
+		return &statusError{method: method, path: path, code: resp.StatusCode, status: resp.Status}
 	}
 	if out == nil {
 		return nil
@@ -400,6 +400,42 @@ func (c *Client) Accept(ctx context.Context, items ...openresponses.Item) (*agen
 }
 
 var _ agentturn.Accepter = (*Client)(nil)
+
+// DropQueued implements agentturn.Dropper: the server's agent empties
+// its steer and follow-up queues and the items they held come back, so
+// a front's cancel can clear the input queued behind the run it aborts
+// and put it back in its own input; Abort leaves the queues. A delivery
+// waiting on a dropped item, here or on any other client, gets
+// agentturn.ErrDropped. A server whose Control offers no drop, or that
+// predates POST /drop, answers [ErrNoDrop].
+func (c *Client) DropQueued(ctx context.Context) (openresponses.Items, error) {
+	var out dropReply
+	if err := c.call(ctx, http.MethodPost, "drop", nil, &out); err != nil {
+		var se *statusError
+		if errors.As(err, &se) && (se.code == http.StatusNotFound || se.code == http.StatusMethodNotAllowed) {
+			return nil, fmt.Errorf("%w: POST drop: %s", ErrNoDrop, se.status)
+		}
+		return nil, err
+	}
+	items, err := itemsIn(out.Items)
+	if err != nil {
+		return nil, err
+	}
+	return items, errorIn(out.Err)
+}
+
+var _ agentturn.Dropper = (*Client)(nil)
+
+// statusError is a failed call whose answer carried no error of the
+// protocol's, as a server that predates a route answers.
+type statusError struct {
+	method, path, status string
+	code                 int
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("control: %s %s: %s", e.method, e.path, e.status)
+}
 
 // Abort implements agentturn.Control. A failure goes to the
 // [WithStreamErrors] function.

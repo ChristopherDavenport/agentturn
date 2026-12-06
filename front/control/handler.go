@@ -29,7 +29,8 @@ type Scope string
 const (
 	// ScopeRead follows the agent: Subscribe and State.
 	ScopeRead Scope = "read"
-	// ScopeControl drives it: Prompt, Queue, Deliver, Accept and Abort.
+	// ScopeControl drives it: Prompt, Queue, Deliver, Accept, Abort and
+	// DropQueued.
 	ScopeControl Scope = "control"
 	// ScopeAnswer answers it: Resume and Reply, which let a call run
 	// that the policy asked a person about. No other scope implies it.
@@ -104,6 +105,10 @@ var ErrUnknownCommand = errors.New("control: no such command")
 // handler serves is no agentturn.Deliverer, and to an accept when it is
 // no agentturn.Accepter or the handler predates POST /accept.
 var ErrNoDelivery = errors.New("control: the agent offers no delivery")
+
+// ErrNoDrop is the answer to a drop when the Control the handler serves
+// is no agentturn.Dropper, or the handler predates POST /drop.
+var ErrNoDrop = errors.New("control: the agent offers no drop of queued input")
 
 // Option configures a Handler.
 type Option func(*handler)
@@ -224,6 +229,8 @@ type handler struct {
 //	POST /accept           Accept, when c offers it; the     control
 //	                       accept, then the outcome
 //	POST /abort            Abort                             control
+//	POST /drop             DropQueued, when c offers it;     control
+//	                       returns the items dropped
 //	POST /resume           Resume; returns the run's end     answer
 //	POST /reply            Reply                             answer
 //	GET  /commands         the commands, described           command
@@ -264,6 +271,7 @@ func Handler(c agentturn.Control, opts ...Option) http.Handler {
 	mux.HandleFunc("POST /deliver", h.guard(ScopeControl, h.deliver))
 	mux.HandleFunc("POST /accept", h.guard(ScopeControl, h.accept))
 	mux.HandleFunc("POST /abort", h.guard(ScopeControl, h.abort))
+	mux.HandleFunc("POST /drop", h.guard(ScopeControl, h.drop))
 	mux.HandleFunc("POST /resume", h.guard(ScopeAnswer, h.resume))
 	mux.HandleFunc("POST /reply", h.guard(ScopeAnswer, h.reply))
 	mux.HandleFunc("GET /commands", h.guard(ScopeCommand, h.listCommands))
@@ -602,6 +610,38 @@ func (h *handler) accept(w http.ResponseWriter, r *http.Request, p Principal) {
 func (h *handler) abort(w http.ResponseWriter, _ *http.Request, _ Principal) {
 	h.c.Abort()
 	writeJSON(w, http.StatusOK, errReply{})
+}
+
+// dropReply is DropQueued's answer: the items the queues held, and the
+// error.
+type dropReply struct {
+	Items json.RawMessage `json:"items,omitempty"`
+	Err   *wireError      `json:"error,omitempty"`
+}
+
+// drop serves agentturn.Dropper, which c offers or not, under the scope
+// that queues: whoever may queue input may withdraw it, so a remote
+// front's cancel can clear the input queued behind the run it aborts,
+// which /abort leaves for the next run. A host that records serves
+// agentturn/session's RecordedControl, which records the drop before
+// it answers, so a resumed session does not hand the input back.
+func (h *handler) drop(w http.ResponseWriter, r *http.Request, _ Principal) {
+	d, ok := h.c.(agentturn.Dropper)
+	if !ok {
+		h.writeFailure(w, http.StatusNotImplemented, ErrNoDrop)
+		return
+	}
+	items, err := d.DropQueued(r.Context())
+	out := dropReply{Err: errorOut(err)}
+	if len(items) > 0 {
+		raw, merr := itemsOut(items)
+		if merr != nil {
+			h.writeFailure(w, http.StatusInternalServerError, merr)
+			return
+		}
+		out.Items = raw
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (h *handler) reply(w http.ResponseWriter, r *http.Request, p Principal) {
