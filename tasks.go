@@ -33,7 +33,7 @@ const BackgroundKindTask = "task"
 var ErrTasksClosed = errors.New("agentturn: the agent's tasks are closed")
 
 // KeptTask is a task left running when the agent's tasks were closed,
-// because its tool can find it again ([agenttool.TaskResumer]).
+// because its owner is not the agent's and may outlive the process.
 type KeptTask struct {
 	CallID, Tool, TaskID string
 }
@@ -265,8 +265,8 @@ func (a *Agent) Tasks() map[string]agenttool.Task {
 }
 
 // CloseTasks ends the agent's tasks for a host closing its session. A
-// task whose tool is an agenttool.TaskResumer is left running and
-// returned, with no ended record, so a resumed session finds it again
+// task the agent's own LocalTasks does not run (its owner, a server,
+// outlives the process) is left running and returned, with no ended record, so a resumed session finds it again
 // by id ([Agent.ResumeTask]); every other is cancelled and its ended
 // record written with the reason "session closed", and no late result
 // is delivered. It waits for the watchers, or ctx.
