@@ -870,7 +870,12 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 	if a.opts.spawn != nil {
 		a.opts.spawn(call.ID, child)
 	}
+	// PROTOTYPE (round 12): a harness that takes tasks (agenttool RFC
+	// 0002) puts its Tasks on the call's context; a detached call then
+	// runs its child as a task, and the harness delivers the answer.
+	var tasks agenttool.Tasks
 	if a.opts.detach != nil {
+		tasks, _ = agenttool.TasksFrom(ctx)
 		// The child outlives the call: it runs on the run's context,
 		// with the call on it for the child's own tools and hooks.
 		if rc, ok := agentturn.RunContext(ctx); ok {
@@ -897,6 +902,13 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 	}
 	if a.opts.runCtx != nil {
 		ctx = a.opts.runCtx(ctx, call.ID)
+	}
+	if a.opts.detach != nil && tasks != nil {
+		return a.detachedTask(ctx, tasks, child, prompts, started, func() {
+			mu.Lock()
+			done = true
+			mu.Unlock()
+		})
 	}
 	if a.opts.detach != nil {
 		return a.detached(ctx, call, child, prompts, started, func() {
@@ -1077,6 +1089,72 @@ func (a *agentTool) detached(ctx context.Context, call agenttool.Call, child *ag
 	case o := <-ended:
 		// A run that started and ended before this goroutine looked is
 		// still a run that started: its end has gone to fn.
+		select {
+		case runID := <-started:
+			return accepted(runID)
+		default:
+		}
+		finish()
+		err := o.err
+		if err == nil {
+			err = errors.New("child run produced no run_start")
+		}
+		return agenttool.Result{}, fmt.Errorf("agent %s: %w", strconv.Quote(a.cfg.Name), err)
+	}
+}
+
+// detachedTask is detached under a harness that takes tasks (PROTOTYPE,
+// agenttool RFC 0002): the child's run is the work of a task the
+// harness owns, the call returns once the run has started with the
+// task on its result, and the run's end is the task's result, which
+// the harness delivers as the call's late result. The WithDetach
+// function is not called: the harness delivers the answer itself.
+//
+// The work runs on ctx's values, not the task context's: the harness's
+// Tasks.Start may rebase the work on a context of its own (agentturn's
+// does, on RunContext), which would drop what this call put there (the
+// cleared trigger, the retry mark, WithRunContext's child session).
+// The task's context gives only the cancellation (Task.Cancel, and the
+// harness's abort or close), so the parent's abort no longer cuts the
+// child unless the harness links it (agentturn's CancelTasksOnAbort).
+func (a *agentTool) detachedTask(ctx context.Context, tasks agenttool.Tasks, child *agentturn.Agent, prompts openresponses.Items, started <-chan string, finish func()) (agenttool.Result, error) {
+	type outcome struct {
+		end *agentturn.RunEnd
+		err error
+	}
+	ended := make(chan outcome, 1)
+	values := context.WithoutCancel(ctx)
+	t, err := tasks.Start(ctx, func(tctx context.Context) (agenttool.Result, error) {
+		cctx, stop := context.WithCancelCause(values)
+		defer stop(nil)
+		unlink := context.AfterFunc(tctx, func() { stop(context.Cause(tctx)) })
+		defer unlink()
+		end, err := child.Prompt(cctx, prompts...)
+		ended <- outcome{end, err}
+		if end == nil {
+			if err == nil {
+				err = errors.New("child run produced no run_end")
+			}
+			return agenttool.Result{}, fmt.Errorf("agent %s: %w", strconv.Quote(a.cfg.Name), err)
+		}
+		return a.result(end, end.Items)
+	})
+	if err != nil {
+		finish()
+		return agenttool.Result{}, fmt.Errorf("agent %s: %w", strconv.Quote(a.cfg.Name), err)
+	}
+	accepted := func(runID string) (agenttool.Result, error) {
+		finish()
+		return agenttool.Result{
+			Output:  openresponses.FunctionCallOutputData{Text: fmt.Sprintf("agent %s is working on it in the background as run %s (task %s); its answer will follow", strconv.Quote(a.cfg.Name), runID, t.ID())},
+			Details: ChildInfo{Agent: a.cfg.Name, RunID: runID},
+			Task:    t,
+		}, nil
+	}
+	select {
+	case runID := <-started:
+		return accepted(runID)
+	case o := <-ended:
 		select {
 		case runID := <-started:
 			return accepted(runID)
