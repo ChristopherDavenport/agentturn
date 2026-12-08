@@ -215,6 +215,54 @@ type Config struct {
 	// MaxParallelTools bounds a parallel batch; zero means
 	// agenttool.DefaultMaxParallel.
 	MaxParallelTools int
+	// Tasks, when set, is the agent's consent to tasks (agenttool RFC
+	// 0002): the agent puts an agenttool.Tasks on each call's context,
+	// so a tool that uses agenttool.RunAsTask answers at once and goes
+	// on as a task. The call's output is that immediate result; the
+	// agent waits on the task, off the run, writes its ended record and
+	// delivers its end as the call's late result, an input naming the
+	// call ([LateResult]), as [Agent.Accept] delivers ([InputDeliver]):
+	// it joins the run in flight, or starts one when the agent is idle.
+	// [Agent.Tasks] lists the tasks still running, [Agent.CloseTasks]
+	// ends them, and [Agent.ResumeTask] finds one again after a
+	// restart. A nested call is given no Tasks, since its result goes to
+	// the tool that made it, and the low-level [Run], which has nowhere
+	// to deliver a late result, gives none whatever this says. A task a
+	// call hands back without the consent is cancelled.
+	//
+	// Experimental: it follows the RFC's draft and changes with it.
+	Tasks bool
+	// KeepTasksOnAbort keeps the tasks of an aborted run running. By
+	// default an abort, a call to [Agent.Abort] or the run's context
+	// cancelled while the run is going, cancels the tasks the run's
+	// calls handed back, with the reason [CancelReasonAborted]: a person
+	// who stops a run means what it set going too. Their ends are queued
+	// for the next run and start none, which would undo the abort. The
+	// RFC lets a harness keep them where the user asked for that, and
+	// the host then says so. The run's context cancelled after the run
+	// ended, a host tearing down, is no abort.
+	//
+	// Experimental: agenttool RFC 0002, The harness's part, step 5.
+	KeepTasksOnAbort bool
+	// FrameLateResult, when set, makes the item a task's end is
+	// delivered as, from the [LateResult] with Item nil. [LateResultItem]
+	// is the default, which the hook may wrap. Whatever it returns, the
+	// agent keeps the RFC's floor: an item with no source gets the
+	// call's callee trigger, one with no trust is marked untrusted, and
+	// the call's own flow labels are merged into any trust it sets. An
+	// error or a nil item delivers the default.
+	//
+	// Experimental: agenttool RFC 0002, Part III.
+	FrameLateResult func(LateResult) (openresponses.Item, error)
+	// RedeliverLate, when set, is what queues a late result for the next
+	// run without starting one, an aborted run's task's or a task a
+	// resume found lost, in place of [Agent.Redeliver]: a host that
+	// records the session writes the input before the agent holds it,
+	// as the RFC requires of a delivery. agentturn/session's
+	// Recorder.Redeliver is one.
+	//
+	// Experimental: agenttool RFC 0002, Part III, The record.
+	RedeliverLate func(ctx context.Context, a *Agent, items ...openresponses.Item) error
 	// ToolRecorder, when set, is agenttool.Executor.Recorder for every
 	// batch: installed on each call's context, and on [RunContext] for
 	// the work a call leaves running, so a tool that writes a record

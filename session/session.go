@@ -33,6 +33,14 @@
 //	answers, _ := session.ReplayAnswers(ctx, s, cfg.ResolveTools(ctx), rec.ReadOptions()...)
 //	end, err := agent.Resume(ctx, answers...) // with the held calls' answers
 //
+// A call that handed its work to a task (experimental, agenttool RFC
+// 0002) is not run again: [ReplayAnswers] answers it with an output
+// saying the task's result follows as a message, and [OpenTasks] lists
+// the tasks the path leaves open, which the host resumes or ends as
+// lost. A host that records passes [Recorder.Redeliver] as the agent's
+// Config.RedeliverLate, so a task's end queued for a later run is
+// written before the agent holds it.
+//
 // The package is named session, not agentsession, because a consumer
 // imports both side by side: agentsession to open a store, session to
 // attach a run to it.
@@ -2971,7 +2979,16 @@ func CallIDs(s *agentsession.Session) ([]string, error) {
 // the path holds a question asked under the call that nothing
 // answered, an [ElicitationNS] ask with no answer naming it, the call
 // was waiting on a person when the run was cut, and the reason goes on
-// to name the question and the call it was about. A
+// to name the question and the call it was about. A call that may have
+// run whose path holds a started [agenttool.Background] record of kind
+// [agenttool.BackgroundKindTask] naming it, ended or not, handed its
+// work to a task, which exists whether or not the call's output was
+// written: its tool is not asked, since running the call again would
+// start the work twice, and it is answered with an output saying the
+// task's result follows as a message, with the reason "not run again:
+// started as task" and the task's ID; the host resumes the task or
+// ends it as lost and delivers its end, and [OpenTasks] lists the ones
+// still to do (experimental, agenttool RFC 0002). A
 // call that may have run because its only dispatch is on a branch a
 // rebase left, and that its tool completed there, ran: it is answered
 // with the output that branch holds, with the reason "ran on a branch
@@ -3016,6 +3033,10 @@ func ReplayAnswers(ctx context.Context, s *agentsession.Session, tools []agentto
 		return nil, err
 	}
 	set := agenttool.Set(tools)
+	var tasks map[string]agenttool.Background
+	if len(pending) > 0 && s.Leaf() != "" {
+		tasks = startedTasks(s.Path(s.Leaf()))
+	}
 	var out []agentturn.Answer
 	for _, p := range pending {
 		id := p.Call.CallID
@@ -3051,6 +3072,12 @@ func ReplayAnswers(ctx context.Context, s *agentsession.Session, tools []agentto
 				if ranAt[id].failed {
 					ans = ans.WithFailed()
 				}
+				break
+			}
+			if b, ok := tasks[id]; ok {
+				// The call started a task: its work exists, ended or
+				// not, and a host may already have ended a lost one.
+				ans = startedTaskAnswer(id, b)
 				break
 			}
 			ans = replayAnswer(ctx, set, p)
@@ -3716,6 +3743,12 @@ func (r *Recorder) writeDelivery(ctx context.Context, a *agentturn.Agent, items 
 // that may hand over two inputs alike names each in its trigger, as
 // front/a2a names the message. An item whose entry cannot be written
 // is not queued, and the error says so; the items before it are.
+//
+// Its signature is that of agentturn's Config.RedeliverLate, which a
+// host that records sets to it: the agent then queues through it a
+// task's end it delivers without starting a run, an aborted run's
+// task's or one lost across a restart, so the late result is on the
+// record before the agent holds it (experimental, agenttool RFC 0002).
 func (r *Recorder) Redeliver(ctx context.Context, a *agentturn.Agent, items ...openresponses.Item) error {
 	trigger, err := sessionTrigger(agentturn.TriggerFromContext(ctx))
 	if err != nil {

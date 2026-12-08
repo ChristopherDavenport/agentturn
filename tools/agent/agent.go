@@ -517,6 +517,18 @@ func WithRunContext(fn func(ctx context.Context, callID string) context.Context)
 // the batch, do not reach it. A detached child is recorded only
 // through [WithObserver]: the call's tool_end comes while it runs, with
 // no items to copy.
+//
+// Under a parent that takes tasks, an agenttool.Tasks on the call's
+// context as agentturn's Config.Tasks puts there, the child's run is
+// the work of a task the parent owns (experimental, agenttool RFC
+// 0002): the call returns once the run has started, with the task on
+// its result and the task's ID in its output, the run's end is the
+// task's result, which the parent delivers as the call's late result,
+// and fn is not called. The task's cancellation is what cuts the
+// child, which the parent's abort does unless it keeps its tasks on
+// abort (Config.KeepTasksOnAbort). The task's started record, beside
+// the call, is how a resumed session knows not to start the child
+// again.
 func WithDetach(fn func(callID string, end *agentturn.RunEnd)) Option {
 	return func(o *options) { o.detach = fn }
 }
@@ -870,6 +882,9 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 	if a.opts.spawn != nil {
 		a.opts.spawn(call.ID, child)
 	}
+	// The parent's consent to tasks is the call's, which the run's
+	// context below does not carry.
+	tasks, asTask := agenttool.TasksFrom(ctx)
 	if a.opts.detach != nil {
 		// The child outlives the call: it runs on the run's context,
 		// with the call on it for the child's own tools and hooks.
@@ -899,11 +914,15 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 		ctx = a.opts.runCtx(ctx, call.ID)
 	}
 	if a.opts.detach != nil {
-		return a.detached(ctx, call, child, prompts, started, func() {
+		finish := func() {
 			mu.Lock()
 			done = true
 			mu.Unlock()
-		})
+		}
+		if asTask {
+			return a.detachedTask(ctx, tasks, child, prompts, started, finish)
+		}
+		return a.detached(ctx, call, child, prompts, started, finish)
 	}
 	if restored != nil {
 		// The inputs the child owes go back to it before its run, so
@@ -1084,6 +1103,63 @@ func (a *agentTool) detached(ctx context.Context, call agenttool.Call, child *ag
 		}
 		finish()
 		err := o.err
+		if err == nil {
+			err = errors.New("child run produced no run_start")
+		}
+		return agenttool.Result{}, fmt.Errorf("agent %s: %w", strconv.Quote(a.cfg.Name), err)
+	}
+}
+
+// detachedTask is detached under a parent that takes tasks: it starts
+// the child's run as a task of tasks and returns once the run has
+// started, with the task on the result, or with the error that kept the
+// task or the run from starting. The run's end is the task's result,
+// which the parent delivers; the WithDetach function is not called. The
+// work runs on the task's context, which carries ctx's values and
+// whose cancellation is the task's. finish stops the call's progress
+// updates, as for detached.
+//
+// It calls tasks.Start rather than agenttool.RunAsTaskFunc because the
+// result names the child's run, which is known only once the run has
+// started inside the task.
+func (a *agentTool) detachedTask(ctx context.Context, tasks agenttool.Tasks, child *agentturn.Agent, prompts openresponses.Items, started <-chan string, finish func()) (agenttool.Result, error) {
+	ended := make(chan error, 1)
+	t, err := tasks.Start(ctx, func(tctx context.Context) (agenttool.Result, error) {
+		end, err := child.Prompt(tctx, prompts...)
+		if end == nil {
+			if err == nil {
+				err = errors.New("child run produced no run_end")
+			}
+			ended <- err
+			return agenttool.Result{}, fmt.Errorf("agent %s: %w", strconv.Quote(a.cfg.Name), err)
+		}
+		ended <- nil
+		return a.result(end, end.Items)
+	})
+	if err != nil {
+		finish()
+		return agenttool.Result{}, fmt.Errorf("agent %s: %w", strconv.Quote(a.cfg.Name), err)
+	}
+	accepted := func(runID string) (agenttool.Result, error) {
+		finish()
+		return agenttool.Result{
+			Output:  openresponses.FunctionCallOutputData{Text: fmt.Sprintf("agent %s is working on it in the background as run %s (task %s); its answer will follow", strconv.Quote(a.cfg.Name), runID, t.ID())},
+			Details: ChildInfo{Agent: a.cfg.Name, RunID: runID},
+			Task:    t,
+		}, nil
+	}
+	select {
+	case runID := <-started:
+		return accepted(runID)
+	case err := <-ended:
+		// A run that started and ended before this goroutine looked is
+		// still a run that started: its end is the task's result.
+		select {
+		case runID := <-started:
+			return accepted(runID)
+		default:
+		}
+		finish()
 		if err == nil {
 			err = errors.New("child run produced no run_start")
 		}
