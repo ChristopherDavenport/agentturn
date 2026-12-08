@@ -147,6 +147,11 @@ var (
 type Agent struct {
 	cfg Config
 
+	// tasksOnce makes tasks, the agent's task owner and watchers
+	// (tasks.go, PROTOTYPE), on first use.
+	tasksOnce sync.Once
+	tasks     *agentTasks
+
 	// emitMu is the delivery barrier: one event reaches the subscribers
 	// at a time, whichever goroutine raised it.
 	emitMu sync.Mutex
@@ -1348,6 +1353,9 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 			resuming:    resuming,
 			notes:       held,
 			resumeNotes: notes,
+		}
+		if cfg.Tasks {
+			r.tasks, r.taskReturned = a.taskOwner(), a.taskReturned(runCtx, cfg.CancelTasksOnAbort)
 		}
 		end := r.run(ctx, prompts, approved, terminate)
 		cancel(nil)

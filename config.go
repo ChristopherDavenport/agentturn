@@ -215,6 +215,21 @@ type Config struct {
 	// MaxParallelTools bounds a parallel batch; zero means
 	// agenttool.DefaultMaxParallel.
 	MaxParallelTools int
+	// Tasks, when set, is the agent's consent to tasks (agenttool RFC
+	// 0002, PROTOTYPE): the agent puts an agenttool.Tasks on each call's
+	// context, so a tool that uses agenttool.RunAsTask answers at once
+	// and goes on as a task, and the agent waits on every Result.Task a
+	// call returns and delivers its end as the late result of that call,
+	// through the path [Agent.Accept] takes ([InputDeliver]). Only an
+	// [Agent] takes tasks: the low-level [Run] has nowhere to deliver a
+	// late result, and puts none on the context whatever this says.
+	Tasks bool
+	// CancelTasksOnAbort makes [Agent.Abort] cancel the tasks the run it
+	// aborts started, as a detached child on [RunContext] is today. By
+	// default an abort leaves tasks running: they are work the model
+	// went on without, and their late results wait queued for the next
+	// run, as any delivery an abort meets does.
+	CancelTasksOnAbort bool
 	// ToolRecorder, when set, is agenttool.Executor.Recorder for every
 	// batch: installed on each call's context, and on [RunContext] for
 	// the work a call leaves running, so a tool that writes a record

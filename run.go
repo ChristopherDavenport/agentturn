@@ -670,6 +670,11 @@ type runner struct {
 	// runCtx is the context RunContext hands a tool: the run's values,
 	// cancelled on abort and not when the run ends by itself.
 	runCtx context.Context
+	// tasks is the agent's task owner, put on every call's context; nil
+	// for the low-level loop and an agent that takes no tasks.
+	// taskReturned is told of each task a call's result hands back.
+	tasks        agenttool.Tasks
+	taskReturned func(p *callState, t agenttool.Task)
 	// resuming is set for a run Agent.Resume started, whose leading
 	// outputs answer pending calls rather than carry what the trigger
 	// sent.
@@ -2915,6 +2920,10 @@ type callState struct {
 	// call waits for it.
 	after []*callState
 	done  chan struct{}
+	// task is the task the tool's own result handed back, kept apart
+	// from result so an after-call hook that replaces the result does
+	// not orphan the work.
+	task agenttool.Task
 }
 
 // toolBatch runs the calls of a turn: preflight in order, execute,
@@ -2988,6 +2997,10 @@ func (r *runner) toolContext(ctx context.Context, tools agenttool.Set) context.C
 	if r.steered != nil {
 		ctx = context.WithValue(ctx, steeredKey{}, r.steered())
 	}
+	// The harness's consent to tasks (agenttool RFC 0002), or its
+	// absence: a Tasks inherited from a parent's call is removed, since
+	// this loop would not wait on it.
+	ctx = agenttool.ContextWithTasks(ctx, r.tasks)
 	// The turn is taken here, on the loop's goroutine: a tool that
 	// keeps its context past its batch and invokes from a goroutine of
 	// its own must not read a turn the loop is writing.
@@ -3186,6 +3199,9 @@ func (r *runner) execute(ctx context.Context, batch []*callState) error {
 			// reached it: settled through the hook, and cut if the
 			// hook refuses it too.
 			p.result, p.err = ev.Result, ev.Err
+			if ev.Err == nil {
+				p.task = ev.Result.Task
+			}
 			p.settled = true
 			if serr := r.settle(ctx, p); serr != nil && !p.ended {
 				p.cut, p.err, p.result = true, serr, agenttool.Result{}
@@ -3206,6 +3222,9 @@ func (r *runner) execute(ctx context.Context, batch []*callState) error {
 				return
 			}
 			p.result, p.err = ev.Result, ev.Err
+			if ev.Err == nil {
+				p.task = ev.Result.Task
+			}
 			p.settled = true
 			err = r.settle(ctx, p)
 			// settle ends the call before it delivers, so a call left
@@ -3613,6 +3632,18 @@ func (r *runner) finish(p *callState) error {
 		// carries the refusal and none.
 		p.trust = flowTrust(p.tool)
 	}
+	if p.task != nil {
+		// The result is the immediate one; the call's real result is
+		// the task's, which the agent delivers when it ends.
+		p.result.Task = nil
+		if r.taskReturned != nil && p.parent == "" {
+			r.taskReturned(p, p.task)
+		} else {
+			// A task this loop gave no consent for (a nested call's, or
+			// a tool that ignored the context): nobody would wait on it.
+			_ = p.task.Cancel(context.WithoutCancel(r.runCtx))
+		}
+	}
 	return r.emit(&ToolEnd{RunID: r.runID, Turn: p.turn, CallID: p.call.CallID, Name: p.call.Name, Result: p.result, Err: p.err, Blocked: p.blocked, Reason: p.reason, Parent: p.parent, Withdrawn: p.dispatchErr != nil, Cut: p.cut, Trust: p.trust.clone()})
 }
 
@@ -3723,6 +3754,9 @@ func (r *runner) invoke(ctx context.Context, tools agenttool.Set, turn int, name
 	if call, ok := agenttool.CallFrom(ctx); ok {
 		parent = call.ID
 	}
+	// A nested call's result goes to the tool that made it, not to the
+	// model, so no late result could be delivered for it: no consent.
+	ctx = agenttool.ContextWithTasks(ctx, nil)
 	// A nested call already on the record keeps its identity: the ID,
 	// and for one handed to its tool the key of that hand-off.
 	rec := r.match(parent, name, args)
