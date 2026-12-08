@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ChristopherDavenport/agenttool"
@@ -66,6 +67,10 @@ type liveTask struct {
 	// rec is the call's context for the records: the call and the
 	// recorder, without the run's cancellation.
 	rec context.Context
+	// byAbort is set when the agent cancelled the task for an abort
+	// (CancelTasksOnAbort): its end is queued for the next run, and
+	// starts none, which would undo the abort.
+	byAbort atomic.Bool
 }
 
 func (a *Agent) taskState() *agentTasks {
@@ -106,9 +111,9 @@ func (ts *agentTasks) Start(ctx context.Context, fn agenttool.TaskFunc) (agentto
 
 // taskReturned is the runner's hook for a call whose result handed back
 // a task.
-func (a *Agent) taskReturned(runCtx context.Context, cancelOnAbort bool) func(*callState, agenttool.Task) {
+func (a *Agent) taskReturned(cancelOnAbort bool) func(context.Context, *callState, agenttool.Task) {
 	ts := a.taskState()
-	return func(p *callState, t agenttool.Task) {
+	return func(runCtx context.Context, p *callState, t agenttool.Task) {
 		call := agenttool.Call{ID: p.call.CallID, Args: p.args, IdempotencyKey: p.key}
 		rec := agenttool.WithCall(context.WithoutCancel(runCtx), call)
 		// The started record carries the task's id beside the call: what
@@ -123,7 +128,13 @@ func (a *Agent) taskReturned(runCtx context.Context, cancelOnAbort bool) func(*c
 }
 
 func (ts *agentTasks) watch(rec context.Context, callID, name string, tool agenttool.Tool, t agenttool.Task, abort context.Context) {
-	_, resumable := tool.(agenttool.TaskResumer)
+	// Whether a task outlives this process is the task's owner's to
+	// say, not the tool's: every agenttool.New tool implements
+	// TaskResumer, set or not, so its presence says nothing. A task the
+	// agent's own LocalTasks runs ends with the process for certain;
+	// any other is kept at close, and a resume finds out.
+	_, owned := ts.local.Get(t.ID())
+	resumable := !owned
 	lt := &liveTask{callID: callID, tool: name, task: t, resumable: resumable, rec: rec}
 	ts.mu.Lock()
 	if ts.closed {
@@ -136,7 +147,10 @@ func (ts *agentTasks) watch(rec context.Context, callID, name string, tool agent
 	ts.mu.Unlock()
 	var stopAbort func() bool
 	if abort != nil {
-		stopAbort = context.AfterFunc(abort, func() { _ = t.Cancel(context.Background()) })
+		stopAbort = context.AfterFunc(abort, func() {
+			lt.byAbort.Store(true)
+			_ = t.Cancel(context.Background())
+		})
 	}
 	go func() {
 		defer ts.wg.Done()
@@ -181,6 +195,13 @@ func (ts *agentTasks) end(lt *liveTask) {
 	trig := Trigger{Kind: TriggerTask, Ref: lt.callID, Source: lt.tool, Extra: map[string]any{"task": lt.task.ID(), "status": string(st.Status)}}
 	item := lateResultItem(lt.callID, lt.tool, st)
 	ctx := ContextWithTrigger(ts.hostContext(), trig)
+	if lt.byAbort.Load() {
+		err := ts.a.Redeliver(ctx, item)
+		if ts.delivered != nil {
+			ts.delivered(LateResult{CallID: lt.callID, Tool: lt.tool, State: st, Item: item, Trigger: trig}, nil, err)
+		}
+		return
+	}
 	for {
 		d, err := ts.a.Accept(ctx, item)
 		if errors.Is(err, ErrHeld) {

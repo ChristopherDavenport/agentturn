@@ -674,7 +674,7 @@ type runner struct {
 	// for the low-level loop and an agent that takes no tasks.
 	// taskReturned is told of each task a call's result hands back.
 	tasks        agenttool.Tasks
-	taskReturned func(p *callState, t agenttool.Task)
+	taskReturned func(runCtx context.Context, p *callState, t agenttool.Task)
 	// resuming is set for a run Agent.Resume started, whose leading
 	// outputs answer pending calls rather than carry what the trigger
 	// sent.
@@ -3637,7 +3637,7 @@ func (r *runner) finish(p *callState) error {
 		// the task's, which the agent delivers when it ends.
 		p.result.Task = nil
 		if r.taskReturned != nil && p.parent == "" {
-			r.taskReturned(p, p.task)
+			r.taskReturned(r.runCtx, p, p.task)
 		} else {
 			// A task this loop gave no consent for (a nested call's, or
 			// a tool that ignored the context): nobody would wait on it.

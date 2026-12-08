@@ -1355,7 +1355,7 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 			resumeNotes: notes,
 		}
 		if cfg.Tasks {
-			r.tasks, r.taskReturned = a.taskOwner(), a.taskReturned(runCtx, cfg.CancelTasksOnAbort)
+			r.tasks, r.taskReturned = a.taskOwner(), a.taskReturned(cfg.CancelTasksOnAbort)
 		}
 		end := r.run(ctx, prompts, approved, terminate)
 		cancel(nil)
