@@ -5,6 +5,40 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (experimental, agenttool RFC 0002 draft 0.5): the agent takes
+  tasks. With `Config.Tasks` it puts an `agenttool.Tasks` on every
+  call's context, so a tool may answer at once with a task
+  (`agenttool.RunAsTask`); the agent waits on the task off the run and
+  delivers its end as the call's late result, under the call's
+  `CalleeTrigger`, framed as untrusted data with the labels the call's
+  output carried (`LateResultItem`, or `Config.FrameLateResult`), whole,
+  parts included. A late result joins the run in flight or starts one.
+  The agent's own tasks keep their output for `agenttool.TaskOutput`.
+  `Agent.Tasks` lists the tasks in motion.
+- Added: an abort cancels the tasks its run started, with the reason
+  `aborted` (`CancelReasonAborted`), and their ends wait for the next
+  run; `Config.KeepTasksOnAbort` leaves them running. A host cancelling
+  the run's context after the run ended is no abort.
+  `Agent.CloseTasks` cancels the tasks the agent owns
+  (`CancelReasonSessionClosed`) and keeps the rest (`KeptTask`).
+- Added: `Agent.ResumeTask` and `Agent.ResumeTaskNamed` find a task
+  again after a restart from its started record, through the call's
+  tool (`agenttool.TaskResumer`); a task the tool cannot find is
+  recorded lost and its failed late result waits for the next run.
+  `Config.RedeliverLate` lets a recording host queue such a result
+  durably (`session.Recorder.Redeliver`).
+- Added: `session.ReplayAnswers` never runs again a call that started
+  a task, ended or not: it answers it with an output saying its result
+  follows. `session.OpenTasks` lists the tasks a session started and
+  never ended, for a host to resume.
+- Added: `tools/agent`'s `WithDetach` child runs as a task under a
+  parent that takes tasks: the parent delivers the child's answer as
+  the call's late result, and the `WithDetach` function is not called.
+  Without one, `WithDetach` is as before.
+- Dependencies: agenttool with RFC 0002 (tasks and events).
+
 ## v0.0.46 - 2026-12-06
 
 - Fixed: `Agent.DropQueued` replaced the steer signal even when no
