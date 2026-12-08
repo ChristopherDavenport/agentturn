@@ -147,6 +147,11 @@ var (
 type Agent struct {
 	cfg Config
 
+	// tasksOnce makes tasks, the agent's tasks and their watchers
+	// (Config.Tasks), on first use.
+	tasksOnce sync.Once
+	tasks     *agentTasks
+
 	// emitMu is the delivery barrier: one event reaches the subscribers
 	// at a time, whichever goroutine raised it.
 	emitMu sync.Mutex
@@ -1349,7 +1354,16 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 			notes:       held,
 			resumeNotes: notes,
 		}
+		if cfg.Tasks {
+			r.tasks = a.taskState()
+		}
 		end := r.run(ctx, prompts, approved, terminate)
+		if r.tasks != nil {
+			// An abort is an Abort or the run's context cancelled while
+			// the run is still going, read before the cancel below; the
+			// context cancelled once the run has ended is no abort.
+			r.tasks.runEnded(runID, end.Reason == ReasonAborted || ctx.Err() != nil, cfg.KeepTasksOnAbort)
+		}
 		cancel(nil)
 
 		a.mu.Lock()

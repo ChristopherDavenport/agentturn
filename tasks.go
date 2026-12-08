@@ -1,0 +1,631 @@
+package agentturn
+
+// The harness's part of agenttool RFC 0002 for tasks, Part I and Part
+// III, for an [Agent] whose [Config.Tasks] is set. Experimental: it
+// follows the RFC's draft and changes with it.
+//
+// The agent puts an agenttool.Tasks on every call's context. A tool
+// that uses agenttool.RunAsTask then answers at once and hands back its
+// task in Result.Task. The run appends the immediate result as the
+// call's output and hands the task here: the agent makes sure the
+// started record is there, waits on the task's Done off the run, writes
+// the ended record, and delivers the late result as an input naming the
+// call, the way [Agent.Accept] delivers ([InputDeliver]).
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/ChristopherDavenport/agenttool"
+	"github.com/ChristopherDavenport/openresponses"
+)
+
+// The reasons the agent cancels a task with
+// (agenttool.ContextWithCancelReason). agenttool's LocalTasks puts the
+// reason in the cancelled state's message and in the ended record's
+// reason, "cancelled: aborted" and "cancelled: session closed", and the
+// agent writes the same for a task of another owner.
+//
+// Experimental: agenttool RFC 0002.
+const (
+	// CancelReasonAborted is the reason of a task cancelled because the
+	// run that started it was aborted.
+	CancelReasonAborted = "aborted"
+	// CancelReasonSessionClosed is the reason of a task cancelled by
+	// [Agent.CloseTasks].
+	CancelReasonSessionClosed = "session closed"
+)
+
+// taskOutputKeep is how many bytes of what each task's work prints the
+// agent keeps, for a host's tool that reads a task's output while it
+// runs (agenttool RFC 0002, Output while it runs).
+const taskOutputKeep = 64 << 10
+
+// heldRetry is how long the agent waits before delivering a late result
+// again when [Agent.WhileIdle] held the agent.
+const heldRetry = 10 * time.Millisecond
+
+// ErrTasksClosed is the error of a task started after
+// [Agent.CloseTasks], and of an [Agent.ResumeTask] made after it.
+//
+// Experimental: agenttool RFC 0002.
+var ErrTasksClosed = errors.New("agentturn: the agent's tasks are closed")
+
+// KeptTask is a task [Agent.CloseTasks] left running: one of another
+// owner, a remote server's, which may outlive the process. Its started
+// record stays open, so a resumed session finds it again by TaskID
+// ([Agent.ResumeTask]).
+//
+// Experimental: agenttool RFC 0002.
+type KeptTask struct {
+	CallID, Tool, TaskID string
+}
+
+// LateResult is a task's end as the agent delivers it: the end of the
+// task the call CallID, of the tool Tool, handed back. A
+// [Config.FrameLateResult] hook is given it with Item nil and returns
+// the item to deliver.
+//
+// Experimental: agenttool RFC 0002.
+type LateResult struct {
+	CallID, Tool string
+	// State is the task's terminal state: completed with its result,
+	// failed with its error, or cancelled with its reason as Message.
+	State agenttool.TaskState
+	// Item is the item delivered, once framed.
+	Item openresponses.Item
+	// Trigger is the call's callee trigger ([CalleeTrigger]) with the
+	// tool as its source and the task's status as the Extra member
+	// "status": the source the delivered item carries, which names the
+	// call (agenttool RFC 0002, Part III, Provenance).
+	Trigger Trigger
+	// Trust is the trust the call's immediate output had, its tool's
+	// flow ([ToolEnd.Trust]), nil when the tool states none. A late
+	// result is never framed with less (Part III, Trust).
+	Trust *Trust
+}
+
+// agentTasks is an agent's tasks: the agenttool.Tasks it puts on its
+// calls' contexts, and the watchers of every task a call handed back.
+type agentTasks struct {
+	a *Agent
+	// local runs the tasks the agent's own calls start, and writes
+	// their records. Its tasks end with the process.
+	local agenttool.LocalTasks
+	// closed is done by CloseTasks, which stops every watcher.
+	closed     context.Context
+	closeTasks context.CancelFunc
+	mu         sync.Mutex
+	live       map[string]*liveTask
+	isClosed   bool
+	watchers   sync.WaitGroup
+	// delivered, when set, is told of each late result once the agent
+	// delivered it, or failed to: the Delivery for one Accept took, nil
+	// for one queued without starting a run. Tests read it.
+	delivered func(LateResult, *Delivery, error)
+}
+
+// liveTask is a task the agent waits on, for the call that handed it
+// back.
+type liveTask struct {
+	callID, tool string
+	trust        *Trust
+	task         agenttool.Task
+	// runID is the run whose call handed the task back, empty for a
+	// task a resume found again.
+	runID string
+	// foreign is set for a task the agent's LocalTasks does not run: a
+	// remote server's, or one a resume found. The agent writes its
+	// records, and CloseTasks leaves it running.
+	foreign bool
+	// rec is the call's context for the records: the call and the
+	// recorder, without cancellation.
+	rec context.Context
+	// mu guards why and quiet.
+	mu sync.Mutex
+	// why is the reason the agent cancelled the task with, empty when it
+	// did not.
+	why string
+	// quiet queues the late result for the next run and starts none: a
+	// task an abort cancelled, whose end starting a run would undo the
+	// abort, and a task a resume found lost.
+	quiet bool
+}
+
+func (lt *liveTask) cancel(why string, quiet bool) {
+	lt.mu.Lock()
+	if lt.why == "" {
+		lt.why = why
+	}
+	lt.quiet = lt.quiet || quiet
+	lt.mu.Unlock()
+	_ = lt.task.Cancel(agenttool.ContextWithCancelReason(context.Background(), why))
+}
+
+// taskState returns the agent's tasks, made on first use.
+func (a *Agent) taskState() *agentTasks {
+	a.tasksOnce.Do(func() {
+		closed, closeTasks := context.WithCancel(context.Background())
+		a.tasks = &agentTasks{a: a, closed: closed, closeTasks: closeTasks, live: map[string]*liveTask{}}
+		a.tasks.local.KeepOutput = taskOutputKeep
+	})
+	return a.tasks
+}
+
+// Start implements agenttool.Tasks. The work keeps every value of the
+// call's context, a tool's inbox and whatever else a tool or a wrapper
+// put there (agenttool RFC 0002, Starting a task), but for the agent's
+// own values scoped to the call's batch, which the work may not use once
+// the batch is over: the transcript, the invoker, the steer signal, the
+// note sink, and the mark that tells [Agent.Deliver] it is called from
+// inside the run. LocalTasks detaches the work from the call's
+// cancellation and writes the task's records.
+func (ts *agentTasks) Start(ctx context.Context, fn agenttool.TaskFunc) (agenttool.Task, error) {
+	ts.mu.Lock()
+	closed := ts.isClosed
+	ts.mu.Unlock()
+	if closed {
+		return nil, ErrTasksClosed
+	}
+	ctx = context.WithValue(ctx, transcriptKey{}, Transcript(nil))
+	for _, k := range []any{invokerKey{}, steeredKey{}, noteSinkKey{}, inRunKey{ts.a}} {
+		ctx = context.WithValue(ctx, k, nil)
+	}
+	return ts.local.Start(ctx, fn)
+}
+
+// returned takes the task the call p of the run runID handed back.
+// runCtx is the run's [RunContext], whose values the records are
+// written with.
+func (ts *agentTasks) returned(runCtx context.Context, runID string, p *callState) {
+	call := agenttool.Call{ID: p.call.CallID, Args: p.args, IdempotencyKey: p.key}
+	rec := agenttool.WithCall(context.WithoutCancel(runCtx), call)
+	_, owned := ts.local.Get(p.task.ID())
+	if !owned {
+		// LocalTasks wrote the started record of its own task before
+		// the work ran; a task of another owner is recorded here, on
+		// seeing its handle. Its id beside the call is what tells a
+		// resumed session that the call's work began.
+		_ = agenttool.BackgroundStart(rec, agenttool.BackgroundKindTask, p.task.ID())
+	}
+	ts.watch(&liveTask{
+		callID:  p.call.CallID,
+		tool:    p.call.Name,
+		trust:   flowTrust(p.tool),
+		task:    p.task,
+		runID:   runID,
+		foreign: !owned,
+		rec:     rec,
+	})
+}
+
+// runEnded is told the run runID ended, and whether it was aborted: a
+// call to [Agent.Abort], or the run's context cancelled while it was
+// still going. An abort cancels the tasks the run's calls handed back,
+// unless keep says otherwise (agenttool RFC 0002, The harness's part,
+// step 5). The run's context cancelled after it ended, a host tearing
+// down, is no abort, and leaves them to [Agent.CloseTasks].
+func (ts *agentTasks) runEnded(runID string, aborted, keep bool) {
+	if !aborted || keep {
+		return
+	}
+	ts.mu.Lock()
+	var cut []*liveTask
+	for _, lt := range ts.live {
+		if lt.runID == runID {
+			cut = append(cut, lt)
+		}
+	}
+	ts.mu.Unlock()
+	for _, lt := range cut {
+		lt.cancel(CancelReasonAborted, true)
+	}
+}
+
+// watch waits on lt's task off the run and ends it.
+func (ts *agentTasks) watch(lt *liveTask) {
+	ts.mu.Lock()
+	if ts.isClosed {
+		ts.mu.Unlock()
+		// A task of another owner stays running, its started record
+		// open, as CloseTasks leaves one; the agent's own ends with it.
+		if !lt.foreign {
+			lt.cancel(CancelReasonSessionClosed, true)
+		}
+		return
+	}
+	ts.live[lt.task.ID()] = lt
+	ts.watchers.Add(1)
+	ts.mu.Unlock()
+	go func() {
+		defer ts.watchers.Done()
+		select {
+		case <-lt.task.Done():
+		case <-ts.closed.Done():
+			if lt.foreign {
+				ts.forget(lt)
+				return
+			}
+			lt.cancel(CancelReasonSessionClosed, true)
+			<-lt.task.Done()
+		}
+		ts.end(lt)
+	}()
+}
+
+// forget drops lt from the live tasks, and its task from LocalTasks.
+func (ts *agentTasks) forget(lt *liveTask) {
+	ts.mu.Lock()
+	delete(ts.live, lt.task.ID())
+	ts.mu.Unlock()
+	ts.local.Forget(lt.task.ID())
+}
+
+// end records and delivers the end of lt's task.
+func (ts *agentTasks) end(lt *liveTask) {
+	ts.forget(lt)
+	st, err := lt.task.State(context.Background())
+	if err != nil {
+		st = agenttool.TaskState{ID: lt.task.ID(), Status: agenttool.TaskFailed, Err: err, Message: err.Error()}
+	}
+	if errors.Is(st.Err, agenttool.ErrTaskDetached) {
+		// The handle stopped following the task, which may still run
+		// at its owner: no ended record and no late result, so a resumed
+		// session looks for it again (RFC 0002, The handle).
+		return
+	}
+	lt.mu.Lock()
+	why, quiet := lt.why, lt.quiet
+	lt.mu.Unlock()
+	if why != "" && st.Status == agenttool.TaskCancelled {
+		st.Message = why
+	}
+	if lt.foreign {
+		// LocalTasks writes the ended record of its own tasks.
+		_ = agenttool.BackgroundEnd(lt.rec, agenttool.BackgroundKindTask, lt.task.ID(), endReason(st))
+	}
+	ts.mu.Lock()
+	closed := ts.isClosed
+	ts.mu.Unlock()
+	if closed {
+		// No run will take it (step 6).
+		return
+	}
+	trig := CalleeTrigger(lt.callID, lt.task.ID())
+	trig.Source = lt.tool
+	if trig.Extra == nil {
+		trig.Extra = map[string]any{}
+	}
+	trig.Extra["status"] = string(st.Status)
+	late := LateResult{CallID: lt.callID, Tool: lt.tool, State: st, Trigger: trig, Trust: lt.trust.clone()}
+	late.Item = ts.frame(late)
+	ctx := ContextWithTrigger(ts.a.hostContext(), trig)
+	if quiet {
+		// Queued for the next run, starting none.
+		ts.a.mu.Lock()
+		redeliver := ts.a.cfg.RedeliverLate
+		ts.a.mu.Unlock()
+		if redeliver != nil {
+			err = redeliver(ctx, ts.a, late.Item)
+		} else {
+			err = ts.a.Redeliver(ctx, late.Item)
+		}
+		ts.report(late, nil, err)
+		return
+	}
+	for {
+		d, err := ts.a.Accept(ctx, late.Item)
+		if errors.Is(err, ErrHeld) {
+			// WhileIdle holds the agent for a change of a few steps.
+			select {
+			case <-time.After(heldRetry):
+				continue
+			case <-ts.closed.Done():
+			}
+		}
+		ts.report(late, d, err)
+		return
+	}
+}
+
+func (ts *agentTasks) report(late LateResult, d *Delivery, err error) {
+	if ts.delivered != nil {
+		ts.delivered(late, d, err)
+	}
+}
+
+// endReason is the reason of a task's ended record: its status, and
+// after it what ended it (agenttool RFC 0002, The records).
+func endReason(st agenttool.TaskState) string {
+	switch {
+	case errors.Is(st.Err, agenttool.ErrTaskLost):
+		reason := "lost"
+		what := strings.TrimPrefix(strings.TrimPrefix(st.Err.Error(), agenttool.ErrTaskLost.Error()), ": ")
+		if what != "" {
+			reason += ": " + what
+		}
+		return reason
+	case st.Status == agenttool.TaskFailed && st.Err != nil:
+		return fmt.Sprintf("%s: %v", st.Status, st.Err)
+	case st.Status != agenttool.TaskCompleted && st.Message != "":
+		return string(st.Status) + ": " + st.Message
+	}
+	return string(st.Status)
+}
+
+// hostContext is the context a late result is delivered under: the
+// values of the last run's context, which a host's recorder values ride
+// on, without its cancellation.
+func (a *Agent) hostContext() context.Context {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.lastCtx != nil {
+		return a.lastCtx
+	}
+	return context.Background()
+}
+
+// frame is the item a late result is delivered as: the host's
+// [Config.FrameLateResult], or [LateResultItem]. Whatever the host
+// returns, the agent keeps the two rules of agenttool RFC 0002 Part III:
+// the item names its call, its source being the callee trigger when the
+// host set none, and it is no more trusted than the call's output, the
+// tool's flow labels merged into the trust the host set and untrusted
+// when it set none. A hook that fails, or returns nil, gets the default,
+// so a late result is never lost to it.
+func (ts *agentTasks) frame(late LateResult) openresponses.Item {
+	ts.a.mu.Lock()
+	hook := ts.a.cfg.FrameLateResult
+	ts.a.mu.Unlock()
+	if hook != nil {
+		if item, err := hook(late); err == nil && item != nil {
+			if item, err = floorProvenance(item, late); err == nil {
+				return item
+			}
+		}
+	}
+	item, err := LateResultItem(late)
+	if err != nil {
+		// Only a source WithProvenance refuses; the item is still
+		// marked untrusted.
+		item, _ = WithProvenance(lateResultMessage(late), Provenance{Trust: lateTrust(late.Trust)})
+	}
+	return item
+}
+
+// floorProvenance raises item's provenance to what Part III requires of
+// a late result, keeping what the host set beyond it.
+func floorProvenance(item openresponses.Item, late LateResult) (openresponses.Item, error) {
+	p, _ := ProvenanceOf(item)
+	if p.Source.IsZero() {
+		p.Source = late.Trigger
+	}
+	switch {
+	case p.Trust == nil:
+		p.Trust = lateTrust(late.Trust)
+	case late.Trust != nil:
+		p.Trust = &Trust{Reads: mergeLabels(p.Trust.Reads, late.Trust.Reads)}
+	}
+	return WithProvenance(item, p)
+}
+
+// LateResultItem is the agent's default frame for a late result: a user
+// message that names the call and the task and says how it ended, then
+// the whole result, every part and not only its text, or the failure,
+// or the cancellation. Its source is the callee trigger, and its trust
+// is untrusted, with every label the call's own output carried: a late
+// result is data the work produced, not the person's words, and no more
+// trusted for arriving later (agenttool RFC 0002, Part III). A
+// [Config.FrameLateResult] hook may wrap it.
+//
+// Experimental: agenttool RFC 0002.
+func LateResultItem(late LateResult) (openresponses.Item, error) {
+	return WithProvenance(lateResultMessage(late), Provenance{Source: late.Trigger, Trust: lateTrust(late.Trust)})
+}
+
+// lateTrust is untrusted, with the labels the call's output had.
+func lateTrust(call *Trust) *Trust {
+	var reads []agenttool.Label
+	if call != nil {
+		reads = call.Reads
+	}
+	return &Trust{Reads: mergeLabels([]agenttool.Label{agenttool.LabelUntrusted}, reads)}
+}
+
+// mergeLabels is a followed by the labels of b it lacks.
+func mergeLabels(a, b []agenttool.Label) []agenttool.Label {
+	out := append([]agenttool.Label(nil), a...)
+	for _, l := range b {
+		if !slices.Contains(out, l) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// lateResultMessage is a task's end as the model reads it. The call
+// already has its output, the immediate one, so the message names the
+// call, then gives the result's parts as they are, or its text.
+func lateResultMessage(late LateResult) *openresponses.Message {
+	st := late.State
+	head := fmt.Sprintf("[The late result of your call %s (%s), task %s: %s.]", late.CallID, late.Tool, st.ID, st.Status)
+	switch st.Status {
+	case agenttool.TaskCompleted:
+		if st.Result == nil {
+			return openresponses.UserText(head)
+		}
+		out := st.Result.Output
+		if out.Parts != nil {
+			parts := openresponses.Contents{&openresponses.InputText{Text: head}}
+			return openresponses.UserMessage(append(parts, out.Parts...)...)
+		}
+		return openresponses.UserText(head + "\n" + out.Text)
+	case agenttool.TaskFailed:
+		body := st.Message
+		if st.Err != nil {
+			body = st.Err.Error()
+		}
+		return openresponses.UserText(head + "\n" + body)
+	case agenttool.TaskCancelled:
+		if st.Message != "" {
+			return openresponses.UserText(head + "\n" + fmt.Sprintf("The task was cancelled (%s) before it produced a result.", st.Message))
+		}
+		return openresponses.UserText(head + "\nThe task was cancelled before it produced a result.")
+	}
+	return openresponses.UserText(head)
+}
+
+// Tasks returns the tasks of the agent's calls that are still running,
+// keyed by the ID of the call that handed each back: what a host offers
+// the model to wait on, read or cancel (agenttool RFC 0002, The
+// harness's part, step 4). A task the agent's own calls started is
+// agenttool's LocalTasks', and implements agenttool.TaskOutput, keeping
+// the last 64 KiB its work printed.
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) Tasks() map[string]agenttool.Task {
+	ts := a.taskState()
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	out := make(map[string]agenttool.Task, len(ts.live))
+	for _, lt := range ts.live {
+		out[lt.callID] = lt.task
+	}
+	return out
+}
+
+// CloseTasks ends the agent's tasks, for a host closing its session
+// (agenttool RFC 0002, The harness's part, step 6). A task the agent
+// started itself ends with the process, so it is cancelled with the
+// reason [CancelReasonSessionClosed], which its ended record says. A
+// task of another owner, a server's, may outlive the process: it is left
+// running with its started record open, so a resumed session finds it
+// again by id ([Agent.ResumeTask]), and returned. No late result is
+// delivered for either, since no run will take it. CloseTasks waits for
+// the agent to have let go of every task, or for ctx; a task started or
+// resumed after it is refused with [ErrTasksClosed].
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) CloseTasks(ctx context.Context) ([]KeptTask, error) {
+	ts := a.taskState()
+	ts.mu.Lock()
+	ts.isClosed = true
+	var kept []KeptTask
+	for id, lt := range ts.live {
+		if lt.foreign {
+			kept = append(kept, KeptTask{CallID: lt.callID, Tool: lt.tool, TaskID: id})
+		}
+	}
+	ts.mu.Unlock()
+	ts.closeTasks()
+	done := make(chan struct{})
+	go func() { ts.watchers.Wait(); close(done) }()
+	select {
+	case <-done:
+		return kept, nil
+	case <-ctx.Done():
+		return kept, ctx.Err()
+	}
+}
+
+// ResumeTask finds again, on resuming a session, the task the call
+// callID handed back before the process ended (agenttool RFC 0002,
+// Replay and resume). started is the call's latest started record of
+// kind task with no ended record after it; tool is the call's tool,
+// which agenttool.ResumeTaskOf asks for the task. The call is never run
+// again.
+//
+// A task the tool finds is waited on as any other, and its end is
+// delivered as the call's late result, starting a run when the agent is
+// idle. A task it cannot find, because it does not resume tasks or
+// answers agenttool.ErrTaskLost, is lost: its ended record says "lost"
+// and what the tool did, and its late result, failed, is queued for the
+// next run without starting one ([Config.RedeliverLate]), so no call
+// waits forever and the person's next prompt takes it. A nil tool, one
+// the agent no longer has, loses the task too.
+//
+// The records are written with ctx's values, and [Config.ToolRecorder]
+// when it is set. ResumeTask returns [ErrTasksClosed] after
+// [Agent.CloseTasks].
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) ResumeTask(ctx context.Context, callID string, tool agenttool.Tool, started agenttool.Background) error {
+	name := ""
+	if tool != nil {
+		name = tool.Name()
+	}
+	return a.resumeTask(ctx, callID, name, tool, started)
+}
+
+// ResumeTaskNamed is [Agent.ResumeTask] for a host that has the call's
+// tool by name, as a session's record names it: the agent finds the
+// tool among its own ([Config.ResolveTools]). A tool it no longer has
+// leaves the task lost.
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) ResumeTaskNamed(ctx context.Context, callID, toolName string, started agenttool.Background) error {
+	a.mu.Lock()
+	cfg := a.cfg
+	a.mu.Unlock()
+	var tool agenttool.Tool
+	for _, t := range cfg.ResolveTools(ctx) {
+		if t.Name() == toolName {
+			tool = t
+			break
+		}
+	}
+	return a.resumeTask(ctx, callID, toolName, tool, started)
+}
+
+func (a *Agent) resumeTask(ctx context.Context, callID, name string, tool agenttool.Tool, started agenttool.Background) error {
+	ts := a.taskState()
+	ts.mu.Lock()
+	closed := ts.isClosed
+	ts.mu.Unlock()
+	if closed {
+		return ErrTasksClosed
+	}
+	a.mu.Lock()
+	recorder := a.cfg.ToolRecorder
+	a.mu.Unlock()
+	rec := agenttool.WithCall(context.WithoutCancel(ctx), agenttool.Call{ID: callID})
+	if recorder != nil {
+		rec = agenttool.ContextWithRecorder(rec, recorder)
+	}
+	lt := &liveTask{callID: callID, tool: name, trust: flowTrust(tool), foreign: true, rec: rec}
+	var err error
+	if tool == nil {
+		err = fmt.Errorf("%w: agentturn: the agent has no tool %q", agenttool.ErrTaskLost, name)
+	} else {
+		lt.task, err = agenttool.ResumeTaskOf(ctx, tool, started)
+		if err != nil && !errors.Is(err, agenttool.ErrTaskLost) {
+			err = fmt.Errorf("%w: %w", agenttool.ErrTaskLost, err)
+		}
+	}
+	if err != nil {
+		lt.task, lt.quiet = lostTask{id: started.ID, err: err}, true
+	}
+	ts.watch(lt)
+	return nil
+}
+
+// lostTask is a task its owner no longer has: failed with an error
+// wrapping agenttool.ErrTaskLost, ended from the start.
+type lostTask struct {
+	id  string
+	err error
+}
+
+var closedDone = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
+
+func (l lostTask) ID() string { return l.id }
+func (l lostTask) State(context.Context) (agenttool.TaskState, error) {
+	return agenttool.TaskState{ID: l.id, Status: agenttool.TaskFailed, Err: l.err, Message: l.err.Error()}, nil
+}
+func (l lostTask) Done() <-chan struct{}        { return closedDone }
+func (l lostTask) Cancel(context.Context) error { return nil }
