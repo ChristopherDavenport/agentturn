@@ -882,6 +882,9 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 	if a.opts.spawn != nil {
 		a.opts.spawn(call.ID, child)
 	}
+	// The parent's consent to tasks is the call's, which the run's
+	// context below does not carry.
+	tasks, asTask := agenttool.TasksFrom(ctx)
 	if a.opts.detach != nil {
 		// The child outlives the call: it runs on the run's context,
 		// with the call on it for the child's own tools and hooks.
@@ -916,7 +919,7 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 			done = true
 			mu.Unlock()
 		}
-		if tasks, ok := agenttool.TasksFrom(ctx); ok {
+		if asTask {
 			return a.detachedTask(ctx, tasks, child, prompts, started, finish)
 		}
 		return a.detached(ctx, call, child, prompts, started, finish)

@@ -11,6 +11,8 @@ import (
 
 	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/agentturn"
+	"github.com/ChristopherDavenport/openresponses"
+	"github.com/ChristopherDavenport/openresponses/echo"
 )
 
 // refusingTasks is a task capability that starts nothing.
@@ -24,7 +26,9 @@ func (refusingTasks) Start(context.Context, agenttool.TaskFunc) (agenttool.Task,
 // (agenttool RFC 0002): the child's run is the task's work, the call
 // returns with the task once the run has started, the run's end is the
 // task's result, the task's cancellation cuts the child, and the
-// WithDetach function is never called.
+// WithDetach function is never called; under an agentturn parent with
+// Config.Tasks, the child's answer comes back to the parent as the
+// call's late result.
 func TestDetachAsTask(t *testing.T) {
 	cases := []struct {
 		name string
@@ -122,6 +126,58 @@ func TestDetachAsTask(t *testing.T) {
 		}
 		if res.Task != nil {
 			t.Errorf("result hands back a task: %+v", res)
+		}
+	})
+	t.Run("the parent delivers the child's answer", func(t *testing.T) {
+		release := make(chan struct{})
+		child := New(agentturn.Config{Name: "worker", Model: gate{release}},
+			WithDetach(func(callID string, _ *agentturn.RunEnd) {
+				t.Errorf("WithDetach function called for %s", callID)
+			}))
+		parent := agentturn.New(agentturn.Config{Model: &echo.Adapter{}, Tools: []agenttool.Tool{child}, Tasks: true})
+		late := make(chan agentturn.TurnInput, 1)
+		parent.Subscribe(func(_ context.Context, ev agentturn.Event) error {
+			if ts, ok := ev.(*agentturn.TurnStart); ok {
+				for _, in := range ts.Arrived {
+					if in.Mode == agentturn.InputDeliver {
+						select {
+						case late <- in:
+						default:
+						}
+					}
+				}
+			}
+			return nil
+		})
+		end, err := parent.Prompt(context.Background(), openresponses.UserText("start it"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out *openresponses.FunctionCallOutput
+		for _, item := range end.Items {
+			if o, ok := item.(*openresponses.FunctionCallOutput); ok {
+				out = o
+			}
+		}
+		if out == nil || !strings.Contains(out.Output.Text, "(task ") {
+			t.Fatalf("the call's immediate output = %+v", out)
+		}
+		if n := len(parent.Tasks()); n != 1 {
+			t.Fatalf("parent's running tasks = %d, want 1", n)
+		}
+		close(release)
+		var in agentturn.TurnInput
+		select {
+		case in = <-late:
+		case <-time.After(3 * time.Second):
+			t.Fatal("the child's answer never reached the parent")
+		}
+		msg, ok := in.Item.(*openresponses.Message)
+		if !ok || in.Trigger.Ref != out.CallID || !strings.Contains(msg.Text(), out.CallID) || !strings.Contains(msg.Text(), "completed") {
+			t.Errorf("late result %+v does not name the call %s as completed", in, out.CallID)
+		}
+		if _, err := parent.CloseTasks(context.Background()); err != nil {
+			t.Fatal(err)
 		}
 	})
 }
