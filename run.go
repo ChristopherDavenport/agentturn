@@ -684,6 +684,10 @@ type runner struct {
 	// contexts carry, nil for the low-level loop and an agent with
 	// neither Config.Events nor Config.Consent (agenttool RFC 0002).
 	agent *Agent
+	// consents is the consent the harness decided for each of the run's
+	// calls, which the recorder stamps on the started records of their
+	// work ([stampConsent]).
+	consents callConsents
 	// resuming is set for a run Agent.Resume started, whose leading
 	// outputs answer pending calls rather than carry what the trigger
 	// sent.
@@ -1223,8 +1227,13 @@ func (r *runner) run(ctx context.Context, prompts openresponses.Items, approved 
 	ctx = ContextWithRunID(ctx, r.runID)
 	r.runCtx = ContextWithRunID(r.runCtx, r.runID)
 	if r.cfg.ToolRecorder != nil {
-		// A record a background job writes goes where its call's would.
-		r.runCtx = agenttool.ContextWithRecorder(r.runCtx, r.cfg.ToolRecorder)
+		// A record a background job writes goes where its call's would,
+		// stamped with its call's consent.
+		r.runCtx = agenttool.ContextWithRecorder(r.runCtx, r.recorder())
+	} else if fn, ok := agenttool.RecorderFrom(r.runCtx); ok {
+		// One the run's context carried stamps none: no record of the
+		// harness's, no consent.
+		r.runCtx = agenttool.ContextWithRecorder(r.runCtx, stampConsent(fn, noConsent))
 	}
 	ctx = context.WithValue(ctx, runContextKey{}, r.runCtx)
 	r.ctx = ctx
@@ -2924,6 +2933,10 @@ type callState struct {
 	// and read by the loop once the executor has handed back the
 	// call's result (agenttool RFC 0002).
 	consent string
+	// personApproved says a person approved the call, held, through
+	// Agent.Resume, set before the call is dispatched
+	// ([ConsentCall.Approved]).
+	personApproved bool
 	// trust is what the flow its tool states gives the call's output,
 	// set by finish for a call its tool ran, nil for one whose tool
 	// states no flow or never ran.
@@ -3020,11 +3033,10 @@ func (r *runner) toolContext(ctx context.Context, tools agenttool.Set) context.C
 	} else {
 		ctx = agenttool.ContextWithTasks(ctx, nil)
 	}
-	// A call's inbox and its consent are its own, put on its context as
-	// it runs (callContext): neither is inherited from a parent's call,
-	// so no producer is granted what its own call was not.
+	// A call's inbox is its own, put on its context as it runs
+	// (callTool): none is inherited from a parent's call, so no producer
+	// is granted what its own call was not.
 	ctx = agenttool.ContextWithEvents(ctx, nil)
-	ctx = agenttool.ContextWithConsent(ctx, "")
 	// The turn is taken here, on the loop's goroutine: a tool that
 	// keeps its context past its batch and invokes from a goroutine of
 	// its own must not read a turn the loop is writing.
@@ -3032,6 +3044,16 @@ func (r *runner) toolContext(ctx context.Context, tools agenttool.Set) context.C
 	return context.WithValue(ctx, invokerKey{}, invoker(func(ctx context.Context, name string, args json.RawMessage) (agenttool.Result, error) {
 		return r.invoke(ctx, tools, turn, name, args, runAsk)
 	}))
+}
+
+// recorder is [Config.ToolRecorder] stamping the started records of
+// the work of the run's calls with each call's consent, nil when it is
+// unset.
+func (r *runner) recorder() agenttool.RecordFunc {
+	if r.cfg.ToolRecorder == nil {
+		return nil
+	}
+	return stampConsent(r.cfg.ToolRecorder, r.consents.get)
 }
 
 // preflightAll runs preflight for every call in the model's order and
@@ -3347,7 +3369,7 @@ func (r *runner) executor(find func(agenttool.Job) *callState) agenttool.Executo
 	return agenttool.Executor{
 		MaxParallel: r.cfg.MaxParallelTools,
 		Sequential:  r.cfg.ToolExecution == ExecSequential,
-		Recorder:    r.cfg.ToolRecorder,
+		Recorder:    r.recorder(),
 		OnStart: func(ctx context.Context, job agenttool.Job) error {
 			p := find(job)
 			if p == nil {
@@ -3436,6 +3458,7 @@ func (r *runner) approvedBatch(ctx context.Context, approved []approval) ([]agen
 			r.approved = map[string]bool{}
 		}
 		r.approved[ap.call.CallID] = true
+		p.personApproved = ap.by == "" || ap.by == "human"
 		if ap.key != "" {
 			p.key = ap.key
 		}

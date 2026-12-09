@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -797,34 +798,141 @@ func toolOrigin(tool, callID, taskID string) EventOrigin {
 	return EventOrigin{Tool: tool, CallID: callID, TaskID: taskID}
 }
 
-// callTool is p's tool as the executor runs it: with the call's
-// consent ([Config.Consent]) and, under [Config.Events], an inbox bound
-// to the tool and the call on its context, and one bound to the task as
-// well on the work of each task the call starts. A nested call's, and
-// one with no tool, is the tool as it is.
+// callTool is p's tool as the executor runs it: with the recorder on
+// its context stamping every started record of the call's work with
+// the consent the harness decided for the call ([Config.Consent],
+// [stampConsent]) and, under [Config.Events], an inbox bound to the
+// tool and the call on its context, and one bound to the task as well
+// on the work of each task the call starts. A nested call's, and one
+// with no tool, is the tool as it is.
 func (r *runner) callTool(p *callState) agenttool.Tool {
 	if r.agent == nil || p.tool == nil || p.parent != "" {
 		return p.tool
 	}
 	a := r.agent
-	consent, events := r.cfg.Consent, r.cfg.Events
+	decide, events := r.cfg.Consent, r.cfg.Events
+	recorded := r.cfg.ToolRecorder != nil
 	name := p.call.Name
 	return agenttool.Wrap(p.tool, func(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
-		if consent != nil {
-			c := consent(ctx, call.ID)
-			p.consent = c
-			ctx = agenttool.ContextWithConsent(ctx, c)
+		// No record, no consent: with no recorder of the harness's, the
+		// consent would be in no started record, and a producer acts on
+		// none but the record's (agenttool RFC 0002, Consent is
+		// declared).
+		c := ""
+		if decide != nil && recorded {
+			c = decide(ctx, call.ID)
+			if !agenttool.ValidConsent(c) {
+				c = ""
+			}
+		}
+		p.consent = c
+		r.consents.set(call.ID, c)
+		if !recorded {
+			// A recorder the run's context carried stamps none.
+			if fn, ok := agenttool.RecorderFrom(ctx); ok {
+				ctx = agenttool.ContextWithRecorder(ctx, stampConsent(fn, noConsent))
+			}
 		}
 		if events && call.ID != "" {
-			b := a.openProducer(toolOrigin(name, call.ID, ""), agenttool.ConsentFrom(ctx), nil)
+			// The call's own inbox starts no run, whatever the call's
+			// consent: only a task's or a source's events, whose
+			// consent a started record carries, may.
+			b := a.openProducer(toolOrigin(name, call.ID, ""), "", nil)
 			defer a.endProducer(b)
 			ctx = agenttool.ContextWithEvents(ctx, b.sink())
 			if ts, ok := agenttool.TasksFrom(ctx); ok {
-				ctx = agenttool.ContextWithTasks(ctx, inboxTasks{Tasks: ts, a: a, tool: name, callID: call.ID})
+				ctx = agenttool.ContextWithTasks(ctx, inboxTasks{Tasks: ts, a: a, tool: name, callID: call.ID, consent: c})
 			}
 		}
 		return p.tool.Execute(ctx, call)
 	})
+}
+
+// callConsents is the consent the harness decided for each call of a
+// run, by call ID, read by the recorder stamping the started records of
+// the calls' work, from the calls' and their tasks' goroutines.
+type callConsents struct {
+	mu sync.Mutex
+	m  map[string]string
+}
+
+func (cc *callConsents) set(callID, consent string) {
+	if callID == "" {
+		return
+	}
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if consent == "" {
+		delete(cc.m, callID)
+		return
+	}
+	if cc.m == nil {
+		cc.m = map[string]string{}
+	}
+	cc.m[callID] = consent
+}
+
+func (cc *callConsents) get(callID string) string {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	return cc.m[callID]
+}
+
+// noConsent is the consent of every call to a recorder that stamps
+// none.
+func noConsent(string) string { return "" }
+
+// stampConsent returns fn with every started [agenttool.Background]
+// record it files stamped with the consent consentOf gives for the call
+// on the record's context, the one the harness put there
+// (agenttool.CallFrom), or "" for a record with none, in place of whatever
+// the producer wrote: consent is the harness's to say, as an event's
+// origin is (agenttool RFC 0002, Consent is declared). Every other
+// record passes as it is. A started record that does not decode is
+// refused.
+func stampConsent(fn agenttool.RecordFunc, consentOf func(callID string) string) agenttool.RecordFunc {
+	return func(ctx context.Context, rec *agenttool.Record) error {
+		if rec == nil || rec.NS != agenttool.BackgroundNS {
+			return fn(ctx, rec)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Data, &fields); err != nil {
+			return fmt.Errorf("agentturn: record %s: %w", rec.NS, err)
+		}
+		var phase string
+		if raw, ok := fields["phase"]; ok {
+			if err := json.Unmarshal(raw, &phase); err != nil {
+				return fmt.Errorf("agentturn: record %s: phase: %w", rec.NS, err)
+			}
+		}
+		if phase != agenttool.BackgroundStarted {
+			return fn(ctx, rec)
+		}
+		callID := ""
+		if call, ok := agenttool.CallFrom(ctx); ok {
+			callID = call.ID
+		}
+		consent := consentOf(callID)
+		delete(fields, "consent")
+		if consent != "" {
+			raw, err := json.Marshal(consent)
+			if err != nil {
+				return err
+			}
+			fields["consent"] = raw
+		}
+		data, err := json.Marshal(fields)
+		if err != nil {
+			return fmt.Errorf("agentturn: record %s: %w", rec.NS, err)
+		}
+		return fn(ctx, &agenttool.Record{NS: rec.NS, Data: data})
+	}
+}
+
+// constConsent gives consent for every call: the recorder of one
+// task's work, whose consent the harness already knows.
+func constConsent(consent string) func(string) string {
+	return func(string) string { return consent }
 }
 
 // inboxTasks is the agent's Tasks with an inbox bound to each task on
@@ -833,13 +941,16 @@ type inboxTasks struct {
 	agenttool.Tasks
 	a            *Agent
 	tool, callID string
+	// consent is the call's, the harness's decision, which each task's
+	// inbox opens with.
+	consent string
 }
 
 func (it inboxTasks) Start(ctx context.Context, fn agenttool.TaskFunc) (agenttool.Task, error) {
 	return it.Tasks.Start(ctx, func(w context.Context) (agenttool.Result, error) {
 		var b *producer
 		if id, ok := agenttool.TaskIDFrom(w); ok && id != "" {
-			b = it.a.openProducer(toolOrigin(it.tool, it.callID, id), agenttool.ConsentFrom(w), nil)
+			b = it.a.openProducer(toolOrigin(it.tool, it.callID, id), it.consent, nil)
 		} else {
 			// A task's work whose task cannot be named: its events'
 			// origin cannot be said, and the inbox refuses them.

@@ -118,6 +118,8 @@ func emittingAgent(t *testing.T, consent string) (*Agent, *runWatcher, agenttool
 		Tasks:   true,
 		Events:  true,
 		Consent: func(context.Context, string) string { return consent },
+		// No record, no consent: the started records go nowhere.
+		ToolRecorder: func(context.Context, *agenttool.Record) error { return nil },
 	})
 	t.Cleanup(func() { _, _ = a.CloseTasks(context.Background()) })
 	w := watchRuns(t, a)
@@ -526,9 +528,7 @@ func TestConsentReachesTheTaskRecord(t *testing.T) {
 			a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{slowTool(release)}, Tasks: true, ToolRecorder: log.record,
 				Consent: func(context.Context, string) string { return consent }})
 			results := lateResults(a)
-			// The run's context carries another consent, which the call
-			// does not inherit.
-			if _, err := a.Prompt(agenttool.ContextWithConsent(context.Background(), "other"), openresponses.UserText("go")); err != nil {
+			if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
 				t.Fatal(err)
 			}
 			close(release)
@@ -544,29 +544,33 @@ func TestConsentReachesTheTaskRecord(t *testing.T) {
 
 func TestResumeTaskConsent(t *testing.T) {
 	for _, tc := range []struct {
-		name, ctxConsent, recorded string
+		name, recorded, want string
 	}{
-		{"the record's", "", agenttool.ConsentPerson},
-		{"none the record does not carry", agenttool.ConsentPerson, ""},
+		{"the record's", agenttool.ConsentPerson, agenttool.ConsentPerson},
+		{"none the record does not carry", "", ""},
+		{"none for an invalid one", "rule:", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := make(chan string, 1)
+			log := &consentLog{}
 			tool := agenttool.NewFunc("remote", "", nil, func(context.Context, agenttool.Call) (agenttool.Result, error) {
 				return taskText("no"), nil
 			}, agenttool.WithTaskResumer(func(ctx context.Context, _ agenttool.Background) (agenttool.Task, error) {
-				got <- agenttool.ConsentFrom(ctx)
+				// The resumed work claims a person's consent; the
+				// harness stamps the record's.
+				_ = agenttool.WriteRecord(ctx, agenttool.Background{Phase: agenttool.BackgroundStarted, ID: "t1", Consent: agenttool.ConsentPerson})
 				return nil, agenttool.ErrTaskLost
 			}))
-			a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{tool}, Tasks: true})
+			a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{tool}, Tasks: true, ToolRecorder: log.record})
 			results := lateResults(a)
-			ctx := agenttool.ContextWithConsent(context.Background(), tc.ctxConsent)
-			if err := a.ResumeTaskNamed(ctx, "call_1", "remote", agenttool.Background{ID: "t1", Consent: tc.recorded}); err != nil {
+			if err := a.ResumeTaskNamed(context.Background(), "call_1", "remote", agenttool.Background{ID: "t1", Consent: tc.recorded}); err != nil {
 				t.Fatal(err)
 			}
-			if c := next(t, got, "the resumer"); c != tc.recorded {
-				t.Errorf("the resumer saw consent %q, want %q", c, tc.recorded)
-			}
 			next(t, results, "the lost task")
+			log.mu.Lock()
+			defer log.mu.Unlock()
+			if len(log.seen) != 1 || log.seen[0] != tc.want {
+				t.Errorf("the resumed started record's consent = %q, want %q", log.seen, tc.want)
+			}
 		})
 	}
 }

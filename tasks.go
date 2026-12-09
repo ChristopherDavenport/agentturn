@@ -187,10 +187,10 @@ func (ts *agentTasks) Start(ctx context.Context, fn agenttool.TaskFunc) (agentto
 // written with.
 func (ts *agentTasks) returned(runCtx context.Context, runID string, p *callState) {
 	call := agenttool.Call{ID: p.call.CallID, Args: p.args, IdempotencyKey: p.key}
-	// The call's consent rides on the records, so a foreign task's
-	// started record carries it as a local one's does (agenttool RFC
-	// 0002, The harness's part, step 2).
-	rec := agenttool.ContextWithConsent(agenttool.WithCall(context.WithoutCancel(runCtx), call), p.consent)
+	// The recorder on runCtx stamps the call's consent on the started
+	// record, so a foreign task's carries it as a local one's does
+	// (agenttool RFC 0002, The harness's part, step 2).
+	rec := agenttool.WithCall(context.WithoutCancel(runCtx), call)
 	_, owned := ts.local.Get(p.task.ID())
 	if !owned {
 		// LocalTasks wrote the started record of its own task before
@@ -607,20 +607,29 @@ func (a *Agent) resumeTask(ctx context.Context, callID, name string, tool agentt
 	a.mu.Lock()
 	recorder, events := a.cfg.ToolRecorder, a.cfg.Events
 	a.mu.Unlock()
-	// The record's consent, and none it does not carry: the resumed
-	// task's events start runs as they did before, and its started
-	// record, written again, keeps it (agenttool RFC 0002, Replay and
-	// resume).
-	ctx = agenttool.ContextWithConsent(ctx, started.Consent)
-	rec := agenttool.WithCall(context.WithoutCancel(ctx), agenttool.Call{ID: callID})
-	if recorder != nil {
-		rec = agenttool.ContextWithRecorder(rec, recorder)
+	// The record's consent, and none it does not carry, nor any with no
+	// recorder to write it again: the resumed task's events start runs
+	// as they did before, and its started record, written again, keeps
+	// it, stamped by the harness as the call's was (agenttool RFC 0002,
+	// Replay and resume).
+	consent := started.Consent
+	if recorder == nil || !agenttool.ValidConsent(consent) {
+		consent = ""
 	}
+	ctx = agenttool.WithCall(ctx, agenttool.Call{ID: callID})
+	if recorder != nil {
+		// The resumed work writes its started record again, with a new
+		// Ref, beside the call, as the work did before the restart.
+		ctx = agenttool.ContextWithRecorder(ctx, stampConsent(recorder, constConsent(consent)))
+	} else if fn, ok := agenttool.RecorderFrom(ctx); ok {
+		ctx = agenttool.ContextWithRecorder(ctx, stampConsent(fn, noConsent))
+	}
+	rec := context.WithoutCancel(ctx)
 	lt := &liveTask{callID: callID, tool: name, trust: flowTrust(tool), foreign: true, rec: rec}
 	if events {
 		// The resumed work emits into an inbox bound to the call and
 		// the task, as the work did before the restart.
-		lt.inbox = a.openProducer(toolOrigin(name, callID, started.ID), started.Consent, nil)
+		lt.inbox = a.openProducer(toolOrigin(name, callID, started.ID), consent, nil)
 		ctx = agenttool.ContextWithEvents(ctx, lt.inbox.sink())
 	}
 	var err error
