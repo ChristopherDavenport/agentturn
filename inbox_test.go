@@ -1089,3 +1089,48 @@ func TestWatchedSourceGapCursorWaits(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestWatchedSourcePositionNeverBackwards: a position told while an
+// event waits is superseded by a later event's cursor, so a run taking
+// both saves the later cursor.
+func TestWatchedSourcePositionNeverBackwards(t *testing.T) {
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{}, ToolRecorder: log.record})
+	w := watchRuns(t, a)
+	steps := make(chan sourceStep)
+	errs := make(chan error)
+	cursors := &MemoryCursors{}
+	if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Source: "the repo", Src: steppedSource(steps, errs), Cursors: cursors}); err != nil {
+		t.Fatal(err)
+	}
+	do := func(s sourceStep) {
+		t.Helper()
+		steps <- s
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	cursor := func() string { c, _ := cursors.Load(context.Background(), "src-1"); return c }
+	e1 := occurrence("e1")
+	e1.Cursor = "c1"
+	do(sourceStep{ev: &e1})
+	do(sourceStep{pos: "c2"})
+	e3 := occurrence("e3")
+	e3.Cursor = "c3"
+	do(sourceStep{ev: &e3})
+	w.noRun(t)
+	if c := cursor(); c != "" {
+		t.Fatalf("cursor while e1 and e3 wait = %q, want none", c)
+	}
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("hello")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	eventually(t, "c3 saved once e1 and e3 are taken", func() bool { return cursor() == "c3" })
+	if err := a.CloseEvents(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if c := cursor(); c != "c3" {
+		t.Fatalf("cursor = %q, want c3", c)
+	}
+}

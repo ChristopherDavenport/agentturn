@@ -582,6 +582,9 @@ func (a *Agent) emitEvent(p *producer, ev agenttool.EventOccurrence) error {
 		}
 	}
 	p.remember(ev.ID)
+	// A position told before this event is older than its cursor: kept,
+	// it would be saved over it once both are taken.
+	p.position = ""
 	guarded := ev.Cause != "" && p.causes[ev.Cause]
 	note := ""
 	if !guarded {
