@@ -1001,7 +1001,11 @@ func (r *runner) callTool(p *callState) agenttool.Tool {
 			defer a.endProducer(b)
 			ctx = agenttool.ContextWithEvents(ctx, b.sink())
 			if ts, ok := agenttool.TasksFrom(ctx); ok {
-				ctx = agenttool.ContextWithTasks(ctx, inboxTasks{Tasks: ts, a: a, tool: name, callID: call.ID, consent: c})
+				// A task's event-started runs take the harness's call
+				// context as it is before the tool runs, stripped as a
+				// task's work is, not whatever the tool passes to Start.
+				base := withoutBatchValues(context.WithoutCancel(ctx), a)
+				ctx = agenttool.ContextWithTasks(ctx, inboxTasks{Tasks: ts, a: a, tool: name, callID: call.ID, consent: c, base: base})
 			}
 		}
 		return p.tool.Execute(ctx, call)
@@ -1098,13 +1102,16 @@ type inboxTasks struct {
 	// consent is the call's, the harness's decision, which each task's
 	// inbox opens with.
 	consent string
+	// base is the context the task's event-started runs take: the
+	// harness's call context, captured before the tool ran.
+	base context.Context
 }
 
 func (it inboxTasks) Start(ctx context.Context, fn agenttool.TaskFunc) (agenttool.Task, error) {
 	return it.Tasks.Start(ctx, func(w context.Context) (agenttool.Result, error) {
 		var b *producer
 		if id, ok := agenttool.TaskIDFrom(w); ok && id != "" {
-			b = it.a.openProducer(toolOrigin(it.tool, it.callID, id), it.consent, nil, ctx)
+			b = it.a.openProducer(toolOrigin(it.tool, it.callID, id), it.consent, nil, it.base)
 		} else {
 			// A task's work whose task cannot be named: its events'
 			// origin cannot be said, and the inbox refuses them.

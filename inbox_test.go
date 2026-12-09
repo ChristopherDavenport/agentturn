@@ -1286,3 +1286,70 @@ func TestStampOnlyKindTask(t *testing.T) {
 		t.Errorf("another namespace's record = %s, %v; want it as it is", got, err)
 	}
 }
+
+type (
+	toolValueKey struct{}
+	baseValueKey struct{}
+)
+
+// ctxModel is m keeping, for each request, the values of the two keys
+// on its context.
+type ctxModel struct {
+	*taskModel
+	mu   sync.Mutex
+	seen [][2]any
+}
+
+func (m *ctxModel) CreateStream(ctx context.Context, req openresponses.Request, sink openresponses.EventSink) error {
+	m.mu.Lock()
+	m.seen = append(m.seen, [2]any{ctx.Value(toolValueKey{}), ctx.Value(baseValueKey{})})
+	m.mu.Unlock()
+	return m.taskModel.CreateStream(ctx, req, sink)
+}
+
+// TestTaskEventRunBase: a task's event-started run takes the harness's
+// call context, not the one the tool passed to Tasks.Start.
+func TestTaskEventRunBase(t *testing.T) {
+	sinks := make(chan agenttool.EventSink, 1)
+	tool := agenttool.NewFunc("watch", "", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+		ctx = context.WithValue(ctx, toolValueKey{}, "tool")
+		return agenttool.RunAsTask(ctx, taskText("watching"), func(w context.Context) (agenttool.Result, error) {
+			if w.Value(toolValueKey{}) != "tool" {
+				return agenttool.Result{}, errors.New("the work lost the tool's value")
+			}
+			sink, _ := agenttool.EventsFrom(w)
+			sinks <- sink
+			<-w.Done()
+			return agenttool.Result{}, w.Err()
+		})
+	})
+	m := &ctxModel{taskModel: &taskModel{calls: []string{"watch"}}}
+	a := New(Config{
+		Model:        m,
+		Tools:        []agenttool.Tool{tool},
+		Tasks:        true,
+		Events:       true,
+		Consent:      func(context.Context, ConsentCall) string { return agenttool.ConsentPerson },
+		ToolRecorder: noRecord,
+	})
+	t.Cleanup(func() { _, _ = a.CloseTasks(context.Background()) })
+	w := watchRuns(t, a)
+	if _, err := a.Prompt(context.WithValue(context.Background(), baseValueKey{}, "run"), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	sink := next(t, sinks, "the task's inbox")
+	if err := sink.Emit(context.Background(), occurrence("e1")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	last := m.seen[len(m.seen)-1]
+	if last[0] != nil {
+		t.Errorf("the event-started run saw the tool's value %v", last[0])
+	}
+	if last[1] != "run" {
+		t.Errorf("the event-started run's value = %v, want the run's", last[1])
+	}
+}

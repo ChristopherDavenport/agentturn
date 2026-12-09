@@ -175,11 +175,19 @@ func (ts *agentTasks) Start(ctx context.Context, fn agenttool.TaskFunc) (agentto
 	if closed {
 		return nil, ErrTasksClosed
 	}
+	return ts.local.Start(withoutBatchValues(ctx, ts.a), fn)
+}
+
+// withoutBatchValues is ctx without the agent a's values scoped to a
+// call's batch: the transcript, the invoker, the steer signal, the note
+// sink, and the mark that tells [Agent.Deliver] it is called from inside
+// the run.
+func withoutBatchValues(ctx context.Context, a *Agent) context.Context {
 	ctx = context.WithValue(ctx, transcriptKey{}, Transcript(nil))
-	for _, k := range []any{invokerKey{}, steeredKey{}, noteSinkKey{}, inRunKey{ts.a}} {
+	for _, k := range []any{invokerKey{}, steeredKey{}, noteSinkKey{}, inRunKey{a}} {
 		ctx = context.WithValue(ctx, k, nil)
 	}
-	return ts.local.Start(ctx, fn)
+	return ctx
 }
 
 // returned takes the task the call p of the run runID handed back.
