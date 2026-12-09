@@ -263,6 +263,48 @@ type Config struct {
 	//
 	// Experimental: agenttool RFC 0002, Part III, The record.
 	RedeliverLate func(ctx context.Context, a *Agent, items ...openresponses.Item) error
+	// Consent, when set, decides each call's consent for its events to
+	// start runs (agenttool RFC 0002, Part III, Who may start runs): the
+	// agent calls it once the call is allowed and before its tool runs,
+	// with the call's context and ID, and puts the answer on the call's
+	// context with agenttool.ContextWithConsent, where the started
+	// records of the call's work take it from
+	// (agenttool.BackgroundStart, LocalTasks.Start) and the call's and
+	// its tasks' event inboxes read it. The answer is
+	// agenttool.ConsentPerson for a call a person approved,
+	// agenttool.ConsentRule for one a rule of the user's own allowed,
+	// and "" for none: a project's rule, a default, a permission mode
+	// that allows every call. Without it every call has none, whatever
+	// the run's context carried, since a call's consent is its own.
+	//
+	// Experimental: agenttool RFC 0002.
+	Consent func(ctx context.Context, callID string) string
+	// Events, when set, puts an event inbox on every call's context
+	// (agenttool.ContextWithEvents), bound to the call's tool and the
+	// call, and one bound to the task as well on the work of each task
+	// the call starts, so a tool can say that something happened without
+	// a call waiting for it (agenttool RFC 0002, Part II, Emitting from
+	// a tool). The agent stamps each event's origin, deduplicates by
+	// event ID and bounds what waits per producer ([EventBound]), and
+	// delivers each event as untrusted input under a trigger of kind
+	// [TriggerToolEvent], framed by [Config.FrameEvent]. An event never
+	// steers: it joins a run in flight as a follow-up, and with no run
+	// going it waits for the next run's first turn, or starts that run
+	// itself when the producer's consent is not empty ([Config.Consent]).
+	// A nested call ([Invoke]) and the low-level [Run] get no inbox.
+	// [Agent.Watch] runs watched sources whether or not it is set.
+	//
+	// Experimental: agenttool RFC 0002.
+	Events bool
+	// FrameEvent, when set, makes the item an event, or a note that
+	// events were lost, is delivered as, from the [DeliveredEvent].
+	// [EventItem] is the default, which the hook may wrap. Whatever it
+	// returns, the agent keeps the RFC's floor: an item with no source
+	// gets the event's trigger, and one with no trust is marked
+	// untrusted. An error or a nil item delivers the default.
+	//
+	// Experimental: agenttool RFC 0002, Part II.
+	FrameEvent func(DeliveredEvent) (openresponses.Item, error)
 	// ToolRecorder, when set, is agenttool.Executor.Recorder for every
 	// batch: installed on each call's context, and on [RunContext] for
 	// the work a call leaves running, so a tool that writes a record

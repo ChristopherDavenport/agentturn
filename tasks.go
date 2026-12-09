@@ -126,6 +126,9 @@ type liveTask struct {
 	// rec is the call's context for the records: the call and the
 	// recorder, without cancellation.
 	rec context.Context
+	// inbox is the event producer of a resumed task's work, ended with
+	// the task; nil for any other (agenttool RFC 0002, Part II).
+	inbox *producer
 	// mu guards why and quiet.
 	mu sync.Mutex
 	// why is the reason the agent cancelled the task with, empty when it
@@ -184,7 +187,10 @@ func (ts *agentTasks) Start(ctx context.Context, fn agenttool.TaskFunc) (agentto
 // written with.
 func (ts *agentTasks) returned(runCtx context.Context, runID string, p *callState) {
 	call := agenttool.Call{ID: p.call.CallID, Args: p.args, IdempotencyKey: p.key}
-	rec := agenttool.WithCall(context.WithoutCancel(runCtx), call)
+	// The call's consent rides on the records, so a foreign task's
+	// started record carries it as a local one's does (agenttool RFC
+	// 0002, The harness's part, step 2).
+	rec := agenttool.ContextWithConsent(agenttool.WithCall(context.WithoutCancel(runCtx), call), p.consent)
 	_, owned := ts.local.Get(p.task.ID())
 	if !owned {
 		// LocalTasks wrote the started record of its own task before
@@ -260,6 +266,9 @@ func (ts *agentTasks) watch(lt *liveTask) {
 
 // forget drops lt from the live tasks, and its task from LocalTasks.
 func (ts *agentTasks) forget(lt *liveTask) {
+	if lt.inbox != nil {
+		ts.a.endProducer(lt.inbox)
+	}
 	ts.mu.Lock()
 	delete(ts.live, lt.task.ID())
 	ts.mu.Unlock()
@@ -510,8 +519,13 @@ func (a *Agent) Tasks() map[string]agenttool.Task {
 // the agent to have let go of every task, or for ctx; a task started or
 // resumed after it is refused with [ErrTasksClosed].
 //
+// Closing the session closes its events too: CloseTasks first does what
+// [Agent.CloseEvents] does, so every watched source ends with the
+// reason "session closed" and no inbox takes another event.
+//
 // Experimental: agenttool RFC 0002.
 func (a *Agent) CloseTasks(ctx context.Context) ([]KeptTask, error) {
+	eerr := a.CloseEvents(ctx)
 	ts := a.taskState()
 	ts.mu.Lock()
 	ts.isClosed = true
@@ -527,7 +541,7 @@ func (a *Agent) CloseTasks(ctx context.Context) ([]KeptTask, error) {
 	go func() { ts.watchers.Wait(); close(done) }()
 	select {
 	case <-done:
-		return kept, nil
+		return kept, eerr
 	case <-ctx.Done():
 		return kept, ctx.Err()
 	}
@@ -591,13 +605,24 @@ func (a *Agent) resumeTask(ctx context.Context, callID, name string, tool agentt
 		return ErrTasksClosed
 	}
 	a.mu.Lock()
-	recorder := a.cfg.ToolRecorder
+	recorder, events := a.cfg.ToolRecorder, a.cfg.Events
 	a.mu.Unlock()
+	// The record's consent, and none it does not carry: the resumed
+	// task's events start runs as they did before, and its started
+	// record, written again, keeps it (agenttool RFC 0002, Replay and
+	// resume).
+	ctx = agenttool.ContextWithConsent(ctx, started.Consent)
 	rec := agenttool.WithCall(context.WithoutCancel(ctx), agenttool.Call{ID: callID})
 	if recorder != nil {
 		rec = agenttool.ContextWithRecorder(rec, recorder)
 	}
 	lt := &liveTask{callID: callID, tool: name, trust: flowTrust(tool), foreign: true, rec: rec}
+	if events {
+		// The resumed work emits into an inbox bound to the call and
+		// the task, as the work did before the restart.
+		lt.inbox = a.openProducer(toolOrigin(name, callID, started.ID), started.Consent, nil)
+		ctx = agenttool.ContextWithEvents(ctx, lt.inbox.sink())
+	}
 	var err error
 	if tool == nil {
 		err = fmt.Errorf("%w: agentturn: the agent has no tool %q", agenttool.ErrTaskLost, name)

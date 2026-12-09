@@ -654,6 +654,11 @@ type runner struct {
 	send       func(Event) error
 	steer      func() []TurnInput
 	followUp   func() []TurnInput
+	// parked drains the items event producers handed over (agenttool
+	// RFC 0002, Part III), which the run takes at its first drain and
+	// never mid-run: an event does not steer. nil for the low-level
+	// loop.
+	parked func() []TurnInput
 	// last drains both queues for a run that would otherwise end and,
 	// when they are empty, marks it past its last drain in the same
 	// step; closing marks it so when the run decides to stop, and
@@ -675,6 +680,10 @@ type runner struct {
 	// an agent whose Config.Tasks is unset (experimental, agenttool RFC
 	// 0002).
 	tasks *agentTasks
+	// agent is the agent whose event inboxes and consent the calls'
+	// contexts carry, nil for the low-level loop and an agent with
+	// neither Config.Events nor Config.Consent (agenttool RFC 0002).
+	agent *Agent
 	// resuming is set for a run Agent.Resume started, whose leading
 	// outputs answer pending calls rather than carry what the trigger
 	// sent.
@@ -1433,7 +1442,7 @@ func (r *runner) loop(ctx context.Context, prompts openresponses.Items, approved
 		// flight before its next one. A run that begins with approved
 		// calls drains after their batch, and a refusal leaves the
 		// queue for the run that follows it.
-		if err := r.appendArrived(r.drain(r.steer)); err != nil {
+		if err := r.appendArrived(append(r.drain(r.steer), r.drain(r.parked)...)); err != nil {
 			return err
 		}
 	}
@@ -1452,8 +1461,9 @@ func (r *runner) loop(ctx context.Context, prompts openresponses.Items, approved
 			return stopped(cause, nil)
 		}
 		// What was steered in while the caller was deciding goes to the
-		// model with the answers, as after any batch.
-		if err := r.appendArrived(r.drain(r.steer)); err != nil {
+		// model with the answers, as after any batch, and what event
+		// producers handed over before the run with it.
+		if err := r.appendArrived(append(r.drain(r.steer), r.drain(r.parked)...)); err != nil {
 			return err
 		}
 	}
@@ -2909,6 +2919,11 @@ type callState struct {
 	// read by the loop after the executor has drained.
 	key        string
 	dispatched bool
+	// consent is the call's consent for its events to start runs, set
+	// on the call's goroutine before its tool runs ([Config.Consent])
+	// and read by the loop once the executor has handed back the
+	// call's result (agenttool RFC 0002).
+	consent string
 	// trust is what the flow its tool states gives the call's output,
 	// set by finish for a call its tool ran, nil for one whose tool
 	// states no flow or never ran.
@@ -3005,6 +3020,11 @@ func (r *runner) toolContext(ctx context.Context, tools agenttool.Set) context.C
 	} else {
 		ctx = agenttool.ContextWithTasks(ctx, nil)
 	}
+	// A call's inbox and its consent are its own, put on its context as
+	// it runs (callContext): neither is inherited from a parent's call,
+	// so no producer is granted what its own call was not.
+	ctx = agenttool.ContextWithEvents(ctx, nil)
+	ctx = agenttool.ContextWithConsent(ctx, "")
 	// The turn is taken here, on the loop's goroutine: a tool that
 	// keeps its context past its batch and invokes from a goroutine of
 	// its own must not read a turn the loop is writing.
@@ -3153,7 +3173,7 @@ func (r *runner) execute(ctx context.Context, batch []*callState) error {
 		if p.settled {
 			continue
 		}
-		jobs = append(jobs, agenttool.Job{Tool: p.tool, Call: agenttool.Call{ID: p.call.CallID, Args: p.args, IdempotencyKey: p.key}})
+		jobs = append(jobs, agenttool.Job{Tool: r.callTool(p), Call: agenttool.Call{ID: p.call.CallID, Args: p.args, IdempotencyKey: p.key}})
 		jobIndex = append(jobIndex, i)
 		byID[p.call.CallID] = p
 	}

@@ -157,6 +157,10 @@ type Agent struct {
 	emitMu sync.Mutex
 
 	mu         sync.Mutex
+	// inbox is the agent's event producers and watched sources
+	// (agenttool RFC 0002, Part II), made on first use and guarded by
+	// mu.
+	inbox      *eventHub
 	transcript Transcript
 	subs       []subscription
 	nextSub    int
@@ -1312,6 +1316,11 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 	// cancellation, and not by the run ending.
 	runCtx, runCancel := linkRunContext(ctx)
 	ctx, cancel := context.WithCancelCause(ctx)
+	if a.inbox != nil {
+		// A run something else starts takes what the loop guard held
+		// of every other producer (agenttool RFC 0002, Part II).
+		a.inbox.release(a, TriggerFromContext(ctx))
+	}
 	a.running = true
 	a.lastCtx = context.WithoutCancel(ctx)
 	a.closing = false
@@ -1340,6 +1349,7 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 			send:        func(ev Event) error { return a.deliver(subCtx, ev) },
 			steer:       a.drainSteer,
 			followUp:    a.drainFollowUp,
+			parked:      a.drainParked,
 			last:        a.drainLast,
 			closing:     a.close,
 			steered:     a.steerSignal,
@@ -1356,6 +1366,9 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 		}
 		if cfg.Tasks {
 			r.tasks = a.taskState()
+		}
+		if cfg.Events || cfg.Consent != nil {
+			r.agent = a
 		}
 		end := r.run(ctx, prompts, approved, terminate)
 		if r.tasks != nil {
@@ -1374,7 +1387,13 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 		a.cancel, a.runCancel = nil, nil
 		close(a.idle)
 		a.signal()
+		kick := a.inbox != nil && a.inbox.kickable(a)
 		a.mu.Unlock()
+		if kick {
+			// A consented producer's events queued as the run passed its
+			// last drain, which no run would otherwise take.
+			go a.kickEvents()
+		}
 
 		if end.Reason == ReasonError {
 			return end, end.Err
@@ -1516,6 +1535,9 @@ func (a *Agent) dispatch(ctx context.Context, ev Event) error {
 		a.pending = e.Pending
 		a.notes = e.Notes
 		a.lastEnd = e
+		if a.inbox != nil {
+			a.inbox.runEnded(e.RunID)
+		}
 		// Taken under a.mu with the end marked, so a quarantine made
 		// since the run took its copy is in it or reported after it,
 		// never in neither.
@@ -1523,6 +1545,10 @@ func (a *Agent) dispatch(ctx context.Context, ev Event) error {
 			e.Quarantined = q
 		}
 		a.runEnded = true
+	case *ToolStart:
+		if a.inbox != nil {
+			a.inbox.toolStarted(e.RunID, e.CallID)
+		}
 	case *Question:
 		a.waiting = append(a.waiting, e)
 	case *QuestionClosed:
@@ -2090,6 +2116,10 @@ type queuedItem struct {
 	// queued it, nil for an item queued otherwise.
 	report *Queued
 	drop   *dropMark
+	// event marks an item an event producer handed over, nil for any
+	// other: a run takes such an item at its first drain, and its
+	// producer counts it against its bound until it is taken.
+	event *eventMark
 	// outside says whether the accept came from outside the agent's
 	// subscribers, which a.queuedOutside counts while report is owed.
 	outside bool
@@ -2177,6 +2207,7 @@ func (a *Agent) takeSteer() []TurnInput {
 		a.steered = make(chan struct{})
 		a.drains++
 	}
+	a.eventsTaken(items, true)
 	return inputsOf(items)
 }
 
@@ -2187,6 +2218,7 @@ func (a *Agent) takeSteer() []TurnInput {
 func (a *Agent) drainLast() []TurnInput {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.eventsTaken(a.followUp, true)
 	items := append(a.takeSteer(), inputsOf(a.followUp)...)
 	a.followUp = nil
 	if len(items) == 0 {
@@ -2229,6 +2261,7 @@ func (a *Agent) drainFollowUp() []TurnInput {
 	defer a.mu.Unlock()
 	items := a.followUp
 	a.followUp = nil
+	a.eventsTaken(items, true)
 	return inputsOf(items)
 }
 
@@ -2276,6 +2309,9 @@ func (a *Agent) DropQueued(ctx context.Context) (openresponses.Items, error) {
 		a.steered = make(chan struct{})
 	}
 	a.steer, a.followUp = nil, nil
+	// An event producer's items are no longer waiting for the agent,
+	// though no run took them.
+	a.eventsTaken(q, false)
 	// gone maps each dropped item's report to whether its accept came
 	// from outside, so only the outside reports withdrawn from
 	// a.queued leave a.queuedOutside.
