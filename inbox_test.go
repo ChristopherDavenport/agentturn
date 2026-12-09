@@ -117,7 +117,7 @@ func emittingAgent(t *testing.T, consent string) (*Agent, *runWatcher, agenttool
 		Tools:   []agenttool.Tool{emitterTool(sinks)},
 		Tasks:   true,
 		Events:  true,
-		Consent: func(context.Context, string) string { return consent },
+		Consent: func(context.Context, ConsentCall) string { return consent },
 		// No record, no consent: the started records go nowhere.
 		ToolRecorder: func(context.Context, *agenttool.Record) error { return nil },
 	})
@@ -526,7 +526,7 @@ func TestConsentReachesTheTaskRecord(t *testing.T) {
 			release := make(chan struct{})
 			log := &consentLog{}
 			a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{slowTool(release)}, Tasks: true, ToolRecorder: log.record,
-				Consent: func(context.Context, string) string { return consent }})
+				Consent: func(context.Context, ConsentCall) string { return consent }})
 			results := lateResults(a)
 			if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
 				t.Fatal(err)
@@ -584,7 +584,7 @@ func TestCallInboxStartsNoRun(t *testing.T) {
 		Model:        &taskModel{calls: []string{"ping"}},
 		Tools:        []agenttool.Tool{pingTool("e1")},
 		Events:       true,
-		Consent:      func(context.Context, string) string { return agenttool.ConsentPerson },
+		Consent:      func(context.Context, ConsentCall) string { return agenttool.ConsentPerson },
 		ToolRecorder: noRecord,
 	})
 	w := watchRuns(t, a)

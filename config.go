@@ -263,22 +263,29 @@ type Config struct {
 	//
 	// Experimental: agenttool RFC 0002, Part III, The record.
 	RedeliverLate func(ctx context.Context, a *Agent, items ...openresponses.Item) error
-	// Consent, when set, decides each call's consent for its events to
-	// start runs (agenttool RFC 0002, Part III, Who may start runs): the
-	// agent calls it once the call is allowed and before its tool runs,
-	// with the call's context and ID, and puts the answer on the call's
-	// context with agenttool.ContextWithConsent, where the started
-	// records of the call's work take it from
-	// (agenttool.BackgroundStart, LocalTasks.Start) and the call's and
-	// its tasks' event inboxes read it. The answer is
-	// agenttool.ConsentPerson for a call a person approved,
+	// Consent, when set, decides each call's consent for the events of
+	// the tasks it starts to start runs (agenttool RFC 0002, Part III,
+	// Who may start runs): the agent calls it once the call is allowed
+	// and before its tool runs, with the call's context and a
+	// [ConsentCall], and keeps the answer itself. The hook decides from
+	// the policy's verdict on the call: agenttool.ConsentPerson for a
+	// call a person approved, which ConsentCall.Approved alone says,
 	// agenttool.ConsentRule for one a rule of the user's own allowed,
 	// and "" for none: a project's rule, a default, a permission mode
-	// that allows every call. Without it every call has none, whatever
-	// the run's context carried, since a call's consent is its own.
+	// that allows every call. An answer agenttool.ValidConsent refuses
+	// is none.
+	//
+	// The consent is the harness's to say, never a tool's: the recorder
+	// the agent installs over [Config.ToolRecorder] stamps it on every
+	// started agenttool.Background record filed for the call, replacing
+	// whatever the tool wrote, and the call's tasks' inboxes open with
+	// it. A call's own inbox never starts a run, whatever its consent.
+	// With no ToolRecorder no record carries a consent, so the hook is
+	// not called and every call has none; without the hook every call
+	// has none.
 	//
 	// Experimental: agenttool RFC 0002.
-	Consent func(ctx context.Context, callID string) string
+	Consent func(ctx context.Context, c ConsentCall) string
 	// Events, when set, puts an event inbox on every call's context
 	// (agenttool.ContextWithEvents), bound to the call's tool and the
 	// call, and one bound to the task as well on the work of each task

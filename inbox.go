@@ -831,7 +831,7 @@ func (r *runner) callTool(p *callState) agenttool.Tool {
 		// declared).
 		c := ""
 		if decide != nil && recorded {
-			c = decide(ctx, call.ID)
+			c = decide(ctx, ConsentCall{CallID: call.ID, Tool: name, Approved: p.personApproved})
 			if !agenttool.ValidConsent(c) {
 				c = ""
 			}
@@ -887,6 +887,19 @@ func (cc *callConsents) get(callID string) string {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	return cc.m[callID]
+}
+
+// ConsentCall is the call [Config.Consent] decides the consent of.
+//
+// Experimental: agenttool RFC 0002.
+type ConsentCall struct {
+	// CallID is the call's ID.
+	CallID string
+	// Tool is the name of the call's tool.
+	Tool string
+	// Approved says a person approved the call, which a policy held,
+	// through [Agent.Resume]: its consent is agenttool.ConsentPerson.
+	Approved bool
 }
 
 // noConsent is the consent of every call to a recorder that stamps
