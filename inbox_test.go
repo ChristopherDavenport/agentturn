@@ -959,3 +959,63 @@ func TestTaskEventRunTakesTheCallsContext(t *testing.T) {
 		t.Errorf("the event's run carried %v, want the call's value", got)
 	}
 }
+
+// TestWatchedSourcePosition: a position a source tells with no event is
+// saved at once when nothing of the source waits, and only once what
+// waits is taken when something does, never past an untaken event.
+func TestWatchedSourcePosition(t *testing.T) {
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{}, ToolRecorder: log.record})
+	w := watchRuns(t, a)
+	type step struct {
+		ev  *agenttool.EventOccurrence
+		pos string
+	}
+	steps := make(chan step)
+	errs := make(chan error)
+	src := sourceFunc(func(ctx context.Context, _ string, sink agenttool.EventSink) error {
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case s := <-steps:
+				if s.ev != nil {
+					errs <- sink.Emit(ctx, *s.ev)
+				} else {
+					errs <- sink.(agenttool.EventPositioner).Position(ctx, s.pos)
+				}
+			}
+		}
+	})
+	cursors := &MemoryCursors{}
+	if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Source: "the repo", Src: src, Cursors: cursors}); err != nil {
+		t.Fatal(err)
+	}
+	do := func(s step) {
+		t.Helper()
+		steps <- s
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	cursor := func() string { c, _ := cursors.Load(context.Background(), "src-1"); return c }
+	do(step{pos: "p1"})
+	eventually(t, "p1 saved", func() bool { return cursor() == "p1" })
+	ev := occurrence("e1")
+	ev.Cursor = "c1"
+	do(step{ev: &ev})
+	do(step{pos: "p2"})
+	// No consent: e1 waits, and p2 is past it.
+	w.noRun(t)
+	if c := cursor(); c != "p1" {
+		t.Fatalf("cursor while e1 waits = %q, want p1", c)
+	}
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("hello")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	eventually(t, "p2 saved once e1 is taken", func() bool { return cursor() == "p2" })
+	if err := a.CloseEvents(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}

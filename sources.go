@@ -32,6 +32,8 @@ const (
 	watchBackoffMax = time.Minute
 )
 
+var _ agenttool.EventPositioner = watchSink{}
+
 var (
 	errWatchNoID     = errors.New("agentturn: a watched source needs an id")
 	errWatchNoSource = errors.New("agentturn: a watched source needs an event source")
@@ -376,6 +378,37 @@ func (s watchSink) Emit(_ context.Context, ev agenttool.EventOccurrence) error {
 		return err
 	}
 	s.w.took.Store(true)
+	return nil
+}
+
+// Position implements agenttool.EventPositioner: the source's position
+// with no event to carry it, a poll that found nothing. It is saved at
+// once when nothing of the source waits for a run, and otherwise kept
+// until what waits is taken, so the cursor never passes an event no run
+// took (agenttool RFC 0002, A source's records); what waits being
+// dropped instead drops it too.
+func (s watchSink) Position(_ context.Context, cursor string) error {
+	if cursor == "" {
+		return nil
+	}
+	a, p := s.a, s.w.p
+	a.mu.Lock()
+	h := a.inbox
+	if h == nil {
+		a.mu.Unlock()
+		return nil
+	}
+	if p.outstanding > 0 || p.inflight > 0 || len(p.held) > 0 {
+		p.position = cursor
+		a.mu.Unlock()
+		return nil
+	}
+	if h.saves == nil {
+		h.saves = map[*producer]string{}
+	}
+	h.saves[p] = cursor
+	a.mu.Unlock()
+	a.saveCursors()
 	return nil
 }
 

@@ -38,7 +38,10 @@ versions may break the API.
   cursor, and delivers its events under `TriggerSourceEvent` with the
   source's `source_id`. An event's cursor is saved once a run takes the
   event, not on hand-over, so an event no run took is delivered again
-  by a restarted watch; a gap's is saved at once. The ended record's
+  by a restarted watch; a gap's is saved at once. A position a source
+  tells with no event (`agenttool.EventPositioner`, a poll that found
+  nothing) is saved at once when none of its events waits, and once
+  they are taken otherwise. The ended record's
   reason is `stopped` (`Agent.Unwatch`), `session closed`
   (`Agent.CloseEvents`, which `CloseTasks` calls), `ended` (the
   source's `Watch` returned nil), or `failed: <error>` once

@@ -375,10 +375,14 @@ type producer struct {
 	causeOrder  []string
 	held        []heldEvent
 	outstanding int
-	inflight    int
-	dropped     int
-	gaps        int
-	ended       bool
+	// position is a watched source's position told with no event
+	// (watchSink.Position) while some of its events waited, saved once
+	// they are taken.
+	position string
+	inflight int
+	dropped  int
+	gaps     int
+	ended    bool
 	// abortHeld says the person aborted a run p's events started: p
 	// starts no run until a run a person started has run, and its events
 	// wait as follow-ups (agenttool RFC 0002, Part II).
@@ -719,6 +723,18 @@ func (a *Agent) eventsTaken(q []queuedItem, taken bool) {
 				h.saves = map[*producer]string{}
 			}
 			h.saves[m.p] = m.cursor
+		}
+		if m.p.position != "" && m.p.outstanding == 0 && m.p.inflight == 0 && len(m.p.held) == 0 {
+			// The position a source told after what waited, now taken,
+			// is newer than its cursor; dropped, it would pass events no
+			// run took, and goes with them.
+			if taken && m.p.watch != nil {
+				if h.saves == nil {
+					h.saves = map[*producer]string{}
+				}
+				h.saves[m.p] = m.p.position
+			}
+			m.p.position = ""
 		}
 		if taken && m.counted && a.running && a.runID != "" {
 			if h.runs[a.runID] == nil {
