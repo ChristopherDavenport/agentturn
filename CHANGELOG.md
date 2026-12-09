@@ -48,8 +48,15 @@ versions may break the API.
   watch that ended on its own, and a cursor's failed save.
   `Agent.Watched()` lists the open watches (`WatchedInfo`), by ID.
 - Added (experimental): session `OpenSources` lists the watched sources
-  a path left open, so a host resuming a session ends them as lost and
-  watches its configured sources again.
+  the session left open, read over the whole session and not the path
+  alone, since a source is the session's; `EndLostSources(ctx, s, rec)`
+  ends each as `lost: the session restarted`, which a host runs once on
+  resume, before any `Agent.Watch`.
+- Added (experimental): after the person aborts a run an event started,
+  that producer starts no run until a run a person started has run; its
+  events wait as follow-ups. A run an event starts carries the values of
+  its producer's context: `Watch`'s for a source, the call's for a
+  task's work, never the last run's.
 
 ## v0.0.47 - 2026-12-07
 
