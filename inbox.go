@@ -373,6 +373,10 @@ type producer struct {
 	dropped     int
 	gaps        int
 	ended       bool
+	// abortHeld says the person aborted a run p's events started: p
+	// starts no run until a run a person started has run, and its events
+	// wait as follow-ups (agenttool RFC 0002, Part II).
+	abortHeld bool
 	// room is signalled when an event of the producer is taken.
 	room chan struct{}
 }
@@ -644,7 +648,15 @@ func (a *Agent) handOver(p *producer, item openresponses.Item, trig Trigger, cou
 		// It waits for the next run something else starts.
 		return func() {}
 	}
-	run, ok := a.startForEvents(trig)
+	if p.abortHeld {
+		// It waits for a run a person starts.
+		return func() {}
+	}
+	trig, first, ok := a.inbox.kickTrigger(a)
+	if !ok {
+		return func() {}
+	}
+	run, ok := a.startForEvents(first, trig)
 	switch {
 	case ok:
 		return func() { go func() { _, _ = run() }() }
@@ -747,9 +759,10 @@ func (a *Agent) parkedItems() openresponses.Items {
 // under trig, when one may start: the agent idle and not held, no call
 // pending, the last run not ended on a terminating result, which is the
 // host's to read, and the items something a model can answer; a.mu
-// held, and held still on return.
-func (a *Agent) startForEvents(trig Trigger) (func() (*RunEnd, error), bool) {
-	if a.running || a.held || len(a.pending) > 0 || a.inbox == nil || a.inbox.closed {
+// held, and held still on return. p is the producer whose event starts
+// it, which an abort of a run it started holds (abortHeld).
+func (a *Agent) startForEvents(p *producer, trig Trigger) (func() (*RunEnd, error), bool) {
+	if a.running || a.held || len(a.pending) > 0 || a.inbox == nil || a.inbox.closed || p.abortHeld {
 		return nil, false
 	}
 	if end := a.lastEnd; end != nil && end.Reason == ReasonStopped && (end.Cause == StopTerminate || end.Cause == StopPartialTerminate) {
@@ -767,30 +780,39 @@ func (a *Agent) startForEvents(trig Trigger) (func() (*RunEnd, error), bool) {
 	if err != nil {
 		return nil, false
 	}
+	a.eventStarter = p
 	return run, true
 }
 
 // kickable reports whether the event of a producer that may start a
 // run ([producer.mayStart]), a consented task or source, waits in the
 // follow-up queue with no run to take it, handed over since the last
-// abort; a.mu held.
+// abort, of a producer no abort holds; a.mu held.
 func (h *eventHub) kickable(a *Agent) bool {
-	_, ok := h.kickTrigger(a)
+	_, _, ok := h.kickTrigger(a)
 	return ok
 }
 
-// kickTrigger is the trigger of the first event that may start a run;
-// a.mu held.
-func (h *eventHub) kickTrigger(a *Agent) (Trigger, bool) {
+// kickTrigger is the trigger and the producer of the first event queued
+// that may start a run; a.mu held.
+func (h *eventHub) kickTrigger(a *Agent) (Trigger, *producer, bool) {
 	if h.closed {
-		return Trigger{}, false
+		return Trigger{}, nil, false
 	}
 	for _, e := range a.followUp {
-		if m := e.event; m != nil && m.start && m.aborts == a.aborts {
-			return e.trigger, true
+		if m := e.event; m != nil && m.start && m.aborts == a.aborts && !m.p.abortHeld {
+			return e.trigger, m.p, true
 		}
 	}
-	return Trigger{}, false
+	return Trigger{}, nil, false
+}
+
+// clearAbortHolds lifts every producer's abort hold, as a run a person
+// starts starts; a.mu held.
+func (h *eventHub) clearAbortHolds() {
+	for p := range h.producers {
+		p.abortHeld = false
+	}
 }
 
 // kickEvents starts the run that takes a consented task's or source's
@@ -804,7 +826,7 @@ func (a *Agent) kickEvents() {
 			a.mu.Unlock()
 			return
 		}
-		trig, ok := h.kickTrigger(a)
+		trig, p, ok := h.kickTrigger(a)
 		if !ok {
 			a.mu.Unlock()
 			return
@@ -819,7 +841,7 @@ func (a *Agent) kickEvents() {
 				return
 			}
 		}
-		run, ok := a.startForEvents(trig)
+		run, ok := a.startForEvents(p, trig)
 		a.mu.Unlock()
 		if ok {
 			_, _ = run()

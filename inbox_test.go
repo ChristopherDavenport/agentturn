@@ -827,3 +827,78 @@ func TestWatchRacingCloseEvents(t *testing.T) {
 	}
 	eventually(t, "the watches' goroutines to end", func() bool { return runtime.NumGoroutine() <= base })
 }
+
+// gateModel is a taskModel that, while block is set, signals entered and
+// waits for its context instead, and keeps each request's value of
+// runValueKey.
+type gateModel struct {
+	taskModel
+	block   atomic.Bool
+	entered chan struct{}
+	vmu     sync.Mutex
+	values  []any
+}
+
+type runValueKey struct{}
+
+func (m *gateModel) CreateStream(ctx context.Context, req openresponses.Request, sink openresponses.EventSink) error {
+	m.vmu.Lock()
+	m.values = append(m.values, ctx.Value(runValueKey{}))
+	m.vmu.Unlock()
+	if m.block.Load() {
+		m.entered <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return m.taskModel.CreateStream(ctx, req, sink)
+}
+
+func (m *gateModel) lastValue() any {
+	m.vmu.Lock()
+	defer m.vmu.Unlock()
+	if len(m.values) == 0 {
+		return nil
+	}
+	return m.values[len(m.values)-1]
+}
+
+func TestAbortHoldsTheProducer(t *testing.T) {
+	m := &gateModel{entered: make(chan struct{}, 1)}
+	a := New(Config{Model: m, ToolRecorder: noRecord})
+	w := watchRuns(t, a)
+	src := newFakeSource()
+	if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Consent: agenttool.ConsentPerson, Src: src}); err != nil {
+		t.Fatal(err)
+	}
+	m.block.Store(true)
+	if err := src.send(t, occurrence("e1")); err != nil {
+		t.Fatal(err)
+	}
+	next(t, m.entered, "the event's run")
+	a.Abort()
+	if end := w.end(t); end.Reason != ReasonAborted {
+		t.Fatalf("reason = %v, want aborted", end.Reason)
+	}
+	m.block.Store(false)
+	// The producer whose run the person aborted starts none; its event
+	// waits as a follow-up.
+	if err := src.send(t, occurrence("e2")); err != nil {
+		t.Fatal(err)
+	}
+	w.noRun(t)
+	end, err := a.Prompt(ContextWithTrigger(context.Background(), Trigger{Kind: TriggerHuman}), openresponses.UserText("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	if got := eventTexts(end.Items); len(got) != 1 || !strings.Contains(got[0], "id e2") {
+		t.Errorf("the person's run took %q, want e2", got)
+	}
+	// A person's run has run: the producer's next event starts one.
+	if err := src.send(t, occurrence("e3")); err != nil {
+		t.Fatal(err)
+	}
+	if got := eventTexts(w.end(t).Items); len(got) != 1 || !strings.Contains(got[0], "id e3") {
+		t.Errorf("the event's run took %q, want e3", got)
+	}
+}

@@ -205,6 +205,11 @@ type Agent struct {
 	// having ended or being past its last drain, starts none (#312).
 	aborts     int
 	abortCause error
+	// eventStarter is the producer whose events started the run in
+	// flight, nil for a run anything else started: an abort of the run
+	// holds it from starting another until a person's run has run
+	// (agenttool RFC 0002, Part II).
+	eventStarter *producer
 	// queued holds the accepts not yet reported: Steer and FollowUp
 	// append, and the goroutine that owns delivery reports them at its
 	// next event, or, while a run is in flight, the accept itself when
@@ -1316,10 +1321,16 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 	// cancellation, and not by the run ending.
 	runCtx, runCancel := linkRunContext(ctx)
 	ctx, cancel := context.WithCancelCause(ctx)
+	a.eventStarter = nil
 	if a.inbox != nil {
+		trig := TriggerFromContext(ctx)
 		// A run something else starts takes what the loop guard held
 		// of every other producer (agenttool RFC 0002, Part II).
-		a.inbox.release(a, TriggerFromContext(ctx))
+		a.inbox.release(a, trig)
+		if trig.Kind == TriggerHuman || trig.IsZero() {
+			// A run a person starts lifts every producer's abort hold.
+			a.inbox.clearAbortHolds()
+		}
 	}
 	a.running = true
 	a.lastCtx = context.WithoutCancel(ctx)
@@ -1371,15 +1382,24 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 			r.agent = a
 		}
 		end := r.run(ctx, prompts, approved, terminate)
+		// An abort is an Abort or the run's context cancelled while the
+		// run is still going, read before the cancel below; the context
+		// cancelled once the run has ended is no abort.
+		aborted := end.Reason == ReasonAborted || ctx.Err() != nil
 		if r.tasks != nil {
-			// An abort is an Abort or the run's context cancelled while
-			// the run is still going, read before the cancel below; the
-			// context cancelled once the run has ended is no abort.
-			r.tasks.runEnded(runID, end.Reason == ReasonAborted || ctx.Err() != nil, cfg.KeepTasksOnAbort)
+			r.tasks.runEnded(runID, aborted, cfg.KeepTasksOnAbort)
 		}
 		cancel(nil)
 
 		a.mu.Lock()
+		if p := a.eventStarter; p != nil {
+			if aborted {
+				// The person stopped the work the producer's events
+				// started: its next event would undo the abort.
+				p.abortHeld = true
+			}
+			a.eventStarter = nil
+		}
 		a.reasoning = r.reasoning.retain(a.transcript)
 		a.persons = r.persons.retain(a.transcript)
 		a.running = false
