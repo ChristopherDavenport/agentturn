@@ -29,7 +29,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -164,9 +163,9 @@ func (o EventOrigin) trigger(ev agenttool.EventOccurrence) Trigger {
 	return t
 }
 
-// triggerKey is the producer key a trigger an inbox made names, "" for
+// producerKeyOf is the producer key a trigger an inbox made names, "" for
 // any other trigger.
-func triggerKey(t Trigger) string {
+func producerKeyOf(t Trigger) string {
 	switch t.Kind {
 	case TriggerSourceEvent:
 		id, _ := t.Extra["source_id"].(string)
@@ -751,7 +750,7 @@ func (a *Agent) kickEvents() {
 // whose event starts the run to the run starting under trig, which
 // takes it at its first drain; a.mu held.
 func (h *eventHub) release(a *Agent, trig Trigger) {
-	mine := triggerKey(trig)
+	mine := producerKeyOf(trig)
 	for p := range h.producers {
 		if len(p.held) == 0 || (mine != "" && p.origin.key() == mine) {
 			continue
@@ -841,6 +840,3 @@ func (it inboxTasks) Start(ctx context.Context, fn agenttool.TaskFunc) (agenttoo
 		return fn(agenttool.ContextWithEvents(w, b.sink()))
 	})
 }
-
-// eventsOnce guards nothing; it keeps sync imported for the sources.
-var _ sync.Locker = (*sync.Mutex)(nil)
