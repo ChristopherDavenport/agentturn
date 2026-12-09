@@ -330,6 +330,8 @@ type eventHub struct {
 	// its events a run took, to be saved once a.mu is released
 	// (saveCursors), and kept until it is.
 	saves map[*producer]string
+	// seq counts the producers opened (producer.seq).
+	seq uint64
 	// kicking says a kickEvents is in flight (kickOnce).
 	kicking atomic.Bool
 	// saving serialises saveCursors, so a cursor is never saved over a
@@ -372,6 +374,8 @@ type producer struct {
 	base context.Context
 
 	// The rest is guarded by a.mu.
+	// seq orders the producers by when they were opened.
+	seq         uint64
 	seen        map[string]bool
 	order       []string
 	causes      map[string]bool
@@ -445,6 +449,8 @@ func (a *Agent) openProducer(o EventOrigin, consent string, refuse error, base c
 		p.ended = true
 		return p
 	}
+	h.seq++
+	p.seq = h.seq
 	h.producers[p] = true
 	return p
 }
@@ -482,6 +488,21 @@ func (a *Agent) saveCursors() {
 	h.saving.Lock()
 	a.mu.Lock()
 	saves := maps.Clone(h.saves)
+	// Two watches of one id (a watch again while the earlier one's
+	// events waited) save under the same key: the later watch's cursor
+	// is the newer, and wins.
+	newest := map[string]*producer{}
+	for p := range saves {
+		if q, ok := newest[p.watch.id]; !ok || p.seq > q.seq {
+			newest[p.watch.id] = p
+		}
+	}
+	for p := range saves {
+		if newest[p.watch.id] != p {
+			delete(saves, p)
+			delete(h.saves, p)
+		}
+	}
 	hook := a.cfg.OnWatchError
 	a.mu.Unlock()
 	for p, cursor := range saves {
@@ -500,8 +521,23 @@ func (a *Agent) saveCursors() {
 		default:
 		}
 	}
+	// A position held while these cursors waited is newer than them,
+	// and is saved now that nothing passes it.
+	again := false
+	for p := range saves {
+		for q := range h.producers {
+			if q.source && q.watch != nil && q.position != "" && q.origin.SourceID == p.origin.SourceID && !h.sourceBusy(q) {
+				h.saves[q] = q.position
+				q.position = ""
+				again = true
+			}
+		}
+	}
 	a.mu.Unlock()
 	h.saving.Unlock()
+	if again {
+		defer a.saveCursors()
+	}
 	// The hook runs with no lock held: one that unwatches a source must
 	// not wait on a watch that waits on this save.
 	if hook != nil {
@@ -755,6 +791,19 @@ func (a *Agent) eventsTaken(q []queuedItem, taken bool) {
 				h.saves[m.p] = m.p.position
 			}
 			m.p.position = ""
+		}
+		if taken && m.p.source && !h.sourceBusy(m.p) {
+			// A later watch of the same id held its position while this
+			// one's events waited; they are taken now.
+			for q := range h.producers {
+				if q != m.p && q.source && q.watch != nil && q.position != "" && q.origin.SourceID == m.p.origin.SourceID {
+					if h.saves == nil {
+						h.saves = map[*producer]string{}
+					}
+					h.saves[q] = q.position
+					q.position = ""
+				}
+			}
 		}
 		if taken && m.counted && a.running && a.runID != "" {
 			if h.runs[a.runID] == nil {
@@ -1135,4 +1184,24 @@ func (it inboxTasks) Start(ctx context.Context, fn agenttool.TaskFunc) (agenttoo
 		defer it.a.endProducer(b)
 		return fn(agenttool.ContextWithEvents(w, b.sink()))
 	})
+}
+
+// dropSaves forgets the cursors taken and waiting for their input to be
+// appended, when the append failed: the transcript does not hold the
+// events, so a restarted watch delivers them again. Each producer's
+// room is signalled, so a watch waiting on the save goes on.
+func (a *Agent) dropSaves() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	h := a.inbox
+	if h == nil {
+		return
+	}
+	for p := range h.saves {
+		delete(h.saves, p)
+		select {
+		case p.room <- struct{}{}:
+		default:
+		}
+	}
 }

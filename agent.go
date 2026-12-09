@@ -1363,6 +1363,7 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 			parked:         a.drainParked,
 			last:           a.drainLast,
 			inputsRecorded: a.saveCursors,
+			inputsDropped:  a.dropSaves,
 			closing:        a.close,
 			steered:        a.steerSignal,
 			runCtx:         runCtx,

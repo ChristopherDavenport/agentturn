@@ -40,38 +40,43 @@ versions may break the API.
   event (refusing the watch with the write's error), keeps its cursor
   (`CursorStore`, `MemoryCursors`), restarts it with backoff from that
   cursor, and delivers its events under `TriggerSourceEvent` with the
-  source's `source_id`. An event's cursor is saved once a run takes the
-  event, not on hand-over, so an event no run took is delivered again
-  by a restarted watch; a gap's is saved at once. A position a source
-  tells with no event (`agenttool.EventPositioner`, a poll that found
-  nothing) is saved at once when none of its events waits, and once
-  they are taken otherwise; a gap's cursor waits the same way, and a
-  later event's cursor replaces a position told before it, so the
-  cursor never moves back. A cursor is saved only after the run has
-  appended the input. A position or a gap (a healthy poll) resets the
-  count of failures in a row. `OnWatchError` is called with no lock
-  held. The ended record's
-  reason is `stopped` (`Agent.Unwatch`), `session closed`
-  (`Agent.CloseEvents`, which `CloseTasks` calls), `ended` (the
-  source's `Watch` returned nil), or `failed: <error>` once
-  `WatchedSource.MaxFailures` (default 8) attempts in a row fail with
-  no event taken. `Unwatch` and `CloseEvents` return the ended records'
-  write errors (joined); `Config.OnWatchError(id, err)` gets those of a
-  watch that ended on its own, and a cursor's failed save.
-  `Agent.Watched()` lists the open watches (`WatchedInfo`), by ID.
-- Added (experimental): session `OpenSources` lists the watched sources
-  the session left open, read over the whole session and not the path
-  alone, since a source is the session's; `EndLostSources(ctx, s, rec)`
-  ends each as `lost: the session restarted`, which a host runs once on
-  resume, before any `Agent.Watch`. `OpenTasks` takes its calls from the
-  path but treats a task ended on any branch as ended, and
-  `OpenOffPath` lists the work left open on branches off the path, which
-  `Recorder.EndOffPath(ctx, s, reason)` ends beside its call, for the
-  resume sweep. `SeenSourceEvents(s, id, n)` gives
-  the ids of a source's recorded events, which a host passes as the new
-  `WatchedSource.Seen`, so a batch replayed after a restart is not
-  handled twice. A task's event-started run takes the harness's call
-  context, not the context the tool handed `Tasks.Start`.
+  source's `source_id` (an event's data is cut at `EventPayloadBytes`).
+  A cursor is never saved past an event no run has taken: an event's
+  is saved once a run has taken it and appended the input (not on
+  hand-over, nor when the append fails), and a position the source tells
+  with no event (`agenttool.EventPositioner`, a poll that found nothing)
+  or with a gap waits while any of the source's events wait, and gives
+  way to a later event's cursor, so the cursor never moves back. A
+  source watched again while its earlier watch's events wait takes that
+  watch's seen ids, and its cursor wins. `WatchedSource.Seen` seeds the
+  seen ids. The ended record's reason is `stopped` (`Agent.Unwatch`),
+  `session closed` (`Agent.CloseEvents`, which `CloseTasks` calls;
+  later calls get `ErrEventsClosed`), `ended` (the source's `Watch`
+  returned nil), or `failed: <error>` once `WatchedSource.MaxFailures`
+  (default 8) attempts in a row fail with no event taken and no
+  position or gap told. A watch leaves `Agent.Watched()` (`WatchedInfo`)
+  once its ended record is written. `Unwatch` and `CloseEvents` return
+  the ended records' write errors (joined); `Config.OnWatchError(id,
+  err)`, called with no lock held, gets those of a watch that ended on
+  its own, and a cursor's failed save.
+- Added (experimental): session `OpenSources` (`OpenSource`) lists the
+  watched sources the session left open, read over the whole session and
+  not the path alone, since a source is the session's;
+  `EndLostSources(ctx, s, rec)` ends each as `lost: the session
+  restarted`, which a host runs once on resume, before any
+  `Agent.Watch`. `OpenOffPath` lists the work left open on branches off
+  the path, which `Recorder.EndOffPath(ctx, s, reason)` ends beside its
+  call, for the resume sweep. `SeenSourceEvents(s, id, n)` gives the
+  ids of a source's events the session holds, taken or still queued,
+  which a host passes as `WatchedSource.Seen`, so an event replayed
+  after a restart is not handed over twice.
+- Changed (experimental): session `OpenTasks` still takes its calls from
+  the path, but a task whose ended record is on any branch is no longer
+  open, so the harness and a client reading the whole session agree.
+- Added (experimental): a task's event-started run takes the harness's
+  call context, not the context the tool handed `Tasks.Start`. A kick
+  that starts a run for events left queued lets the next kick go once
+  its run has started, so one run's end can start the next.
 - Added (experimental): after the person aborts a run an event started,
   that producer starts no run until a run a person started has run; its
   events wait as follow-ups. A run an event starts carries the values of

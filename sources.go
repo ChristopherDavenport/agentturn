@@ -254,6 +254,21 @@ func (a *Agent) Watch(ctx context.Context, s WatchedSource) error {
 	w.p = a.openProducer(EventOrigin{SourceID: s.ID, Source: s.Source}, consent, nil, base)
 	w.p.source = true
 	w.p.watch = w
+	// A watch of an id whose earlier watch's events still wait (a host
+	// watching it again after it ended) takes that watch's seen ids, so
+	// the events it replays from the older cursor are not handed over
+	// twice.
+	a.mu.Lock()
+	for q := range h.producers {
+		if q != w.p && q.source && q.origin.SourceID == s.ID {
+			for _, id := range q.order {
+				if !w.p.seen[id] {
+					w.p.remember(id)
+				}
+			}
+		}
+	}
+	a.mu.Unlock()
 	if len(s.Seen) > 0 {
 		// What an earlier process delivered, so a batch replayed from a
 		// cursor older than its last event is not handled twice.
@@ -327,14 +342,16 @@ func (a *Agent) runWatch(ctx context.Context, w *watch) {
 	if reason == "" {
 		reason = sourceStopped
 	}
-	if h := a.inbox; h != nil && h.watches[w.id] == w {
-		delete(h.watches, w.id)
-	}
 	a.mu.Unlock()
 	a.endProducer(w.p)
 	w.cancel()
 	err := agenttool.SourceEnd(w.rec, w.id, reason)
 	a.mu.Lock()
+	// The watch leaves Watched only once its ended record is written, so
+	// a watch of the same id again writes its started record after it.
+	if h := a.inbox; h != nil && h.watches[w.id] == w {
+		delete(h.watches, w.id)
+	}
 	w.ended, w.endErr = true, err
 	report := err != nil && w.waiters == 0
 	hook := a.cfg.OnWatchError
@@ -444,7 +461,7 @@ func (a *Agent) position(p *producer, cursor string) {
 		a.mu.Unlock()
 		return
 	}
-	if p.outstanding > 0 || p.inflight > 0 || len(p.held) > 0 {
+	if h.sourceBusy(p) {
 		p.position = cursor
 		a.mu.Unlock()
 		return
@@ -548,4 +565,21 @@ func (a *Agent) CloseEvents(ctx context.Context) error {
 		errs = append(errs, a.waitEnded(ctx, w))
 	}
 	return errors.Join(errs...)
+}
+
+// sourceBusy says some of a watched source's events wait for a run:
+// p's own, or those of an earlier watch of the same id, so a position p
+// tells is not saved past them; a.mu held.
+func (h *eventHub) sourceBusy(p *producer) bool {
+	for q := range h.producers {
+		if q != p && (!q.source || q.origin.SourceID != p.origin.SourceID) {
+			continue
+		}
+		// A cursor taken and waiting for its input to be appended
+		// (saves) counts too: a position saved now would pass it.
+		if q.outstanding > 0 || q.inflight > 0 || len(q.held) > 0 || h.saves[q] != "" {
+			return true
+		}
+	}
+	return false
 }

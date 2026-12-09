@@ -107,7 +107,9 @@ func callNames(entries []agentsession.Entry) map[string]string {
 // ended record beside its call. Each is listed once, by call, kind and
 // ID, in the order of its first started record, with its latest started
 // record and its call's tool name, as the session's function_call item
-// names it. A call is on the path when an entry on the path names it.
+// names it. A call is on the path when its items, or a record other
+// than an ended Background one, on the path name it: the sweep's ended
+// records, filed at the leaf, do not put a call there.
 // opts are as [OpenTasks] takes them.
 //
 // Experimental: part of agenttool RFC 0002 (tasks and events), which is
@@ -117,11 +119,21 @@ func OpenOffPath(s *agentsession.Session, opts ...ReadOption) ([]OpenTask, error
 	onPath := map[string]bool{}
 	if s.Leaf() != "" {
 		for _, e := range s.Path(s.Leaf()) {
+			// A call is on the path by its items and the records its
+			// work wrote there, not by an ended record the sweep filed at
+			// the leaf naming it.
 			switch e := e.(type) {
 			case *agentsession.CustomEntry:
-				if e.CallID != "" {
-					onPath[e.CallID] = true
+				if e.CallID == "" {
+					continue
 				}
+				if e.NS == agenttool.BackgroundNS {
+					var b agenttool.Background
+					if json.Unmarshal(e.Data, &b) == nil && b.Phase == agenttool.BackgroundEnded {
+						continue
+					}
+				}
+				onPath[e.CallID] = true
 			case *agentsession.ItemEntry:
 				if call, ok := e.Item.(*openresponses.FunctionCall); ok && call.CallID != "" {
 					onPath[call.CallID] = true
@@ -355,31 +367,37 @@ func startedTaskAnswer(callID string, b agenttool.Background) agentturn.Answer {
 }
 
 // SeenSourceEvents returns the ids of the last n events of the watched
-// source sourceID the session recorded as input, oldest first: the
-// Ref of each item entry whose trigger is of kind
+// source sourceID the session holds, oldest first: the Ref of each item
+// entry, and of each queued entry (an event handed over and not yet
+// taken, which a resume hands back), whose trigger is of kind
 // [agentturn.TriggerSourceEvent] and names sourceID as its source_id,
-// read over the whole session. A host resuming a session passes them as
-// [agentturn.WatchedSource.Seen], so a batch the source replays from a
-// cursor older than its last event is not handled twice. n of 0 or less
-// returns them all.
+// read over the whole session, each once. A host resuming a session
+// passes them as [agentturn.WatchedSource.Seen], so an event the source
+// replays from a cursor older than it is not handed over twice. n of 0
+// or less returns them all.
 //
 // Experimental: part of agenttool RFC 0002 (tasks and events), which is
 // a draft; it may change in any release.
 func SeenSourceEvents(s *agentsession.Session, sourceID string, n int) []string {
-	want, err := json.Marshal(sourceID)
-	if err != nil {
-		return nil
-	}
 	var ids []string
+	seen := map[string]bool{}
 	for _, e := range s.Entries() {
-		ie, ok := e.(*agentsession.ItemEntry)
-		if !ok || ie.Source == nil || ie.Source.Kind != agentturn.TriggerSourceEvent || ie.Source.Ref == "" {
+		var t *agentsession.Trigger
+		switch e := e.(type) {
+		case *agentsession.ItemEntry:
+			t = e.Source
+		case *agentsession.QueuedEntry:
+			t = e.Trigger
+		}
+		if t == nil || t.Kind != agentturn.TriggerSourceEvent || t.Ref == "" || seen[t.Ref] {
 			continue
 		}
-		if string(ie.Source.Unknown["source_id"]) != string(want) {
+		var id string
+		if json.Unmarshal(t.Unknown["source_id"], &id) != nil || id != sourceID {
 			continue
 		}
-		ids = append(ids, ie.Source.Ref)
+		seen[t.Ref] = true
+		ids = append(ids, t.Ref)
 	}
 	if n > 0 && len(ids) > n {
 		ids = ids[len(ids)-n:]

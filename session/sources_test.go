@@ -285,3 +285,36 @@ func TestASourceStartedDuringARunIsOnThePathBeforeItsEvent(t *testing.T) {
 		t.Errorf("SeenSourceEvents of another source = %q, want none", got)
 	}
 }
+
+// TestSeenSourceEventsReadsQueuedInputs: an event handed over and not
+// yet taken is on the record as a queued entry, and counts as seen, once;
+// another source's does not.
+func TestSeenSourceEventsReadsQueuedInputs(t *testing.T) {
+	ctx := context.Background()
+	store := agentsession.NewMemoryStore()
+	_, s, err := Start(ctx, store, agentsession.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trig := func(ref, source string) *agentsession.Trigger {
+		raw, _ := json.Marshal(source)
+		return &agentsession.Trigger{Kind: agentturn.TriggerSourceEvent, Ref: ref, Unknown: map[string]json.RawMessage{"source_id": raw}}
+	}
+	for _, e := range []agentsession.Entry{
+		&agentsession.QueuedEntry{Item: openresponses.UserText("e1"), Mode: agentsession.ModeFollowUp, Trigger: trig("e1", "s1")},
+		&agentsession.ItemEntry{Item: openresponses.UserText("e1"), Source: trig("e1", "s1")},
+		&agentsession.QueuedEntry{Item: openresponses.UserText("e2"), Mode: agentsession.ModeFollowUp, Trigger: trig("e2", "s1")},
+		&agentsession.QueuedEntry{Item: openresponses.UserText("x"), Mode: agentsession.ModeFollowUp, Trigger: trig("x", "other")},
+	} {
+		if _, err := store.Append(ctx, s.ID(), e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, s, err = Resume(ctx, store, s.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := SeenSourceEvents(s, "s1", 0); !slices.Equal(got, []string{"e1", "e2"}) {
+		t.Errorf("SeenSourceEvents = %q, want [e1 e2]", got)
+	}
+}

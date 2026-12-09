@@ -689,6 +689,9 @@ type runner struct {
 	// events among them, so no cursor passes an event the transcript
 	// does not hold; nil for the low-level loop.
 	inputsRecorded func()
+	// inputsDropped runs instead when the append failed: the cursors
+	// taken with the items are not saved. nil for the low-level loop.
+	inputsDropped func()
 	// resuming is set for a run Agent.Resume started, whose leading
 	// outputs answer pending calls rather than carry what the trigger
 	// sent.
@@ -1701,6 +1704,9 @@ func (r *runner) appendWith(items openresponses.Items, mode InputMode, trigger, 
 func (r *runner) appendArrived(inputs []TurnInput) error {
 	for _, in := range inputs {
 		if err := r.appendOne(in.Item, in.Mode, in.Trigger, Trigger{}); err != nil {
+			if r.inputsDropped != nil {
+				r.inputsDropped()
+			}
 			return err
 		}
 	}

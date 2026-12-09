@@ -1437,3 +1437,55 @@ func TestAKickedRunCanKickTheNext(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestWatchingAgainTakesTheEarlierWatchsSeenIDs: a source watched again
+// while its earlier watch's event still waits (no consent, no run yet)
+// replays that event from the older cursor; it is handed over once, and
+// the cursor saved once a run takes them is the later watch's.
+func TestWatchingAgainTakesTheEarlierWatchsSeenIDs(t *testing.T) {
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{}, ToolRecorder: log.record})
+	w := watchRuns(t, a)
+	cursors := &MemoryCursors{}
+	first := newFakeSource()
+	if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Source: "the repo", Src: first, Cursors: cursors}); err != nil {
+		t.Fatal(err)
+	}
+	e1 := occurrence("e1")
+	e1.Cursor = "c1"
+	if err := first.send(t, e1); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Unwatch(context.Background(), "src-1"); err != nil {
+		t.Fatal(err)
+	}
+	second := newFakeSource()
+	if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Source: "the repo", Src: second, Cursors: cursors}); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.send(t, e1); err != nil {
+		t.Fatal(err)
+	}
+	e2 := occurrence("e2")
+	e2.Cursor = "c2"
+	if err := second.send(t, e2); err != nil {
+		t.Fatal(err)
+	}
+	end, err := a.Prompt(context.Background(), openresponses.UserText("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	var ones, twos int
+	for _, txt := range eventTexts(end.Items) {
+		ones += strings.Count(txt, "id e1")
+		twos += strings.Count(txt, "id e2")
+	}
+	if ones != 1 || twos != 1 {
+		t.Errorf("e1 handed over %d times, e2 %d; want once each", ones, twos)
+	}
+	eventually(t, "c2 saved", func() bool { c, _ := cursors.Load(context.Background(), "src-1"); return c == "c2" })
+	if err := a.CloseEvents(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}

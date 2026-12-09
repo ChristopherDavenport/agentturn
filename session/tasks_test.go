@@ -293,3 +293,30 @@ func TestOpenOffPath(t *testing.T) {
 		t.Errorf("OpenTasks = %+v, want c3's alone", onPath)
 	}
 }
+
+// TestOpenOffPathAfterAPartSweep: a sweep cut off after ending the first
+// of a call's two works filed that ended record at the leaf, naming the
+// call; the call is still off the path, and its second work is listed.
+func TestOpenOffPathAfterAPartSweep(t *testing.T) {
+	bg := func(phase, kind, id string) agenttool.Background {
+		return agenttool.Background{Phase: phase, Kind: kind, ID: id}
+	}
+	call := &agentsession.ItemEntry{Item: &openresponses.FunctionCall{CallID: "c1", Name: "slow", Arguments: "{}"}}
+	s := branchedRecords(t,
+		[]agentsession.Entry{
+			call,
+			bgEntry(t, "c1", bg(agenttool.BackgroundStarted, agenttool.BackgroundKindTask, "t1")),
+			bgEntry(t, "c1", bg(agenttool.BackgroundStarted, "process", "p1")),
+		},
+		[]agentsession.Entry{
+			bgEntry(t, "c1", bg(agenttool.BackgroundEnded, agenttool.BackgroundKindTask, "t1")),
+		},
+	)
+	open, err := OpenOffPath(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(open) != 1 || open[0].CallID != "c1" || open[0].Started.ID != "p1" {
+		t.Errorf("OpenOffPath = %+v, want c1's p1 alone", open)
+	}
+}
