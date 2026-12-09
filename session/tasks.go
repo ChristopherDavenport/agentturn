@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -142,9 +143,9 @@ func taskRecord(e agentsession.Entry) (*agentsession.CustomEntry, agenttool.Back
 	return c, b, true
 }
 
-// OpenSource is a watched source a session's path started and no record
-// on the path ends: its ID, what it is, who allowed its events to start
-// runs, and its latest started [agenttool.Background] record.
+// OpenSource is a watched source the session started and no later record
+// of it ends: its ID, what it is, who allowed its events to start runs,
+// and its latest started [agenttool.Background] record.
 //
 // Experimental: part of agenttool RFC 0002 (tasks and events), which is
 // a draft; it may change in any release.
@@ -155,24 +156,28 @@ type OpenSource struct {
 	Started agenttool.Background
 }
 
-// OpenSources returns the watched sources whose latest record on the
-// session's path is a started one, in the order of each one's first
-// started record, so a host resuming the session can watch each again
-// under the same ID ([agentturn.Agent.Watch]), or end it. A source's
-// records are [agenttool.Background] custom entries of kind
+// OpenSources returns the watched sources whose latest record in the
+// whole session, in file order, is a started one, in the order of each
+// one's first started record, so a host resuming the session can watch
+// each again under the same ID ([agentturn.Agent.Watch]), or end it
+// ([EndLostSources]). It reads every entry, not the path alone: a
+// source is the session's, not a branch's, and one started on a branch
+// the person has since left is still open, its watch having run until
+// the process stopped (agenttool RFC 0002, A source's records). A
+// source's records are [agenttool.Background] custom entries of kind
 // [agenttool.BackgroundKindSource] the session wrote itself, naming no
 // call; one naming a call is not a source's. opts are as [OpenTasks]
 // takes them.
 //
+// [OpenTasks] reads the path alone: a task is resumed with its call,
+// which only the path answers.
+//
 // Experimental: part of agenttool RFC 0002 (tasks and events), which is
 // a draft; it may change in any release.
 func OpenSources(s *agentsession.Session, opts ...ReadOption) ([]OpenSource, error) {
-	if s.Leaf() == "" {
-		return nil, nil
-	}
 	var order []string
 	last := map[string]agenttool.Background{}
-	for _, e := range s.Path(s.Leaf()) {
+	for _, e := range s.Entries() {
 		b, ok := sourceRecord(e)
 		if !ok {
 			continue
@@ -189,6 +194,39 @@ func OpenSources(s *agentsession.Session, opts ...ReadOption) ([]OpenSource, err
 		}
 	}
 	return out, nil
+}
+
+// lostSourceReason is the reason [EndLostSources] ends a source with.
+const lostSourceReason = "lost: the session restarted"
+
+// EndLostSources ends every watched source [OpenSources] finds open in
+// s, writing for each the ended record agenttool.SourceEnd writes with
+// the reason "lost: the session restarted", through rec, the session's
+// own recorder ([Recorder.RecordFunc]), on ctx with no call on it, so
+// each record is the session's. It returns the sources it ended, in
+// [OpenSources]' order, and stops at the first record that fails to
+// write, returning those it ended before it. A nil rec ends none.
+//
+// A host runs it once on resume, before any [agentturn.Agent.Watch]: a
+// source the process watched until it stopped is no longer watched, and
+// one the host watches again writes a new started record after the
+// ended one (agenttool RFC 0002, A source's records). opts are as
+// [OpenSources] takes them.
+//
+// Experimental: part of agenttool RFC 0002 (tasks and events), which is
+// a draft; it may change in any release.
+func EndLostSources(ctx context.Context, s *agentsession.Session, rec agenttool.RecordFunc, opts ...ReadOption) ([]OpenSource, error) {
+	open, err := OpenSources(s, opts...)
+	if err != nil || len(open) == 0 || rec == nil {
+		return nil, err
+	}
+	ctx = agenttool.ContextWithRecorder(agenttool.WithCall(ctx, agenttool.Call{}), rec)
+	for i, o := range open {
+		if err := agenttool.SourceEnd(ctx, o.ID, lostSourceReason); err != nil {
+			return open[:i], fmt.Errorf("session: ending source %q: %w", o.ID, err)
+		}
+	}
+	return open, nil
 }
 
 // sourceRecord reads e as a watched source's [agenttool.Background]

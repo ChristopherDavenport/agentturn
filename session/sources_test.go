@@ -110,3 +110,101 @@ func TestOpenSources(t *testing.T) {
 		})
 	}
 }
+
+// TestOpenSourcesOnALeftBranch: a source started on a branch the person
+// has left is still open, since OpenSources reads the whole session.
+func TestOpenSourcesOnALeftBranch(t *testing.T) {
+	ctx := context.Background()
+	store := agentsession.NewMemoryStore()
+	_, s, err := Start(ctx, store, agentsession.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fork, err := store.Append(ctx, s.ID(), &agentsession.CustomEntry{NS: "test", Data: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(agenttool.Background{Phase: agenttool.BackgroundStarted, Kind: agenttool.BackgroundKindSource, ID: "s1", Source: "watch s1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, err := store.Append(ctx, s.ID(), &agentsession.CustomEntry{EntryBase: agentsession.EntryBase{Parent: fork}, NS: agenttool.BackgroundNS, Data: data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.Append(ctx, s.ID(), &agentsession.CustomEntry{EntryBase: agentsession.EntryBase{Parent: fork}, NS: "test", Data: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The person leaves the source's branch for the other.
+	if err := store.SetHead(ctx, s.ID(), started, other); err != nil {
+		t.Fatal(err)
+	}
+	_, s, err = Resume(ctx, store, s.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range s.Path(s.Leaf()) {
+		if e.Base().ID == started {
+			t.Fatal("the source's started record is on the path; want it on the branch left")
+		}
+	}
+	open, err := OpenSources(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(open) != 1 || open[0].ID != "s1" {
+		t.Errorf("OpenSources = %+v, want s1 from the branch left", open)
+	}
+}
+
+// TestEndLostSources: each open source gets one ended record, lost, and
+// none is open after.
+func TestEndLostSources(t *testing.T) {
+	ctx := context.Background()
+	store := agentsession.NewMemoryStore()
+	r, s, err := Start(ctx, store, agentsession.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wctx := agenttool.ContextWithRecorder(ctx, r.RecordFunc())
+	for _, id := range []string{"s1", "s2", "s3"} {
+		if err := agenttool.SourceStart(wctx, id, "watch "+id, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := agenttool.SourceEnd(wctx, "s2", "stopped"); err != nil {
+		t.Fatal(err)
+	}
+	r, s, err = Resume(ctx, store, s.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended, err := EndLostSources(agenttool.WithCall(ctx, agenttool.Call{ID: "c1"}), s, r.RecordFunc())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, o := range ended {
+		ids = append(ids, o.ID)
+	}
+	if !slices.Equal(ids, []string{"s1", "s3"}) {
+		t.Errorf("EndLostSources ended %q, want s1 and s3", ids)
+	}
+	_, s, err = Resume(ctx, store, s.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lost := map[string]int{}
+	for _, e := range s.Entries() {
+		if b, ok := sourceRecord(e); ok && b.Phase == agenttool.BackgroundEnded && b.Reason == "lost: the session restarted" {
+			lost[b.ID]++
+		}
+	}
+	if lost["s1"] != 1 || lost["s3"] != 1 || len(lost) != 2 {
+		t.Errorf("lost ended records = %v, want one each for s1 and s3", lost)
+	}
+	if open, err := OpenSources(s); err != nil || len(open) != 0 {
+		t.Errorf("OpenSources after = %+v, %v; want none", open, err)
+	}
+}
