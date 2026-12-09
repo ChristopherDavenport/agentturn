@@ -1355,25 +1355,26 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 	return func() (*RunEnd, error) {
 		ctx := context.WithValue(ctx, inRunKey{a}, runID)
 		r := &runner{
-			cfg:         cfg,
-			transcript:  transcript,
-			send:        func(ev Event) error { return a.deliver(subCtx, ev) },
-			steer:       a.drainSteer,
-			followUp:    a.drainFollowUp,
-			parked:      a.drainParked,
-			last:        a.drainLast,
-			closing:     a.close,
-			steered:     a.steerSignal,
-			runCtx:      runCtx,
-			prior:       prior,
-			reserved:    a.reserved,
-			reasoning:   a.reasoning.merged(reasoningFromContext(ctx)),
-			persons:     a.persons.merged(personsFromContext(ctx)),
-			quarantine:  inheritQuarantine(ctx, a.quarantine),
-			runID:       runID,
-			resuming:    resuming,
-			notes:       held,
-			resumeNotes: notes,
+			cfg:            cfg,
+			transcript:     transcript,
+			send:           func(ev Event) error { return a.deliver(subCtx, ev) },
+			steer:          a.drainSteer,
+			followUp:       a.drainFollowUp,
+			parked:         a.drainParked,
+			last:           a.drainLast,
+			inputsRecorded: a.saveCursors,
+			closing:        a.close,
+			steered:        a.steerSignal,
+			runCtx:         runCtx,
+			prior:          prior,
+			reserved:       a.reserved,
+			reasoning:      a.reasoning.merged(reasoningFromContext(ctx)),
+			persons:        a.persons.merged(personsFromContext(ctx)),
+			quarantine:     inheritQuarantine(ctx, a.quarantine),
+			runID:          runID,
+			resuming:       resuming,
+			notes:          held,
+			resumeNotes:    notes,
 		}
 		if cfg.Tasks {
 			r.tasks = a.taskState()
@@ -2214,7 +2215,6 @@ func (a *Agent) queue(trigger Trigger, mode QueueMode, how InputMode, outside bo
 }
 
 func (a *Agent) drainSteer() []TurnInput {
-	defer a.saveCursors()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.takeSteer()
@@ -2238,7 +2238,6 @@ func (a *Agent) takeSteer() []TurnInput {
 // last drain in the same step, so nothing steered can fall between the
 // drain and the mark.
 func (a *Agent) drainLast() []TurnInput {
-	defer a.saveCursors()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.eventsTaken(a.followUp, true)
@@ -2280,7 +2279,6 @@ func (a *Agent) steerSignal() <-chan struct{} {
 }
 
 func (a *Agent) drainFollowUp() []TurnInput {
-	defer a.saveCursors()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	items := a.followUp

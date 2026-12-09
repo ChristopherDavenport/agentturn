@@ -1134,3 +1134,65 @@ func TestWatchedSourcePositionNeverBackwards(t *testing.T) {
 		t.Fatalf("cursor = %q, want c3", c)
 	}
 }
+
+// orderedCursors is a cursor store that notes, at each save, whether
+// the run had already recorded the event the cursor follows.
+type orderedCursors struct {
+	MemoryCursors
+	mu       sync.Mutex
+	recorded bool
+	early    []string
+}
+
+func (c *orderedCursors) Save(ctx context.Context, id, cursor string) error {
+	c.mu.Lock()
+	if !c.recorded {
+		c.early = append(c.early, cursor)
+	}
+	c.mu.Unlock()
+	return c.MemoryCursors.Save(ctx, id, cursor)
+}
+
+// TestWatchedSourceCursorSavedAfterRecord: the cursor of an event a run
+// takes is saved once the run has appended the event, never before, so
+// a crash or an append error between the two cannot lose it.
+func TestWatchedSourceCursorSavedAfterRecord(t *testing.T) {
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{}, ToolRecorder: log.record})
+	w := watchRuns(t, a)
+	cursors := &orderedCursors{}
+	t.Cleanup(a.Subscribe(func(_ context.Context, ev Event) error {
+		if end, ok := ev.(*ItemEnd); ok {
+			if b, _ := json.Marshal(end.Item); strings.Contains(string(b), "evt-recorded-1") {
+				cursors.mu.Lock()
+				cursors.recorded = true
+				cursors.mu.Unlock()
+			}
+		}
+		return nil
+	}))
+	steps := make(chan sourceStep)
+	errs := make(chan error)
+	if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Source: "the repo", Src: steppedSource(steps, errs), Cursors: cursors}); err != nil {
+		t.Fatal(err)
+	}
+	ev := occurrence("evt-recorded-1")
+	ev.Cursor = "c1"
+	steps <- sourceStep{ev: &ev}
+	if err := <-errs; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("hello")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	eventually(t, "c1 saved", func() bool { c, _ := cursors.Load(context.Background(), "src-1"); return c == "c1" })
+	if err := a.CloseEvents(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	cursors.mu.Lock()
+	defer cursors.mu.Unlock()
+	if len(cursors.early) > 0 {
+		t.Fatalf("cursors saved before the event was recorded: %q", cursors.early)
+	}
+}

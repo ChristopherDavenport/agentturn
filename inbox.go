@@ -701,9 +701,11 @@ func (a *Agent) queueEvent(item openresponses.Item, trig Trigger, mark *eventMar
 // and with taken, the run taking them has handled those producers'
 // events, so their loop guard holds the calls it makes from here; a.mu
 // held. With taken, a watched source's latest cursor taken is kept to
-// be saved: a caller taking items defers [Agent.saveCursors] to run
-// after it releases a.mu. Dropped items save nothing, so a restarted
-// watch delivers them again (agenttool RFC 0002, A source's records).
+// be saved: the run taking them calls [Agent.saveCursors] once it has
+// appended them (runner.inputsRecorded), so a cursor is never saved before
+// the input it follows is recorded. Dropped items save nothing, so a
+// restarted watch delivers them again (agenttool RFC 0002, A source's
+// records).
 func (a *Agent) eventsTaken(q []queuedItem, taken bool) {
 	for _, e := range q {
 		m := e.event
@@ -753,7 +755,6 @@ func (a *Agent) eventsTaken(q []queuedItem, taken bool) {
 // queue, for a run's first drain, leaving every other follow-up where
 // it was.
 func (a *Agent) drainParked() []TurnInput {
-	defer a.saveCursors()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var parked, rest []queuedItem

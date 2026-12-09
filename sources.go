@@ -68,8 +68,8 @@ type WatchedSource struct {
 	// after it. nil keeps them in memory for the agent's life.
 	Cursors CursorStore
 	// MaxFailures bounds the watch's consecutive failed attempts, with
-	// no event taken between them: past it the watch ends as "failed:
-	// <the last error>". 0 is a default of 8.
+	// no event taken and no position or gap told between them: past it
+	// the watch ends as "failed: <the last error>". 0 is a default of 8.
 	MaxFailures int
 }
 
@@ -137,8 +137,9 @@ type watch struct {
 	ended  bool
 	endErr error
 	// full says an attempt ended on the bound; took that it took an
-	// event.
-	full, took atomic.Bool
+	// event; healthy that the source told a position or a gap, a poll
+	// that answered.
+	full, took, healthy atomic.Bool
 }
 
 // sleepCtx waits d or for ctx.
@@ -164,13 +165,15 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // delivery. A watch that fails is restarted, from the cursor saved,
 // after a backoff from a second doubling to a minute; it is the same
 // watch, with no new started record, until [WatchedSource.MaxFailures]
-// attempts in a row fail with no event taken, when it ends as "failed:
-// <the last error>". A source whose Watch returns nil, saying it has no
-// more, ends the watch as "ended". A watch's cursor is saved once a run
-// takes its event, not when the event is handed over, so an event no
-// run took is delivered again by a restarted watch; a gap's, like a
-// position's, is saved once no event of the source waits. A cursor that fails to save, and the ended record of a watch
-// that ends on its own failing to write, go to [Config.OnWatchError].
+// attempts in a row fail with no event taken and no position or gap
+// told, when it ends as "failed: <the last error>". A source whose
+// Watch returns nil, saying it has no more, ends the watch as "ended".
+// A watch's cursor is saved once a run takes its event, not when the
+// event is handed over, so an event no run took is delivered again by a
+// restarted watch; a gap's, like a position's, is saved once no event
+// of the source waits. A cursor that fails to save, and the ended
+// record of a watch that ends on its own failing to write, go to
+// [Config.OnWatchError].
 //
 // Watch returns the error of writing the started record, and the watch
 // is not taken.
@@ -257,6 +260,7 @@ func (a *Agent) runWatch(ctx context.Context, w *watch) {
 	for ctx.Err() == nil {
 		w.full.Store(false)
 		w.took.Store(false)
+		w.healthy.Store(false)
 		from, err := w.cursors.Load(ctx, w.id)
 		if err == nil {
 			err = w.src.Watch(ctx, from, watchSink{a: a, w: w})
@@ -264,7 +268,7 @@ func (a *Agent) runWatch(ctx context.Context, w *watch) {
 		if ctx.Err() != nil {
 			break
 		}
-		if w.took.Load() {
+		if w.took.Load() || w.healthy.Load() {
 			backoff = watchBackoff
 			failures = 0
 		}
@@ -388,6 +392,7 @@ func (s watchSink) Emit(_ context.Context, ev agenttool.EventOccurrence) error {
 // took (agenttool RFC 0002, A source's records); what waits being
 // dropped instead drops it too.
 func (s watchSink) Position(_ context.Context, cursor string) error {
+	s.w.healthy.Store(true)
 	s.a.position(s.w.p, cursor)
 	return nil
 }
@@ -398,6 +403,7 @@ func (s watchSink) Gap(_ context.Context, cursor string) error {
 	if err := s.a.gapEvent(s.w.p); err != nil {
 		return err
 	}
+	s.w.healthy.Store(true)
 	s.a.position(s.w.p, cursor)
 	return nil
 }

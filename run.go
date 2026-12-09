@@ -684,6 +684,11 @@ type runner struct {
 	// contexts carry, nil for the low-level loop and an agent with
 	// neither Config.Events nor Config.Consent (agenttool RFC 0002).
 	agent *Agent
+	// inputsRecorded runs once the items a drain took are appended
+	// (appendArrived): it saves the watched sources' cursors of the
+	// events among them, so no cursor passes an event the transcript
+	// does not hold; nil for the low-level loop.
+	inputsRecorded func()
 	// consents is the consent the harness decided for each of the run's
 	// calls, which the recorder stamps on the started records of their
 	// work ([stampConsent]).
@@ -1694,13 +1699,16 @@ func (r *runner) appendWith(items openresponses.Items, mode InputMode, trigger, 
 
 // appendArrived appends the items a drain took from the queues, each
 // as it was queued: steered, followed up or delivered, with the trigger
-// its Queued report carried. Their item_end carries no trigger, as
+// its Queued report carried, and then runs inputsRecorded. Their item_end carries no trigger, as
 // before; the run's trigger names what started the run, not them.
 func (r *runner) appendArrived(inputs []TurnInput) error {
 	for _, in := range inputs {
 		if err := r.appendOne(in.Item, in.Mode, in.Trigger, Trigger{}); err != nil {
 			return err
 		}
+	}
+	if r.inputsRecorded != nil {
+		r.inputsRecorded()
 	}
 	return nil
 }
