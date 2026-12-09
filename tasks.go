@@ -620,9 +620,9 @@ func (a *Agent) resumeTask(ctx context.Context, callID, name string, tool agentt
 	if recorder != nil {
 		// The resumed work writes its started record again, with a new
 		// Ref, beside the call, as the work did before the restart.
-		ctx = agenttool.ContextWithRecorder(ctx, stampConsent(recorder, constConsent(consent)))
+		ctx = agenttool.ContextWithRecorder(ctx, stampConsentFor(recorder, callID, consent))
 	} else if fn, ok := agenttool.RecorderFrom(ctx); ok {
-		ctx = agenttool.ContextWithRecorder(ctx, stampConsent(fn, noConsent))
+		ctx = agenttool.ContextWithRecorder(ctx, stampConsentFor(fn, "", ""))
 	}
 	rec := context.WithoutCancel(ctx)
 	lt := &liveTask{callID: callID, tool: name, trust: flowTrust(tool), foreign: true, rec: rec}

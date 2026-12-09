@@ -689,10 +689,6 @@ type runner struct {
 	// events among them, so no cursor passes an event the transcript
 	// does not hold; nil for the low-level loop.
 	inputsRecorded func()
-	// consents is the consent the harness decided for each of the run's
-	// calls, which the recorder stamps on the started records of their
-	// work ([stampConsent]).
-	consents callConsents
 	// resuming is set for a run Agent.Resume started, whose leading
 	// outputs answer pending calls rather than carry what the trigger
 	// sent.
@@ -1233,12 +1229,13 @@ func (r *runner) run(ctx context.Context, prompts openresponses.Items, approved 
 	r.runCtx = ContextWithRunID(r.runCtx, r.runID)
 	if r.cfg.ToolRecorder != nil {
 		// A record a background job writes goes where its call's would,
-		// stamped with its call's consent.
+		// stamped with no consent: only a recorder bound to the call
+		// stamps one.
 		r.runCtx = agenttool.ContextWithRecorder(r.runCtx, r.recorder())
 	} else if fn, ok := agenttool.RecorderFrom(r.runCtx); ok {
 		// One the run's context carried stamps none: no record of the
 		// harness's, no consent.
-		r.runCtx = agenttool.ContextWithRecorder(r.runCtx, stampConsent(fn, noConsent))
+		r.runCtx = agenttool.ContextWithRecorder(r.runCtx, stampConsentFor(fn, "", ""))
 	}
 	ctx = context.WithValue(ctx, runContextKey{}, r.runCtx)
 	r.ctx = ctx
@@ -3054,14 +3051,14 @@ func (r *runner) toolContext(ctx context.Context, tools agenttool.Set) context.C
 	}))
 }
 
-// recorder is [Config.ToolRecorder] stamping the started records of
-// the work of the run's calls with each call's consent, nil when it is
-// unset.
+// recorder is [Config.ToolRecorder] stamping no consent on any started
+// record, nil when it is unset: only the recorder bound to one call
+// (callTool, the task's records) stamps that call's ([stampConsentFor]).
 func (r *runner) recorder() agenttool.RecordFunc {
 	if r.cfg.ToolRecorder == nil {
 		return nil
 	}
-	return stampConsent(r.cfg.ToolRecorder, r.consents.get)
+	return stampConsentFor(r.cfg.ToolRecorder, "", "")
 }
 
 // preflightAll runs preflight for every call in the model's order and
@@ -3693,7 +3690,13 @@ func (r *runner) finish(p *callState) error {
 	p.result.Task = nil
 	if p.task != nil {
 		if r.tasks != nil && p.parent == "" {
-			r.tasks.returned(r.runCtx, r.runID, p)
+			rc := r.runCtx
+			if r.cfg.ToolRecorder != nil {
+				// The task's records are stamped with its call's consent,
+				// bound to the call.
+				rc = agenttool.ContextWithRecorder(rc, stampConsentFor(r.cfg.ToolRecorder, p.call.CallID, p.consent))
+			}
+			r.tasks.returned(rc, r.runID, p)
 		} else {
 			// A task this loop gave no consent for, a nested call's or
 			// one of a tool that ignored its context: nothing would

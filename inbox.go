@@ -959,7 +959,7 @@ func toolOrigin(tool, callID, taskID string) EventOrigin {
 // callTool is p's tool as the executor runs it: with the recorder on
 // its context stamping every started record of the call's work with
 // the consent the harness decided for the call ([Config.Consent],
-// [stampConsent]) and, under [Config.Events], an inbox bound to the
+// [stampConsentFor]) and, under [Config.Events], an inbox bound to the
 // tool and the call on its context, and one bound to the task as well
 // on the work of each task the call starts. A nested call's, and one
 // with no tool, is the tool as it is.
@@ -984,12 +984,14 @@ func (r *runner) callTool(p *callState) agenttool.Tool {
 			}
 		}
 		p.consent = c
-		r.consents.set(call.ID, c)
-		if !recorded {
+		if recorded {
+			// The stamp is bound to this call: a record the tool files
+			// under another call's name (agenttool.WithCall) borrows
+			// nothing of that call's consent.
+			ctx = agenttool.ContextWithRecorder(ctx, stampConsentFor(r.cfg.ToolRecorder, call.ID, c))
+		} else if fn, ok := agenttool.RecorderFrom(ctx); ok {
 			// A recorder the run's context carried stamps none.
-			if fn, ok := agenttool.RecorderFrom(ctx); ok {
-				ctx = agenttool.ContextWithRecorder(ctx, stampConsent(fn, noConsent))
-			}
+			ctx = agenttool.ContextWithRecorder(ctx, stampConsentFor(fn, "", ""))
 		}
 		if events && call.ID != "" {
 			// The call's own inbox starts no run, whatever the call's
@@ -1006,36 +1008,6 @@ func (r *runner) callTool(p *callState) agenttool.Tool {
 	})
 }
 
-// callConsents is the consent the harness decided for each call of a
-// run, by call ID, read by the recorder stamping the started records of
-// the calls' work, from the calls' and their tasks' goroutines.
-type callConsents struct {
-	mu sync.Mutex
-	m  map[string]string
-}
-
-func (cc *callConsents) set(callID, consent string) {
-	if callID == "" {
-		return
-	}
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	if consent == "" {
-		delete(cc.m, callID)
-		return
-	}
-	if cc.m == nil {
-		cc.m = map[string]string{}
-	}
-	cc.m[callID] = consent
-}
-
-func (cc *callConsents) get(callID string) string {
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	return cc.m[callID]
-}
-
 // ConsentCall is the call [Config.Consent] decides the consent of.
 //
 // Experimental: agenttool RFC 0002.
@@ -1049,19 +1021,16 @@ type ConsentCall struct {
 	Approved bool
 }
 
-// noConsent is the consent of every call to a recorder that stamps
-// none.
-func noConsent(string) string { return "" }
-
-// stampConsent returns fn with every started [agenttool.Background]
-// record it files stamped with the consent consentOf gives for the call
-// on the record's context, the one the harness put there
-// (agenttool.CallFrom), or "" for a record with none, in place of whatever
-// the producer wrote: consent is the harness's to say, as an event's
-// origin is (agenttool RFC 0002, Consent is declared). Every other
-// record passes as it is. A started record that does not decode is
-// refused.
-func stampConsent(fn agenttool.RecordFunc, consentOf func(callID string) string) agenttool.RecordFunc {
+// stampConsentFor returns fn with every started [agenttool.Background]
+// record filed for the call callID stamped with consent, in place of
+// whatever the producer wrote: consent is the harness's to say, as an
+// event's origin is (agenttool RFC 0002, Consent is declared). The stamp
+// is bound to the call the harness installed the recorder for, not read
+// from the record's context, which a tool can name another call on
+// (agenttool.WithCall): a record whose context names no call, or another
+// call, is stamped with none. Every other record passes as it is. A
+// started record that does not decode is refused.
+func stampConsentFor(fn agenttool.RecordFunc, callID, consent string) agenttool.RecordFunc {
 	return func(ctx context.Context, rec *agenttool.Record) error {
 		if rec == nil || rec.NS != agenttool.BackgroundNS {
 			return fn(ctx, rec)
@@ -1079,14 +1048,13 @@ func stampConsent(fn agenttool.RecordFunc, consentOf func(callID string) string)
 		if phase != agenttool.BackgroundStarted {
 			return fn(ctx, rec)
 		}
-		callID := ""
-		if call, ok := agenttool.CallFrom(ctx); ok {
-			callID = call.ID
+		c := ""
+		if call, ok := agenttool.CallFrom(ctx); ok && callID != "" && call.ID == callID {
+			c = consent
 		}
-		consent := consentOf(callID)
 		delete(fields, "consent")
-		if consent != "" {
-			raw, err := json.Marshal(consent)
+		if c != "" {
+			raw, err := json.Marshal(c)
 			if err != nil {
 				return err
 			}
@@ -1098,12 +1066,6 @@ func stampConsent(fn agenttool.RecordFunc, consentOf func(callID string) string)
 		}
 		return fn(ctx, &agenttool.Record{NS: rec.NS, Data: data})
 	}
-}
-
-// constConsent gives consent for every call: the recorder of one
-// task's work, whose consent the harness already knows.
-func constConsent(consent string) func(string) string {
-	return func(string) string { return consent }
 }
 
 // inboxTasks is the agent's Tasks with an inbox bound to each task on

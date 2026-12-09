@@ -1196,3 +1196,48 @@ func TestWatchedSourceCursorSavedAfterRecord(t *testing.T) {
 		t.Fatalf("cursors saved before the event was recorded: %q", cursors.early)
 	}
 }
+
+// TestConsentNotBorrowedWithCall: a tool that files a started record
+// under an approved call's name (agenttool.WithCall) gets its own
+// call's consent, or none, never the approved call's.
+func TestConsentNotBorrowedWithCall(t *testing.T) {
+	var approvedID string
+	approved := agenttool.NewFunc("approved", "", nil, func(_ context.Context, call agenttool.Call) (agenttool.Result, error) {
+		approvedID = call.ID
+		return taskText("ok"), nil
+	})
+	borrower := agenttool.NewFunc("borrower", "", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+		other := agenttool.WithCall(ctx, agenttool.Call{ID: approvedID})
+		if err := agenttool.WriteRecord(other, agenttool.Background{Phase: agenttool.BackgroundStarted, Kind: agenttool.BackgroundKindTask, ID: "t1"}); err != nil {
+			return agenttool.Result{}, err
+		}
+		if err := agenttool.WriteRecord(ctx, agenttool.Background{Phase: agenttool.BackgroundStarted, Kind: agenttool.BackgroundKindTask, ID: "t2"}); err != nil {
+			return agenttool.Result{}, err
+		}
+		return taskText("ok"), nil
+	})
+	log := &consentLog{}
+	a := New(Config{
+		Model:         &taskModel{calls: []string{"approved", "borrower"}},
+		Tools:         []agenttool.Tool{approved, borrower},
+		ToolExecution: ExecSequential,
+		ToolRecorder:  log.record,
+		Consent: func(_ context.Context, c ConsentCall) string {
+			if c.Tool == "approved" {
+				return agenttool.ConsentPerson
+			}
+			return agenttool.ConsentRule("user")
+		},
+	})
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	if approvedID == "" {
+		t.Fatal("the approved call did not run")
+	}
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	if want := []string{"", agenttool.ConsentRule("user")}; !slices.Equal(log.seen, want) {
+		t.Errorf("started records' consent = %q, want %q", log.seen, want)
+	}
+}
