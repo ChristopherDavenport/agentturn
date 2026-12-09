@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -385,6 +387,37 @@ func (s watchSink) Gap(ctx context.Context, cursor string) error {
 		return s.w.cursors.Save(ctx, s.w.id, cursor)
 	}
 	return nil
+}
+
+// WatchedInfo is a watched source as [Agent.Watched] lists it.
+//
+// Experimental: agenttool RFC 0002.
+type WatchedInfo struct {
+	// ID is the source's [WatchedSource.ID].
+	ID string
+	// Source is what a reader is shown, as the started record says it.
+	Source string
+	// Consent is the consent the started record carries: none when the
+	// agent has no [Config.ToolRecorder].
+	Consent string
+}
+
+// Watched returns the agent's open watches, sorted by ID: those taken
+// by [Agent.Watch] and not yet ended.
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) Watched() []WatchedInfo {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.inbox == nil {
+		return nil
+	}
+	var out []WatchedInfo
+	for _, w := range a.inbox.watches {
+		out = append(out, WatchedInfo{ID: w.id, Source: w.source, Consent: w.consent})
+	}
+	slices.SortFunc(out, func(x, y WatchedInfo) int { return strings.Compare(x.ID, y.ID) })
+	return out
 }
 
 // Unwatch stops watching the source id, writing its ended record with

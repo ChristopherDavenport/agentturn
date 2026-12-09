@@ -753,3 +753,35 @@ func TestWatchedSourceRecordErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestWatched(t *testing.T) {
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{}, ToolRecorder: log.record})
+	if got := a.Watched(); len(got) != 0 {
+		t.Errorf("Watched before any watch = %+v", got)
+	}
+	for _, s := range []WatchedSource{
+		{ID: "b", Source: "the repo", Consent: agenttool.ConsentPerson, Src: newFakeSource()},
+		{ID: "a", Src: newFakeSource()},
+	} {
+		if err := a.Watch(context.Background(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []WatchedInfo{{ID: "a"}, {ID: "b", Source: "the repo", Consent: agenttool.ConsentPerson}}
+	if got := a.Watched(); !slices.Equal(got, want) {
+		t.Errorf("Watched = %+v, want %+v", got, want)
+	}
+	if err := a.Unwatch(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.Watched(); !slices.Equal(got, want[1:]) {
+		t.Errorf("Watched after Unwatch = %+v, want %+v", got, want[1:])
+	}
+	if err := a.CloseEvents(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.Watched(); len(got) != 0 {
+		t.Errorf("Watched after CloseEvents = %+v", got)
+	}
+}
