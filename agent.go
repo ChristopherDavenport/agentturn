@@ -1408,14 +1408,15 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 		a.cancel, a.runCancel = nil, nil
 		close(a.idle)
 		a.signal()
-		kick := a.inbox != nil && a.inbox.kickable(a)
-		a.mu.Unlock()
-		if kick {
-			// A consented task's or source's events queued as the run
-			// passed its last drain, which no run would otherwise take.
-			// A call's own inbox's never kick one.
-			go a.kickEvents()
+		// A consented task's or source's events queued as the run passed
+		// its last drain, which no run would otherwise take; a call's own
+		// inbox's never kick one.
+		kick := func() {}
+		if a.inbox != nil && a.inbox.kickable(a) {
+			kick = a.kickOnce()
 		}
+		a.mu.Unlock()
+		kick()
 
 		if end.Reason == ReasonError {
 			return end, end.Err

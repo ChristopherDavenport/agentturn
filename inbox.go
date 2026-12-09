@@ -32,6 +32,7 @@ import (
 	"maps"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -329,6 +330,8 @@ type eventHub struct {
 	// its events a run took, to be saved once a.mu is released
 	// (saveCursors), and kept until it is.
 	saves map[*producer]string
+	// kicking says a kickEvents is in flight (kickOnce).
+	kicking atomic.Bool
 	// saving serialises saveCursors, so a cursor is never saved over a
 	// later one. It is taken before a.mu, never under it.
 	saving sync.Mutex
@@ -471,20 +474,23 @@ func (a *Agent) saveCursors() {
 	if none {
 		return
 	}
+	type failed struct {
+		id  string
+		err error
+	}
+	var errs []failed
 	h.saving.Lock()
-	defer h.saving.Unlock()
 	a.mu.Lock()
 	saves := maps.Clone(h.saves)
 	hook := a.cfg.OnWatchError
 	a.mu.Unlock()
 	for p, cursor := range saves {
 		w := p.watch
-		if err := w.cursors.Save(w.rec, w.id, cursor); err != nil && hook != nil {
-			hook(w.id, fmt.Errorf("agentturn: source %q: saving cursor: %w", w.id, err))
+		if err := w.cursors.Save(w.rec, w.id, cursor); err != nil {
+			errs = append(errs, failed{w.id, fmt.Errorf("agentturn: source %q: saving cursor: %w", w.id, err)})
 		}
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	for p, cursor := range saves {
 		if h.saves[p] == cursor {
 			delete(h.saves, p)
@@ -492,6 +498,15 @@ func (a *Agent) saveCursors() {
 		select {
 		case p.room <- struct{}{}:
 		default:
+		}
+	}
+	a.mu.Unlock()
+	h.saving.Unlock()
+	// The hook runs with no lock held: one that unwatches a source must
+	// not wait on a watch that waits on this save.
+	if hook != nil {
+		for _, f := range errs {
+			hook(f.id, f.err)
 		}
 	}
 }
@@ -678,7 +693,7 @@ func (a *Agent) handOver(p *producer, item openresponses.Item, trig Trigger, cou
 	case ok:
 		return func() { go func() { _, _ = run() }() }
 	case a.held:
-		return func() { go a.kickEvents() }
+		return a.kickOnce()
 	}
 	return func() {}
 }
@@ -851,6 +866,22 @@ func (h *eventHub) clearAbortHolds() {
 // kickEvents starts the run that takes a consented task's or source's
 // events
 // left queued with no run to take them, waiting out a hold.
+// kickOnce returns what starts kickEvents unless one is already in
+// flight, so a hold that many events find starts one kick, not one an
+// event; a.mu held.
+func (a *Agent) kickOnce() func() {
+	h := a.inbox
+	if h == nil || !h.kicking.CompareAndSwap(false, true) {
+		return func() {}
+	}
+	return func() {
+		go func() {
+			defer h.kicking.Store(false)
+			a.kickEvents()
+		}()
+	}
+}
+
 func (a *Agent) kickEvents() {
 	for {
 		a.mu.Lock()

@@ -41,7 +41,12 @@ versions may break the API.
   by a restarted watch; a gap's is saved at once. A position a source
   tells with no event (`agenttool.EventPositioner`, a poll that found
   nothing) is saved at once when none of its events waits, and once
-  they are taken otherwise. The ended record's
+  they are taken otherwise; a gap's cursor waits the same way, and a
+  later event's cursor replaces a position told before it, so the
+  cursor never moves back. A cursor is saved only after the run has
+  appended the input. A position or a gap (a healthy poll) resets the
+  count of failures in a row. `OnWatchError` is called with no lock
+  held. The ended record's
   reason is `stopped` (`Agent.Unwatch`), `session closed`
   (`Agent.CloseEvents`, which `CloseTasks` calls), `ended` (the
   source's `Watch` returned nil), or `failed: <error>` once
