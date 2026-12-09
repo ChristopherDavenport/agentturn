@@ -7,13 +7,18 @@ versions may break the API.
 
 ## Unreleased
 
-- Added (experimental, agenttool RFC 0002 draft 0.5): consent on the
-  call's context. `Config.Consent` decides each call's consent for its
-  events to start runs once the call is allowed and before its tool
-  runs, and puts it on the call's context (`agenttool.ContextWithConsent`),
-  so every started record of the call's work carries it. A foreign
-  task's started record takes the call's consent, and `ResumeTask` puts
-  the record's back on the resumed task's context, never more.
+- Added (experimental, agenttool RFC 0002 draft 0.5): consent decided
+  by the harness. `Config.Consent(ctx, ConsentCall) string` decides each
+  call's consent for its tasks' events to start runs, once the call is
+  allowed and before its tool runs (`ConsentCall`: the call's ID, its
+  tool, and whether a person approved it). The agent keeps the answer,
+  checked with `agenttool.ValidConsent`, and the recorder it installs
+  over `Config.ToolRecorder` stamps it on every started
+  `agenttool.Background` record filed for the call, replacing whatever
+  the tool wrote: no tool can grant itself consent. A foreign task's
+  record is stamped the same way, and `ResumeTask` keeps the consent
+  the resumed task's record carries, never more. With no `ToolRecorder`
+  no record carries consent, so no producer has any.
 - Added (experimental): one event inbox for every producer. With
   `Config.Events` each call's context carries an inbox bound to its tool
   and call, and each task's work one bound to the task as well. The
@@ -23,7 +28,8 @@ versions may break the API.
   input (`EventItem`, `Config.FrameEvent`, `DeliveredEvent`) under a
   trigger of kind `TriggerToolEvent`. An event never steers: it joins a
   run in flight as a follow-up, and starts a run when the agent is idle
-  only for a producer with consent.
+  only for a task's or a source's producer with consent; a call's own
+  inbox, which no record declares, never starts one.
 - Added (experimental): watched sources. `Agent.Watch(ctx,
   WatchedSource)` runs an `agenttool.EventSource` through the same
   inbox, writes its `agenttool.SourceStart` record before its first
