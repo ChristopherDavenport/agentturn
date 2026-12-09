@@ -5,6 +5,37 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (experimental, agenttool RFC 0002 draft 0.5): consent on the
+  call's context. `Config.Consent` decides each call's consent for its
+  events to start runs once the call is allowed and before its tool
+  runs, and puts it on the call's context (`agenttool.ContextWithConsent`),
+  so every started record of the call's work carries it. A foreign
+  task's started record takes the call's consent, and `ResumeTask` puts
+  the record's back on the resumed task's context, never more.
+- Added (experimental): one event inbox for every producer. With
+  `Config.Events` each call's context carries an inbox bound to its tool
+  and call, and each task's work one bound to the task as well. The
+  agent stamps the origin (`EventOrigin`), deduplicates by id, bounds
+  what waits per producer (`EventBound`, dropping the oldest with a
+  note), applies the loop guard, and delivers an event as untrusted
+  input (`EventItem`, `Config.FrameEvent`, `DeliveredEvent`) under a
+  trigger of kind `TriggerToolEvent`. An event never steers: it joins a
+  run in flight as a follow-up, and starts a run when the agent is idle
+  only for a producer with consent.
+- Added (experimental): watched sources. `Agent.Watch(ctx,
+  WatchedSource)` runs an `agenttool.EventSource` through the same
+  inbox, writes its `agenttool.SourceStart` record before its first
+  event, keeps its cursor (`CursorStore`, `MemoryCursors`), restarts it
+  with backoff from that cursor, and delivers its events under
+  `TriggerSourceEvent` with the source's `source_id`. `Agent.Unwatch`
+  ends one (`stopped`) and `Agent.CloseEvents` all (`session closed`);
+  `CloseTasks` closes the events too.
+- Added (experimental): session `OpenSources` lists the watched sources
+  a path left open, so a host resuming a session ends them as lost and
+  watches its configured sources again.
+
 ## v0.0.47 - 2026-12-07
 
 - Added (experimental, agenttool RFC 0002 draft 0.5): the agent takes
