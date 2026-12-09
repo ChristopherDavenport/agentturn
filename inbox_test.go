@@ -1,0 +1,572 @@
+package agentturn
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ChristopherDavenport/agenttool"
+	"github.com/ChristopherDavenport/openresponses"
+)
+
+// quiet is how long a test waits to see that no run starts.
+const quiet = 100 * time.Millisecond
+
+// runWatcher reports the agent's run ends and the inputs its turns took.
+type runWatcher struct {
+	ends   chan *RunEnd
+	mu     sync.Mutex
+	inputs []TurnInput
+	// onInput, when set, runs as each input arrives.
+	onInput func(TurnInput)
+}
+
+func watchRuns(t *testing.T, a *Agent) *runWatcher {
+	t.Helper()
+	w := &runWatcher{ends: make(chan *RunEnd, 16)}
+	t.Cleanup(a.Subscribe(func(_ context.Context, ev Event) error {
+		switch ev := ev.(type) {
+		case *TurnStart:
+			w.mu.Lock()
+			for _, in := range ev.Arrived {
+				if w.onInput != nil {
+					w.onInput(in)
+				}
+				w.inputs = append(w.inputs, in)
+			}
+			w.mu.Unlock()
+		case *RunEnd:
+			w.ends <- ev
+		}
+		return nil
+	}))
+	return w
+}
+
+// events are the inputs of an event trigger kind taken so far.
+func (w *runWatcher) events(kind string) []TurnInput {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []TurnInput
+	for _, in := range w.inputs {
+		if in.Trigger.Kind == kind {
+			out = append(out, in)
+		}
+	}
+	return out
+}
+
+func (w *runWatcher) end(t *testing.T) *RunEnd {
+	t.Helper()
+	return next(t, w.ends, "a run's end")
+}
+
+func (w *runWatcher) noRun(t *testing.T) {
+	t.Helper()
+	select {
+	case e := <-w.ends:
+		t.Fatalf("a run %s ended; want none started", e.RunID)
+	case <-time.After(quiet):
+	}
+}
+
+// eventTexts are the texts of the event messages among items.
+func eventTexts(items Transcript) []string {
+	var out []string
+	for _, it := range items {
+		bare, _ := Unhide(it)
+		if m, ok := bare.(*openresponses.Message); ok && m.Role == openresponses.RoleUser && strings.Contains(m.Text(), "[Event from") {
+			out = append(out, m.Text())
+		}
+	}
+	return out
+}
+
+func occurrence(id string) agenttool.EventOccurrence {
+	return agenttool.EventOccurrence{ID: id, Name: "file.changed", Data: json.RawMessage(`{"path":"a.go"}`)}
+}
+
+// emitterTool is "watch": it starts a task whose work hands the test
+// its inbox and runs until cancelled.
+func emitterTool(sinks chan<- agenttool.EventSink) agenttool.Tool {
+	return agenttool.NewFunc("watch", "", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+		return agenttool.RunAsTask(ctx, taskText("watching"), func(ctx context.Context) (agenttool.Result, error) {
+			sink, ok := agenttool.EventsFrom(ctx)
+			if !ok {
+				return agenttool.Result{}, errors.New("no inbox")
+			}
+			sinks <- sink
+			<-ctx.Done()
+			return agenttool.Result{}, ctx.Err()
+		})
+	})
+}
+
+// emittingAgent is an agent whose "go" starts "watch", with consent
+// for its calls, and the task's inbox.
+func emittingAgent(t *testing.T, consent string) (*Agent, *runWatcher, agenttool.EventSink) {
+	t.Helper()
+	sinks := make(chan agenttool.EventSink, 1)
+	a := New(Config{
+		Model:   &taskModel{calls: []string{"watch"}},
+		Tools:   []agenttool.Tool{emitterTool(sinks)},
+		Tasks:   true,
+		Events:  true,
+		Consent: func(context.Context, string) string { return consent },
+	})
+	t.Cleanup(func() { _, _ = a.CloseTasks(context.Background()) })
+	w := watchRuns(t, a)
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	return a, w, next(t, sinks, "the task's inbox")
+}
+
+func TestEventConsentStartsARunWhenIdle(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		consent string
+		starts  bool
+	}{
+		{"with consent", agenttool.ConsentPerson, true},
+		{"with a rule's consent", agenttool.ConsentRule("user"), true},
+		{"without consent", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, w, sink := emittingAgent(t, tc.consent)
+			if err := sink.Emit(context.Background(), occurrence("e1")); err != nil {
+				t.Fatal(err)
+			}
+			var end *RunEnd
+			if tc.starts {
+				end = w.end(t)
+			} else {
+				w.noRun(t)
+				if a.State().Running {
+					t.Fatal("a run is going")
+				}
+				var err error
+				if end, err = a.Prompt(context.Background(), openresponses.UserText("hello")); err != nil {
+					t.Fatal(err)
+				}
+				w.end(t)
+			}
+			got := eventTexts(end.Items)
+			if len(got) != 1 || !strings.Contains(got[0], "id e1") || !strings.Contains(got[0], `tool "watch"`) {
+				t.Fatalf("event messages = %q, want e1's from watch", got)
+			}
+			ins := w.events(TriggerToolEvent)
+			if len(ins) != 1 {
+				t.Fatalf("event inputs = %+v, want one", ins)
+			}
+			tr := ins[0].Trigger
+			if tr.Source != "tool:watch" || tr.Extra["event_id"] != "e1" || tr.Extra["event_type"] != "file.changed" || tr.Extra["task_id"] == nil {
+				t.Errorf("trigger = %+v, want the tool, task, event id and type", tr)
+			}
+		})
+	}
+}
+
+// pingTool emits ids through its call's inbox while it runs.
+func pingTool(ids ...string) agenttool.Tool {
+	return agenttool.NewFunc("ping", "", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+		sink, ok := agenttool.EventsFrom(ctx)
+		if !ok {
+			return agenttool.Result{}, errors.New("no inbox")
+		}
+		for _, id := range ids {
+			if err := sink.Emit(ctx, occurrence(id)); err != nil {
+				return agenttool.Result{}, err
+			}
+		}
+		return taskText("pinged"), nil
+	})
+}
+
+func TestEventDuringARunIsAFollowUp(t *testing.T) {
+	a := New(Config{Model: &taskModel{calls: []string{"ping"}}, Tools: []agenttool.Tool{pingTool("e1", "e1", "e2", "e1")}, Events: true})
+	w := watchRuns(t, a)
+	end, err := a.Prompt(context.Background(), openresponses.UserText("go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := eventTexts(end.Items)
+	if len(got) != 2 || !strings.Contains(got[0], "id e1") || !strings.Contains(got[1], "id e2") {
+		t.Fatalf("event messages = %q, want e1 and e2 once each", got)
+	}
+	for _, in := range w.events(TriggerToolEvent) {
+		if in.Mode != InputFollowUp {
+			t.Errorf("event input mode = %s, want %s", in.Mode, InputFollowUp)
+		}
+	}
+	// A follow-up is taken once the model would stop: after its answer
+	// to the call's output.
+	first := slices.IndexFunc(end.Items, func(it openresponses.Item) bool {
+		m, ok := it.(*openresponses.Message)
+		return ok && m.Text() == "seen: pinged"
+	})
+	if idx := slices.IndexFunc(end.Items, func(it openresponses.Item) bool {
+		bare, _ := Unhide(it)
+		m, ok := bare.(*openresponses.Message)
+		return ok && strings.Contains(m.Text(), "[Event from")
+	}); first < 0 || idx < first {
+		t.Errorf("the events came at %d, the answer to the call's output at %d; want them after it", idx, first)
+	}
+}
+
+func TestEventBoundAndDropNote(t *testing.T) {
+	a, w, sink := emittingAgent(t, "")
+	for i := range EventBound + 2 {
+		if err := sink.Emit(context.Background(), occurrence("e"+string(rune('a'+i)))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	end, err := a.Prompt(context.Background(), openresponses.UserText("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	if got := eventTexts(end.Items); len(got) != EventBound {
+		t.Fatalf("event messages = %d, want the bound, %d", len(got), EventBound)
+	}
+	if err := sink.Emit(context.Background(), occurrence("ez")); err != nil {
+		t.Fatal(err)
+	}
+	end, err = a.Prompt(context.Background(), openresponses.UserText("again"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	// A run's items are its own: the next run holds ez alone.
+	got := eventTexts(end.Items)
+	if len(got) != 1 || !strings.Contains(got[0], "[2 earlier event(s)") || !strings.Contains(got[0], "id ez") {
+		t.Errorf("event messages = %q, want ez's with the drop note", got)
+	}
+}
+
+// fakeSource is an event source the test drives: each event sent on evs
+// is emitted, and an error sent on fail ends the watch with it.
+type fakeSource struct {
+	evs   chan agenttool.EventOccurrence
+	gaps  chan string
+	fail  chan error
+	emits chan error
+	mu    sync.Mutex
+	froms []string
+}
+
+func newFakeSource() *fakeSource {
+	return &fakeSource{evs: make(chan agenttool.EventOccurrence), gaps: make(chan string), fail: make(chan error), emits: make(chan error, 16)}
+}
+
+func (s *fakeSource) Watch(ctx context.Context, from string, sink agenttool.EventSink) error {
+	s.mu.Lock()
+	s.froms = append(s.froms, from)
+	s.mu.Unlock()
+	for {
+		select {
+		case ev := <-s.evs:
+			err := sink.Emit(ctx, ev)
+			s.emits <- err
+			if err != nil {
+				return err
+			}
+		case c := <-s.gaps:
+			err := sink.Gap(ctx, c)
+			s.emits <- err
+			if err != nil {
+				return err
+			}
+		case err := <-s.fail:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *fakeSource) from() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.froms)
+}
+
+func (s *fakeSource) send(t *testing.T, ev agenttool.EventOccurrence) error {
+	t.Helper()
+	select {
+	case s.evs <- ev:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the source is not watched")
+	}
+	return next(t, s.emits, "the emit")
+}
+
+func TestWatchedSource(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		consent string
+	}{
+		{"with consent", agenttool.ConsentPerson},
+		{"without consent", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := &backgroundLog{}
+			a := New(Config{Model: &taskModel{}, ToolRecorder: log.record})
+			sleeps := make(chan time.Duration, 8)
+			a.mu.Lock()
+			a.hub().sleep = func(_ context.Context, d time.Duration) error { sleeps <- d; return nil }
+			a.mu.Unlock()
+			w := watchRuns(t, a)
+			startedFirst := true
+			w.onInput = func(in TurnInput) {
+				if in.Trigger.Kind == TriggerSourceEvent && !log.has("started source src-1") {
+					startedFirst = false
+				}
+			}
+			src := newFakeSource()
+			cursors := &MemoryCursors{}
+			_ = cursors.Save(context.Background(), "src-1", "c0")
+			if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Source: "the repo", Consent: tc.consent, Src: src, Cursors: cursors}); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Src: src}); err == nil {
+				t.Error("a second watch of src-1 was taken")
+			}
+			ev := occurrence("e1")
+			ev.Cursor, ev.Time = "c1", time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+			if err := src.send(t, ev); err != nil {
+				t.Fatal(err)
+			}
+			if c, _ := cursors.Load(context.Background(), "src-1"); c != "c1" {
+				t.Errorf("cursor = %q, want c1", c)
+			}
+			var end *RunEnd
+			if tc.consent != "" {
+				end = w.end(t)
+			} else {
+				w.noRun(t)
+				var err error
+				if end, err = a.Prompt(context.Background(), openresponses.UserText("hello")); err != nil {
+					t.Fatal(err)
+				}
+				w.end(t)
+			}
+			if got := eventTexts(end.Items); len(got) != 1 || !strings.Contains(got[0], `watched source "the repo" (id src-1)`) {
+				t.Errorf("event messages = %q, want e1's from the source", got)
+			}
+			ins := w.events(TriggerSourceEvent)
+			if len(ins) != 1 {
+				t.Fatalf("source inputs = %+v, want one", ins)
+			}
+			tr := ins[0].Trigger
+			if tr.Source != "the repo" || tr.Ref != "e1" || tr.Extra["source_id"] != "src-1" || tr.Extra["event_type"] != "file.changed" || tr.Extra["event_time"] != "2026-12-08T10:00:00Z" {
+				t.Errorf("trigger = %+v, want the source, the event's id, type and time", tr)
+			}
+			if !startedFirst {
+				t.Error("the event's input arrived before the source's started record")
+			}
+
+			// A failed watch restarts from the cursor saved, as the same
+			// watch.
+			src.fail <- errors.New("connection reset")
+			if d := next(t, sleeps, "the backoff"); d != time.Second {
+				t.Errorf("backoff = %v, want 1s", d)
+			}
+			// A source's gap is said in its next delivery, and its cursor
+			// kept.
+			src.gaps <- "c1b"
+			if err := next(t, src.emits, "the gap"); err != nil {
+				t.Fatal(err)
+			}
+			if c, _ := cursors.Load(context.Background(), "src-1"); c != "c1b" {
+				t.Errorf("cursor after the gap = %q, want c1b", c)
+			}
+			if got, want := src.from(), []string{"c0", "c1"}; !slices.Equal(got, want) {
+				t.Errorf("watched from %q, want %q", got, want)
+			}
+			w.noRun(t)
+			ev2 := occurrence("e2")
+			ev2.Cursor = "c2"
+			if err := src.send(t, ev2); err != nil {
+				t.Fatal(err)
+			}
+			if tc.consent != "" {
+				end = w.end(t)
+			} else {
+				w.noRun(t)
+				var err error
+				if end, err = a.Prompt(context.Background(), openresponses.UserText("again")); err != nil {
+					t.Fatal(err)
+				}
+				w.end(t)
+			}
+			if got := eventTexts(end.Items); len(got) != 1 || !strings.Contains(got[0], "may have been lost") || !strings.Contains(got[0], "id e2") {
+				t.Errorf("event messages = %q, want e2's with the gap note", got)
+			}
+			if err := a.Unwatch(context.Background(), "src-1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Unwatch(context.Background(), "src-1"); err == nil {
+				t.Error("a second Unwatch of src-1 was taken")
+			}
+			want := []string{"started source src-1", "ended source src-1 stopped"}
+			if got := log.list(); !slices.Equal(got, want) {
+				t.Errorf("records = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestWatchedSourceRefusals(t *testing.T) {
+	src := newFakeSource()
+	for _, tc := range []struct {
+		name string
+		s    WatchedSource
+	}{
+		{"no id", WatchedSource{Src: src}},
+		{"no source", WatchedSource{ID: "x"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := New(Config{Model: &taskModel{}}).Watch(context.Background(), tc.s); err == nil {
+				t.Error("taken")
+			}
+		})
+	}
+}
+
+func TestWatchedSourceFullResumesFromTheLastCursor(t *testing.T) {
+	a := New(Config{Model: &taskModel{}})
+	src := newFakeSource()
+	cursors := &MemoryCursors{}
+	if err := a.Watch(context.Background(), WatchedSource{ID: "s", Src: src, Cursors: cursors}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = a.CloseEvents(context.Background()) }()
+	for i := range EventBound {
+		ev := occurrence("e" + string(rune('a'+i)))
+		ev.Cursor = ev.ID
+		if err := src.send(t, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	over := occurrence("over")
+	over.Cursor = "over"
+	if err := src.send(t, over); err == nil {
+		t.Fatal("the event past the bound was taken")
+	}
+	if c, _ := cursors.Load(context.Background(), "s"); c != "eh" {
+		t.Errorf("cursor = %q, want the last taken, eh", c)
+	}
+	// A run takes the waiting events; the watch resumes from eh.
+	end, err := a.Prompt(context.Background(), openresponses.UserText("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := eventTexts(end.Items); len(got) != EventBound {
+		t.Errorf("event messages = %d, want %d", len(got), EventBound)
+	}
+	if err := src.send(t, over); err != nil {
+		t.Fatalf("after a run took the events: %v", err)
+	}
+	if got := src.from(); !slices.Equal(got, []string{"", "eh"}) {
+		t.Errorf("watched from %q, want from now, then eh", got)
+	}
+}
+
+func TestCloseEvents(t *testing.T) {
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{}, ToolRecorder: log.record})
+	for _, id := range []string{"s1", "s2"} {
+		if err := a.Watch(context.Background(), WatchedSource{ID: id, Src: newFakeSource()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.CloseEvents(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := log.list()
+	slices.Sort(got)
+	want := []string{"ended source s1 session closed", "ended source s2 session closed", "started source s1", "started source s2"}
+	if !slices.Equal(got, want) {
+		t.Errorf("records = %q, want %q", got, want)
+	}
+	if err := a.Watch(context.Background(), WatchedSource{ID: "s3", Src: newFakeSource()}); !errors.Is(err, ErrEventsClosed) {
+		t.Errorf("Watch after close = %v, want ErrEventsClosed", err)
+	}
+}
+
+// consentLog keeps the consent of each started task record.
+type consentLog struct {
+	mu   sync.Mutex
+	seen []string
+}
+
+func (l *consentLog) record(_ context.Context, rec *agenttool.Record) error {
+	var b agenttool.Background
+	if rec.NS != agenttool.BackgroundNS || json.Unmarshal(rec.Data, &b) != nil || b.Phase != agenttool.BackgroundStarted {
+		return nil
+	}
+	l.mu.Lock()
+	l.seen = append(l.seen, b.Consent)
+	l.mu.Unlock()
+	return nil
+}
+
+func TestConsentReachesTheTaskRecord(t *testing.T) {
+	for _, consent := range []string{agenttool.ConsentPerson, agenttool.ConsentRule("user"), ""} {
+		t.Run(consent, func(t *testing.T) {
+			release := make(chan struct{})
+			log := &consentLog{}
+			a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{slowTool(release)}, Tasks: true, ToolRecorder: log.record,
+				Consent: func(context.Context, string) string { return consent }})
+			results := lateResults(a)
+			// The run's context carries another consent, which the call
+			// does not inherit.
+			if _, err := a.Prompt(agenttool.ContextWithConsent(context.Background(), "other"), openresponses.UserText("go")); err != nil {
+				t.Fatal(err)
+			}
+			close(release)
+			_, _, _ = next(t, results, "the late result").settled(t)
+			log.mu.Lock()
+			defer log.mu.Unlock()
+			if len(log.seen) != 1 || log.seen[0] != consent {
+				t.Errorf("started records' consent = %q, want %q", log.seen, consent)
+			}
+		})
+	}
+}
+
+func TestResumeTaskConsent(t *testing.T) {
+	for _, tc := range []struct {
+		name, ctxConsent, recorded string
+	}{
+		{"the record's", "", agenttool.ConsentPerson},
+		{"none the record does not carry", agenttool.ConsentPerson, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := make(chan string, 1)
+			tool := agenttool.NewFunc("remote", "", nil, func(context.Context, agenttool.Call) (agenttool.Result, error) {
+				return taskText("no"), nil
+			}, agenttool.WithTaskResumer(func(ctx context.Context, _ agenttool.Background) (agenttool.Task, error) {
+				got <- agenttool.ConsentFrom(ctx)
+				return nil, agenttool.ErrTaskLost
+			}))
+			a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{tool}, Tasks: true})
+			results := lateResults(a)
+			ctx := agenttool.ContextWithConsent(context.Background(), tc.ctxConsent)
+			if err := a.ResumeTaskNamed(ctx, "call_1", "remote", agenttool.Background{ID: "t1", Consent: tc.recorded}); err != nil {
+				t.Fatal(err)
+			}
+			if c := next(t, got, "the resumer"); c != tc.recorded {
+				t.Errorf("the resumer saw consent %q, want %q", c, tc.recorded)
+			}
+			next(t, results, "the lost task")
+		})
+	}
+}

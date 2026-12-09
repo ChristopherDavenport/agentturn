@@ -684,7 +684,7 @@ func (a *Agent) startForEvents(trig Trigger) (func() (*RunEnd, error), bool) {
 	if end := a.lastEnd; end != nil && end.Reason == ReasonStopped && (end.Cause == StopTerminate || end.Cause == StopPartialTerminate) {
 		return nil, false
 	}
-	queued := append(unhideAll(queuedItems(a.steer)), a.parkedItems()...)
+	queued := append(unhideAll(queuedItems(a.steer)), unhideAll(a.parkedItems())...)
 	if !CanContinue(append(append(Transcript(nil), a.transcript...), queued...)) {
 		return nil, false
 	}
