@@ -863,26 +863,32 @@ func (h *eventHub) clearAbortHolds() {
 	}
 }
 
-// kickEvents starts the run that takes a consented task's or source's
-// events
-// left queued with no run to take them, waiting out a hold.
 // kickOnce returns what starts kickEvents unless one is already in
 // flight, so a hold that many events find starts one kick, not one an
-// event; a.mu held.
+// event; a.mu held. The flag is the kick's until it has started its run
+// or found none to start, not the run's: the run's own end may need to
+// kick the next.
 func (a *Agent) kickOnce() func() {
 	h := a.inbox
 	if h == nil || !h.kicking.CompareAndSwap(false, true) {
 		return func() {}
 	}
-	return func() {
-		go func() {
-			defer h.kicking.Store(false)
-			a.kickEvents()
-		}()
-	}
+	return func() { go a.kickEvents() }
 }
 
+// kickEvents starts the run that takes a consented task's or source's
+// events left queued with no run to take them, waiting out a hold. It
+// clears the hub's kicking flag before the run goes, so that run's end
+// can kick again.
 func (a *Agent) kickEvents() {
+	kicked := false
+	defer func() {
+		if !kicked {
+			if h := a.hub0(); h != nil {
+				h.kicking.Store(false)
+			}
+		}
+	}()
 	for {
 		a.mu.Lock()
 		h := a.inbox
@@ -906,12 +912,21 @@ func (a *Agent) kickEvents() {
 			}
 		}
 		run, ok := a.startForEvents(p, trig)
+		h.kicking.Store(false)
+		kicked = true
 		a.mu.Unlock()
 		if ok {
 			_, _ = run()
 		}
 		return
 	}
+}
+
+// hub0 is the agent's event hub, nil when it has none, read under a.mu.
+func (a *Agent) hub0() *eventHub {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.inbox
 }
 
 // release hands what the loop guard held of every producer but the one

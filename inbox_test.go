@@ -1390,3 +1390,50 @@ func TestWatchedSourceSeen(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestAKickedRunCanKickTheNext: the kick that starts a run for events
+// left queued lets go of its flag once that run has started, so the
+// run's own end can kick the next one for events left queued past its
+// last drain.
+func TestAKickedRunCanKickTheNext(t *testing.T) {
+	log := &backgroundLog{}
+	m := &gateModel{entered: make(chan struct{}, 4)}
+	a := New(Config{Model: m, ToolRecorder: log.record})
+	src := newFakeSource()
+	if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Source: "the repo", Consent: agenttool.ConsentConfig, Src: src}); err != nil {
+		t.Fatal(err)
+	}
+	// Held, the event cannot start a run and a kick waits out the hold.
+	release := make(chan struct{})
+	held := make(chan struct{})
+	go func() {
+		_ = a.WhileIdle(func() error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+	m.block.Store(true)
+	if err := src.send(t, occurrence("e1")); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	select {
+	case <-m.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the kick started no run")
+	}
+	a.mu.Lock()
+	kicking := a.inbox.kicking.Load()
+	a.mu.Unlock()
+	if kicking {
+		t.Error("the kick still holds its flag while the run it started goes")
+	}
+	m.block.Store(false)
+	a.Abort()
+	_ = a.WaitForIdle(context.Background())
+	if err := a.CloseEvents(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
