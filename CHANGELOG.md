@@ -65,8 +65,9 @@ versions may break the API.
   ends each as `lost: the session restarted`, which a host runs once on
   resume, before any `Agent.Watch`. `OpenTasks` takes its calls from the
   path but treats a task ended on any branch as ended, and
-  `OpenOffPath` lists the work left open on branches off the path, for
-  the resume sweep to end as lost. `SeenSourceEvents(s, id, n)` gives
+  `OpenOffPath` lists the work left open on branches off the path, which
+  `Recorder.EndOffPath(ctx, s, reason)` ends beside its call, for the
+  resume sweep. `SeenSourceEvents(s, id, n)` gives
   the ids of a source's recorded events, which a host passes as the new
   `WatchedSource.Seen`, so a batch replayed after a restart is not
   handled twice. A task's event-started run takes the harness's call

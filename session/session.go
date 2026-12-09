@@ -4324,6 +4324,54 @@ func (w *writer) callOn(ctx context.Context) string {
 	return w.heldCall(call.ID)
 }
 
+// EndOffPath ends, as lost, the background work [OpenOffPath] finds in
+// s: work started on a branch the person has since left, which ran
+// until the process stopped. Each ended [agenttool.Background] record
+// is filed at the session's leaf beside its call, though the call is
+// not on the path, which the recorder's other writers file beside only
+// a call they know (a custom entry's call_id names a call and need not
+// be on its path, agentsession RFC 0001). reason is the ended record's.
+// It returns what it ended, and stops at the first record that fails to
+// write. A host runs it on resume, with its sweep.
+//
+// Experimental: part of agenttool RFC 0002 (tasks and events), which is
+// a draft; it may change in any release.
+func (r *Recorder) EndOffPath(ctx context.Context, s *agentsession.Session, reason string, opts ...ReadOption) ([]OpenTask, error) {
+	off, err := OpenOffPath(s, opts...)
+	if err != nil || len(off) == 0 {
+		return nil, err
+	}
+	for i, t := range off {
+		raw, err := json.Marshal(agenttool.Background{Phase: agenttool.BackgroundEnded, Kind: t.Started.Kind, ID: t.Started.ID, At: time.Now().UTC(), Reason: reason})
+		if err != nil {
+			return off[:i], err
+		}
+		if err := r.appendBeside(ctx, agenttool.BackgroundNS, raw, t.CallID); err != nil {
+			return off[:i], fmt.Errorf("session: ending %s %q of call %s: %w", t.Started.Kind, t.Started.ID, t.CallID, err)
+		}
+	}
+	return off, nil
+}
+
+// appendBeside appends a custom entry of ns with data, naming callID, at
+// the leaf the context's writer writes at, as write does.
+func (r *Recorder) appendBeside(ctx context.Context, ns string, data json.RawMessage, callID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w := r.writerOf(ctx)
+	if w == r.root {
+		cw, err := r.reopen(ctx)
+		if err != nil {
+			return err
+		}
+		if cw != nil {
+			w = cw
+		}
+	}
+	_, err := w.append(context.WithoutCancel(ctx), &agentsession.CustomEntry{NS: ns, Data: data, CallID: callID})
+	return err
+}
+
 // RecordFunc returns the recorder a tool's agenttool.WriteRecord
 // reaches: each record is written as a custom entry in the record's
 // namespace, at the leaf of the run on the context, with call_id
