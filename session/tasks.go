@@ -142,6 +142,71 @@ func taskRecord(e agentsession.Entry) (*agentsession.CustomEntry, agenttool.Back
 	return c, b, true
 }
 
+// OpenSource is a watched source a session's path started and no record
+// on the path ends: its ID, what it is, who allowed its events to start
+// runs, and its latest started [agenttool.Background] record.
+//
+// Experimental: part of agenttool RFC 0002 (tasks and events), which is
+// a draft; it may change in any release.
+type OpenSource struct {
+	ID      string
+	Source  string
+	Consent string
+	Started agenttool.Background
+}
+
+// OpenSources returns the watched sources whose latest record on the
+// session's path is a started one, in the order of each one's first
+// started record, so a host resuming the session can watch each again
+// under the same ID ([agentturn.Agent.Watch]), or end it. A source's
+// records are [agenttool.Background] custom entries of kind
+// [agenttool.BackgroundKindSource] the session wrote itself, naming no
+// call; one naming a call is not a source's. opts are as [OpenTasks]
+// takes them.
+//
+// Experimental: part of agenttool RFC 0002 (tasks and events), which is
+// a draft; it may change in any release.
+func OpenSources(s *agentsession.Session, opts ...ReadOption) ([]OpenSource, error) {
+	if s.Leaf() == "" {
+		return nil, nil
+	}
+	var order []string
+	last := map[string]agenttool.Background{}
+	for _, e := range s.Path(s.Leaf()) {
+		b, ok := sourceRecord(e)
+		if !ok {
+			continue
+		}
+		if _, seen := last[b.ID]; !seen {
+			order = append(order, b.ID)
+		}
+		last[b.ID] = b
+	}
+	var out []OpenSource
+	for _, id := range order {
+		if b := last[id]; b.Phase == agenttool.BackgroundStarted {
+			out = append(out, OpenSource{ID: id, Source: b.Source, Consent: b.Consent, Started: b})
+		}
+	}
+	return out, nil
+}
+
+// sourceRecord reads e as a watched source's [agenttool.Background]
+// record: a custom entry in its namespace that names no call and
+// decodes to a record of kind [agenttool.BackgroundKindSource] with an
+// ID.
+func sourceRecord(e agentsession.Entry) (agenttool.Background, bool) {
+	c, ok := e.(*agentsession.CustomEntry)
+	if !ok || c.NS != agenttool.BackgroundNS || c.CallID != "" {
+		return agenttool.Background{}, false
+	}
+	var b agenttool.Background
+	if json.Unmarshal(c.Data, &b) != nil || b.Kind != agenttool.BackgroundKindSource || b.ID == "" {
+		return agenttool.Background{}, false
+	}
+	return b, true
+}
+
 // startedTaskReason is the reason of the answer [ReplayAnswers] gives a
 // call that may have run and started a task, with the task's ID after
 // it.
