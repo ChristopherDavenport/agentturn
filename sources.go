@@ -1,12 +1,370 @@
 package agentturn
 
-import "context"
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
 
-// Placeholders until the watched sources land.
-type watch struct{}
+	"github.com/ChristopherDavenport/agenttool"
+)
 
-// MemoryCursors is a placeholder.
-type MemoryCursors struct{}
+// The reasons a watched source's ended record gives.
+const (
+	sourceStopped = "stopped"
+	sourceClosed  = "session closed"
+	sourceEnded   = "the source ended"
+)
 
-// CloseEvents is a placeholder.
-func (a *Agent) CloseEvents(ctx context.Context) error { return nil }
+// The backoff between a watch's failed attempts: from watchBackoff,
+// doubling, to watchBackoffMax.
+const (
+	watchBackoff    = time.Second
+	watchBackoffMax = time.Minute
+)
+
+var (
+	errWatchNoID     = errors.New("agentturn: a watched source needs an id")
+	errWatchNoSource = errors.New("agentturn: a watched source needs an event source")
+)
+
+// WatchedSource is an event source the agent watches for the session
+// (agenttool RFC 0002, Part II, The harness's part): an MCP server's
+// event type under a subscription, a watcher a tool set up, the
+// language server. Its events are delivered as follow-ups under a
+// trigger of kind [TriggerSourceEvent], and, with consent, start a run
+// when the agent is idle.
+//
+// Experimental: agenttool RFC 0002.
+type WatchedSource struct {
+	// ID is the source's, stable across restarts: it names the source's
+	// started record and its cursor. Required.
+	ID string
+	// Source is what a reader is shown, the ID when empty.
+	Source string
+	// Consent is who allowed the source's events to start runs: the
+	// person's approval or rule. Empty, its events wait for the next
+	// run something else starts.
+	Consent string
+	// Src is the source watched. Required.
+	Src agenttool.EventSource
+	// Cursors keeps the last cursor taken, so a restarted watch resumes
+	// after it. nil keeps them in memory for the agent's life.
+	Cursors CursorStore
+}
+
+// CursorStore keeps a watched source's last cursor taken, by the
+// source's ID.
+//
+// Experimental: agenttool RFC 0002.
+type CursorStore interface {
+	// Load returns the cursor saved for id, "" when there is none.
+	Load(ctx context.Context, id string) (string, error)
+	// Save keeps cursor as id's.
+	Save(ctx context.Context, id, cursor string) error
+}
+
+// MemoryCursors is a [CursorStore] in memory. Its zero value is ready
+// to use, and it is safe for concurrent use.
+//
+// Experimental: agenttool RFC 0002.
+type MemoryCursors struct {
+	mu sync.Mutex
+	m  map[string]string
+}
+
+// Load returns the cursor saved for id, "" when there is none.
+func (c *MemoryCursors) Load(_ context.Context, id string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.m[id], nil
+}
+
+// Save keeps cursor as id's.
+func (c *MemoryCursors) Save(_ context.Context, id, cursor string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.m == nil {
+		c.m = map[string]string{}
+	}
+	c.m[id] = cursor
+	return nil
+}
+
+// watch is one watched source as the hub keeps it.
+type watch struct {
+	id      string
+	src     agenttool.EventSource
+	cursors CursorStore
+	p       *producer
+	// rec is the context its records are written on: the session's
+	// recorder and no call.
+	rec    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+	sleep  func(context.Context, time.Duration) error
+
+	// reason is the ended record's; a.mu guards it.
+	reason string
+	// full says an attempt ended on the bound; took that it took an
+	// event.
+	full, took atomic.Bool
+}
+
+// sleepCtx waits d or for ctx.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Watch starts watching s until [Agent.Unwatch] or [Agent.CloseEvents]:
+// it writes the source's started record ([agenttool.SourceStart])
+// through [Config.ToolRecorder], on a context with no call, before any
+// of its events, then runs s.Src.Watch on its own goroutine from the
+// cursor s.Cursors holds. Each event taken is deduplicated by ID and
+// bounded at [EventBound]: past it the event is refused, so the watch
+// ends and resumes from the last cursor taken once a run has taken one
+// of the source's events. A gap the source reports is said in the next
+// delivery. A watch that fails is restarted, from the cursor saved,
+// after a backoff from a second doubling to a minute; it is the same
+// watch, with no new started record. A source that ends on its own ends
+// the watch.
+//
+// ctx's values reach the watch and its records, its end does not. Watch
+// refuses an empty ID, a nil Src, an ID already watched, and, with
+// [ErrEventsClosed], a call after [Agent.CloseEvents].
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) Watch(ctx context.Context, s WatchedSource) error {
+	switch {
+	case s.ID == "":
+		return errWatchNoID
+	case s.Src == nil:
+		return errWatchNoSource
+	}
+	base := context.WithoutCancel(ctx)
+	rec := base
+	if fn := a.cfg.ToolRecorder; fn != nil {
+		rec = agenttool.ContextWithRecorder(base, fn)
+	}
+	wctx, cancel := context.WithCancel(base)
+	w := &watch{id: s.ID, src: s.Src, cursors: s.Cursors, rec: rec, cancel: cancel, done: make(chan struct{})}
+
+	a.mu.Lock()
+	h := a.hub()
+	switch {
+	case h.closed:
+		a.mu.Unlock()
+		cancel()
+		return ErrEventsClosed
+	case h.watches[s.ID] != nil:
+		a.mu.Unlock()
+		cancel()
+		return fmt.Errorf("agentturn: source %q is already watched", s.ID)
+	}
+	if w.cursors == nil {
+		w.cursors = h.cursors
+	}
+	w.sleep = h.sleep
+	if w.sleep == nil {
+		w.sleep = sleepCtx
+	}
+	h.watches[s.ID] = w
+	a.mu.Unlock()
+
+	if err := agenttool.SourceStart(rec, s.ID, s.Source, s.Consent); err != nil {
+		a.mu.Lock()
+		if h.watches[s.ID] == w {
+			delete(h.watches, s.ID)
+		}
+		a.mu.Unlock()
+		cancel()
+		close(w.done)
+		return err
+	}
+	w.p = a.openProducer(EventOrigin{SourceID: s.ID, Source: s.Source}, s.Consent, nil)
+	w.p.source = true
+	go a.runWatch(wctx, w)
+	return nil
+}
+
+// runWatch is w's goroutine: its attempts, then its ended record.
+func (a *Agent) runWatch(ctx context.Context, w *watch) {
+	defer close(w.done)
+	backoff := watchBackoff
+	for ctx.Err() == nil {
+		w.full.Store(false)
+		w.took.Store(false)
+		from, err := w.cursors.Load(ctx, w.id)
+		if err == nil {
+			err = w.src.Watch(ctx, from, watchSink{a: a, w: w})
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if w.took.Load() {
+			backoff = watchBackoff
+		}
+		if w.full.Load() {
+			if !a.waitRoom(ctx, w.p) {
+				break
+			}
+			continue
+		}
+		if err == nil {
+			a.mu.Lock()
+			if w.reason == "" {
+				w.reason = sourceEnded
+			}
+			a.mu.Unlock()
+			break
+		}
+		if w.sleep(ctx, backoff) != nil {
+			break
+		}
+		if backoff *= 2; backoff > watchBackoffMax {
+			backoff = watchBackoffMax
+		}
+	}
+	a.mu.Lock()
+	reason := w.reason
+	if reason == "" {
+		reason = sourceStopped
+	}
+	if h := a.inbox; h != nil && h.watches[w.id] == w {
+		delete(h.watches, w.id)
+	}
+	a.mu.Unlock()
+	a.endProducer(w.p)
+	w.cancel()
+	_ = agenttool.SourceEnd(w.rec, w.id, reason)
+}
+
+// waitRoom waits until p has room for an event, or ctx ends, which it
+// reports with false.
+func (a *Agent) waitRoom(ctx context.Context, p *producer) bool {
+	a.mu.Lock()
+	if !p.full() {
+		a.mu.Unlock()
+		return true
+	}
+	// eventsTaken signals under a.mu, so a signal from before now is
+	// stale.
+	select {
+	case <-p.room:
+	default:
+	}
+	a.mu.Unlock()
+	select {
+	case <-p.room:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// watchSink is a watch's producer as the sink its source emits to,
+// keeping the cursor of each event taken.
+type watchSink struct {
+	a *Agent
+	w *watch
+}
+
+func (s watchSink) Emit(ctx context.Context, ev agenttool.EventOccurrence) error {
+	err := s.a.emitEvent(s.w.p, ev)
+	if errors.Is(err, errSourceFull) {
+		s.w.full.Store(true)
+	}
+	if err != nil {
+		return err
+	}
+	s.w.took.Store(true)
+	if ev.Cursor != "" {
+		return s.w.cursors.Save(ctx, s.w.id, ev.Cursor)
+	}
+	return nil
+}
+
+func (s watchSink) Gap(ctx context.Context, cursor string) error {
+	if err := s.a.gapEvent(s.w.p); err != nil {
+		return err
+	}
+	if cursor != "" {
+		return s.w.cursors.Save(ctx, s.w.id, cursor)
+	}
+	return nil
+}
+
+// Unwatch stops watching the source id, writing its ended record with
+// the reason "stopped", and waits for its watch to end or for ctx.
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) Unwatch(ctx context.Context, id string) error {
+	a.mu.Lock()
+	var w *watch
+	if a.inbox != nil {
+		w = a.inbox.watches[id]
+	}
+	if w == nil {
+		a.mu.Unlock()
+		return fmt.Errorf("agentturn: source %q is not watched", id)
+	}
+	if w.reason == "" {
+		w.reason = sourceStopped
+	}
+	a.mu.Unlock()
+	w.cancel()
+	select {
+	case <-w.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// CloseEvents closes the agent's events: it stops every watched source,
+// writing each one's ended record with the reason "session closed",
+// ends every inbox, so an event emitted after it is refused with
+// [ErrEventsClosed], and refuses a later [Agent.Watch]. It waits for
+// the watches to end, or for ctx. [Agent.CloseTasks] calls it.
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) CloseEvents(ctx context.Context) error {
+	a.mu.Lock()
+	h := a.hub()
+	if !h.closed {
+		h.closed = true
+		close(h.done)
+	}
+	var ws []*watch
+	for _, w := range h.watches {
+		if w.reason == "" {
+			w.reason = sourceClosed
+		}
+		ws = append(ws, w)
+	}
+	for p := range h.producers {
+		p.ended = true
+		h.forget(p)
+	}
+	a.mu.Unlock()
+	for _, w := range ws {
+		w.cancel()
+	}
+	for _, w := range ws {
+		select {
+		case <-w.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}

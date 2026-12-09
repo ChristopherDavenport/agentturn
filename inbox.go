@@ -319,6 +319,9 @@ type eventHub struct {
 	done chan struct{}
 	// cursors is the cursor store of a source that names none.
 	cursors *MemoryCursors
+	// sleep is a watch's wait between failed attempts, nil for the
+	// clock's; a test replaces it.
+	sleep func(context.Context, time.Duration) error
 }
 
 // hub returns the agent's event hub, made on first use; a.mu held.
@@ -526,8 +529,9 @@ func (a *Agent) emitEvent(p *producer, ev agenttool.EventOccurrence) error {
 	return nil
 }
 
-// gapEvent tells the agent, at once, that p's events may have been
-// lost: a note that starts no run.
+// gapEvent tells the agent that p's events may have been lost: at once,
+// in a note that starts no run, or, for a watched source, in its next
+// delivery.
 func (a *Agent) gapEvent(p *producer) error {
 	if p.refuse != nil {
 		return p.refuse
@@ -543,6 +547,11 @@ func (a *Agent) gapEvent(p *producer) error {
 		return errProducerEnded
 	}
 	p.gaps++
+	if p.source {
+		// A watched source's gap is said in its next delivery.
+		a.mu.Unlock()
+		return nil
+	}
 	note := p.note()
 	p.inflight++
 	hook := a.cfg.FrameEvent
