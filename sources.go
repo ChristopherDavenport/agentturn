@@ -44,9 +44,14 @@ type WatchedSource struct {
 	ID string
 	// Source is what a reader is shown, the ID when empty.
 	Source string
-	// Consent is who allowed the source's events to start runs: the
-	// person's approval or rule. Empty, its events wait for the next
-	// run something else starts.
+	// Consent is who allowed the source's events to start runs:
+	// agenttool.ConsentConfig for the user's configuration naming the
+	// source, agenttool.ConsentPerson for a person's approval, or
+	// agenttool.ConsentRule's "rule:<source>" for a rule of the user's
+	// own. Empty, its events wait for the next run something else
+	// starts. Any other value is refused (agenttool.ValidConsent). With
+	// no [Config.ToolRecorder] the source has none, whatever it says:
+	// a consent no started record carries is none.
 	Consent string
 	// Src is the source watched. Required.
 	Src agenttool.EventSource
@@ -139,7 +144,8 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // the watch.
 //
 // ctx's values reach the watch and its records, its end does not. Watch
-// refuses an empty ID, a nil Src, an ID already watched, and, with
+// refuses an empty ID, a nil Src, an invalid Consent, an ID already
+// watched, and, with
 // [ErrEventsClosed], a call after [Agent.CloseEvents].
 //
 // Experimental: agenttool RFC 0002.
@@ -149,11 +155,21 @@ func (a *Agent) Watch(ctx context.Context, s WatchedSource) error {
 		return errWatchNoID
 	case s.Src == nil:
 		return errWatchNoSource
+	case !agenttool.ValidConsent(s.Consent):
+		return fmt.Errorf("agentturn: source %q: invalid consent %q", s.ID, s.Consent)
 	}
+	a.mu.Lock()
+	fn := a.cfg.ToolRecorder
+	a.mu.Unlock()
 	base := context.WithoutCancel(ctx)
 	rec := base
-	if fn := a.cfg.ToolRecorder; fn != nil {
+	consent := s.Consent
+	if fn != nil {
 		rec = agenttool.ContextWithRecorder(base, fn)
+	} else {
+		// No record, no consent: the started record, if a recorder on
+		// ctx writes one, says none, as the producer acts.
+		consent = ""
 	}
 	wctx, cancel := context.WithCancel(base)
 	w := &watch{id: s.ID, src: s.Src, cursors: s.Cursors, rec: rec, cancel: cancel, done: make(chan struct{})}
@@ -180,7 +196,7 @@ func (a *Agent) Watch(ctx context.Context, s WatchedSource) error {
 	h.watches[s.ID] = w
 	a.mu.Unlock()
 
-	if err := agenttool.SourceStart(rec, s.ID, s.Source, s.Consent); err != nil {
+	if err := agenttool.SourceStart(rec, s.ID, s.Source, consent); err != nil {
 		a.mu.Lock()
 		if h.watches[s.ID] == w {
 			delete(h.watches, s.ID)
@@ -190,7 +206,7 @@ func (a *Agent) Watch(ctx context.Context, s WatchedSource) error {
 		close(w.done)
 		return err
 	}
-	w.p = a.openProducer(EventOrigin{SourceID: s.ID, Source: s.Source}, s.Consent, nil)
+	w.p = a.openProducer(EventOrigin{SourceID: s.ID, Source: s.Source}, consent, nil)
 	w.p.source = true
 	go a.runWatch(wctx, w)
 	return nil
