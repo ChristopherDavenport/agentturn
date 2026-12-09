@@ -1029,7 +1029,11 @@ type ConsentCall struct {
 // from the record's context, which a tool can name another call on
 // (agenttool.WithCall): a record whose context names no call, or another
 // call, is stamped with none. Every other record passes as it is. A
-// started record that does not decode is refused.
+// started record of any kind but task (agenttool.BackgroundKindTask)
+// has its consent cleared: a process, an agent or a source run as no
+// task carries none. A record that needs no change passes as it is, in
+// the producer's bytes. A started record that does not decode is
+// refused.
 func stampConsentFor(fn agenttool.RecordFunc, callID, consent string) agenttool.RecordFunc {
 	return func(ctx context.Context, rec *agenttool.Record) error {
 		if rec == nil || rec.NS != agenttool.BackgroundNS {
@@ -1048,9 +1052,26 @@ func stampConsentFor(fn agenttool.RecordFunc, callID, consent string) agenttool.
 		if phase != agenttool.BackgroundStarted {
 			return fn(ctx, rec)
 		}
+		var kind, had string
+		if raw, ok := fields["kind"]; ok {
+			if err := json.Unmarshal(raw, &kind); err != nil {
+				return fmt.Errorf("agentturn: record %s: kind: %w", rec.NS, err)
+			}
+		}
+		if raw, ok := fields["consent"]; ok {
+			if err := json.Unmarshal(raw, &had); err != nil {
+				return fmt.Errorf("agentturn: record %s: consent: %w", rec.NS, err)
+			}
+		}
+		// Only a task's events may start a run on a started record's
+		// consent; any other kind's carries none.
 		c := ""
-		if call, ok := agenttool.CallFrom(ctx); ok && callID != "" && call.ID == callID {
+		if call, ok := agenttool.CallFrom(ctx); ok && kind == agenttool.BackgroundKindTask && callID != "" && call.ID == callID {
 			c = consent
+		}
+		if c == had {
+			// Nothing to change: the record passes as the producer wrote it.
+			return fn(ctx, rec)
 		}
 		delete(fields, "consent")
 		if c != "" {

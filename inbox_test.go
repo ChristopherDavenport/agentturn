@@ -577,7 +577,7 @@ func TestResumeTaskConsent(t *testing.T) {
 			}, agenttool.WithTaskResumer(func(ctx context.Context, _ agenttool.Background) (agenttool.Task, error) {
 				// The resumed work claims a person's consent; the
 				// harness stamps the record's.
-				_ = agenttool.WriteRecord(ctx, agenttool.Background{Phase: agenttool.BackgroundStarted, ID: "t1", Consent: agenttool.ConsentPerson})
+				_ = agenttool.WriteRecord(ctx, agenttool.Background{Phase: agenttool.BackgroundStarted, Kind: agenttool.BackgroundKindTask, ID: "t1", Consent: agenttool.ConsentPerson})
 				return nil, agenttool.ErrTaskLost
 			}))
 			a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{tool}, Tasks: true, ToolRecorder: log.record})
@@ -1239,5 +1239,50 @@ func TestConsentNotBorrowedWithCall(t *testing.T) {
 	defer log.mu.Unlock()
 	if want := []string{"", agenttool.ConsentRule("user")}; !slices.Equal(log.seen, want) {
 		t.Errorf("started records' consent = %q, want %q", log.seen, want)
+	}
+}
+
+// TestStampOnlyKindTask: only a started task record gets the call's
+// consent; any other kind's is cleared; a record that needs no change
+// passes in the producer's bytes.
+func TestStampOnlyKindTask(t *testing.T) {
+	var got []byte
+	fn := stampConsentFor(func(_ context.Context, rec *agenttool.Record) error {
+		got = rec.Data
+		return nil
+	}, "c1", agenttool.ConsentPerson)
+	ctx := agenttool.WithCall(context.Background(), agenttool.Call{ID: "c1"})
+	for _, tc := range []struct {
+		name, in, wantConsent string
+		same                  bool
+	}{
+		{"task stamped", `{"phase":"started","kind":"task","id":"t"}`, agenttool.ConsentPerson, false},
+		{"task already right", `{ "id":"t", "consent":"person", "kind":"task", "phase":"started" }`, agenttool.ConsentPerson, true},
+		{"process cleared", `{"phase":"started","kind":"process","id":"p","consent":"person"}`, "", false},
+		{"agent cleared", `{"phase":"started","kind":"agent","id":"a","consent":"rule:user"}`, "", false},
+		{"process with none", `{ "phase":"started", "kind":"process", "id":"p" }`, "", true},
+		{"ended", `{ "phase":"ended", "kind":"task", "id":"t", "consent":"person" }`, agenttool.ConsentPerson, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got = nil
+			if err := fn(ctx, &agenttool.Record{NS: agenttool.BackgroundNS, Data: json.RawMessage(tc.in)}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.same && string(got) != tc.in {
+				t.Errorf("record = %s, want the producer's bytes %s", got, tc.in)
+			}
+			var b agenttool.Background
+			if err := json.Unmarshal(got, &b); err != nil {
+				t.Fatal(err)
+			}
+			if b.Consent != tc.wantConsent {
+				t.Errorf("consent = %q, want %q", b.Consent, tc.wantConsent)
+			}
+		})
+	}
+	other := `{"x": 1}`
+	got = nil
+	if err := fn(ctx, &agenttool.Record{NS: "other", Data: json.RawMessage(other)}); err != nil || string(got) != other {
+		t.Errorf("another namespace's record = %s, %v; want it as it is", got, err)
 	}
 }
