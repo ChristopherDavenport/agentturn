@@ -1019,3 +1019,73 @@ func TestWatchedSourcePosition(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// sourceStep drives steppedSource, a watched source run step by step: an event, a
+// position, or, with gap, a gap with pos as its cursor. Each step's
+// error comes back on errs.
+type sourceStep struct {
+	ev  *agenttool.EventOccurrence
+	pos string
+	gap bool
+}
+
+func steppedSource(steps <-chan sourceStep, errs chan<- error) sourceFunc {
+	return sourceFunc(func(ctx context.Context, _ string, sink agenttool.EventSink) error {
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case s := <-steps:
+				switch {
+				case s.ev != nil:
+					errs <- sink.Emit(ctx, *s.ev)
+				case s.gap:
+					errs <- sink.Gap(ctx, s.pos)
+				default:
+					errs <- sink.(agenttool.EventPositioner).Position(ctx, s.pos)
+				}
+			}
+		}
+	})
+}
+
+// TestWatchedSourceGapCursorWaits: a gap's cursor is a position, never
+// saved past an event no run has taken (agenttool RFC 0002, A source's
+// records, step 4).
+func TestWatchedSourceGapCursorWaits(t *testing.T) {
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{}, ToolRecorder: log.record})
+	w := watchRuns(t, a)
+	steps := make(chan sourceStep)
+	errs := make(chan error)
+	cursors := &MemoryCursors{}
+	if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Source: "the repo", Src: steppedSource(steps, errs), Cursors: cursors}); err != nil {
+		t.Fatal(err)
+	}
+	do := func(s sourceStep) {
+		t.Helper()
+		steps <- s
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	cursor := func() string { c, _ := cursors.Load(context.Background(), "src-1"); return c }
+	do(sourceStep{gap: true, pos: "g1"})
+	eventually(t, "g1 saved", func() bool { return cursor() == "g1" })
+	ev := occurrence("e1")
+	ev.Cursor = "c1"
+	do(sourceStep{ev: &ev})
+	do(sourceStep{gap: true, pos: "g2"})
+	w.noRun(t)
+	if c := cursor(); c != "g1" {
+		t.Fatalf("cursor while e1 waits = %q, want g1", c)
+	}
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("hello")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	eventually(t, "g2 saved once e1 is taken", func() bool { return cursor() == "g2" })
+	if err := a.CloseEvents(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}

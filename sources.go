@@ -168,8 +168,8 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // <the last error>". A source whose Watch returns nil, saying it has no
 // more, ends the watch as "ended". A watch's cursor is saved once a run
 // takes its event, not when the event is handed over, so an event no
-// run took is delivered again by a restarted watch; a gap's is saved at
-// once. A cursor that fails to save, and the ended record of a watch
+// run took is delivered again by a restarted watch; a gap's, like a
+// position's, is saved once no event of the source waits. A cursor that fails to save, and the ended record of a watch
 // that ends on its own failing to write, go to [Config.OnWatchError].
 //
 // Watch returns the error of writing the started record, and the watch
@@ -363,7 +363,7 @@ func (a *Agent) waitRoom(ctx context.Context, p *producer) bool {
 
 // watchSink is a watch's producer as the sink its source emits to. An
 // event's cursor is saved once a run takes the event (eventsTaken), a
-// gap's at once, since it names no event.
+// gap's or a position's as [Agent.position] says.
 type watchSink struct {
 	a *Agent
 	w *watch
@@ -388,20 +388,39 @@ func (s watchSink) Emit(_ context.Context, ev agenttool.EventOccurrence) error {
 // took (agenttool RFC 0002, A source's records); what waits being
 // dropped instead drops it too.
 func (s watchSink) Position(_ context.Context, cursor string) error {
-	if cursor == "" {
-		return nil
+	s.a.position(s.w.p, cursor)
+	return nil
+}
+
+// Gap says the gap in the source's next delivery; its cursor, if any,
+// is a position: never saved past an event no run took.
+func (s watchSink) Gap(_ context.Context, cursor string) error {
+	if err := s.a.gapEvent(s.w.p); err != nil {
+		return err
 	}
-	a, p := s.a, s.w.p
+	s.a.position(s.w.p, cursor)
+	return nil
+}
+
+// position takes cursor as the position of p, a watched source's
+// producer, told with no event: saved at once, under h.saving
+// (saveCursors), when nothing of p waits for a run, and otherwise kept
+// in p.position until what waits is taken (eventsTaken), or dropped
+// with it.
+func (a *Agent) position(p *producer, cursor string) {
+	if cursor == "" {
+		return
+	}
 	a.mu.Lock()
 	h := a.inbox
 	if h == nil {
 		a.mu.Unlock()
-		return nil
+		return
 	}
 	if p.outstanding > 0 || p.inflight > 0 || len(p.held) > 0 {
 		p.position = cursor
 		a.mu.Unlock()
-		return nil
+		return
 	}
 	if h.saves == nil {
 		h.saves = map[*producer]string{}
@@ -409,17 +428,6 @@ func (s watchSink) Position(_ context.Context, cursor string) error {
 	h.saves[p] = cursor
 	a.mu.Unlock()
 	a.saveCursors()
-	return nil
-}
-
-func (s watchSink) Gap(ctx context.Context, cursor string) error {
-	if err := s.a.gapEvent(s.w.p); err != nil {
-		return err
-	}
-	if cursor != "" {
-		return s.w.cursors.Save(ctx, s.w.id, cursor)
-	}
-	return nil
 }
 
 // WatchedInfo is a watched source as [Agent.Watched] lists it.
