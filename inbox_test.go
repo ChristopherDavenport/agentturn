@@ -1353,3 +1353,40 @@ func TestTaskEventRunBase(t *testing.T) {
 		t.Errorf("the event-started run's value = %v, want the run's", last[1])
 	}
 }
+
+// TestWatchedSourceSeen: ids a host passes as Seen, what an earlier
+// process delivered, are not delivered again when the source replays
+// them.
+func TestWatchedSourceSeen(t *testing.T) {
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{}, ToolRecorder: log.record})
+	w := watchRuns(t, a)
+	emitted := make(chan error, 1)
+	src := sourceFunc(func(ctx context.Context, _ string, sink agenttool.EventSink) error {
+		err := sink.Emit(ctx, occurrence("e1"))
+		if err == nil {
+			err = sink.Emit(ctx, occurrence("e2"))
+		}
+		emitted <- err
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Source: "the repo", Src: src, Seen: []string{"e1"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-emitted; err != nil {
+		t.Fatal(err)
+	}
+	end, err := a.Prompt(context.Background(), openresponses.UserText("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	got := eventTexts(end.Items)
+	if len(got) != 1 || !strings.Contains(got[0], "id e2") {
+		t.Errorf("event messages = %q, want e2's alone", got)
+	}
+	if err := a.CloseEvents(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}

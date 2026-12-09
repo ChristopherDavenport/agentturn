@@ -278,4 +278,10 @@ func TestASourceStartedDuringARunIsOnThePathBeforeItsEvent(t *testing.T) {
 	if startAt < 0 || eventAt < 0 || startAt > eventAt {
 		t.Errorf("started record at %d, first event's input at %d; want both on the path, the record first", startAt, eventAt)
 	}
+	if got := SeenSourceEvents(s, "s1", 0); !slices.Equal(got, []string{"e1"}) {
+		t.Errorf("SeenSourceEvents = %q, want [e1]", got)
+	}
+	if got := SeenSourceEvents(s, "other", 0); len(got) != 0 {
+		t.Errorf("SeenSourceEvents of another source = %q, want none", got)
+	}
 }

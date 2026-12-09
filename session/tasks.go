@@ -353,3 +353,36 @@ func startedTaskAnswer(callID string, b agenttool.Background) agentturn.Answer {
 	text := fmt.Sprintf("[task %s was started before the session stopped; its result follows as a message]", b.ID)
 	return agentturn.Output(openresponses.NewFunctionCallOutput(callID, text)).WithReason(startedTaskReason + b.ID)
 }
+
+// SeenSourceEvents returns the ids of the last n events of the watched
+// source sourceID the session recorded as input, oldest first: the
+// Ref of each item entry whose trigger is of kind
+// [agentturn.TriggerSourceEvent] and names sourceID as its source_id,
+// read over the whole session. A host resuming a session passes them as
+// [agentturn.WatchedSource.Seen], so a batch the source replays from a
+// cursor older than its last event is not handled twice. n of 0 or less
+// returns them all.
+//
+// Experimental: part of agenttool RFC 0002 (tasks and events), which is
+// a draft; it may change in any release.
+func SeenSourceEvents(s *agentsession.Session, sourceID string, n int) []string {
+	want, err := json.Marshal(sourceID)
+	if err != nil {
+		return nil
+	}
+	var ids []string
+	for _, e := range s.Entries() {
+		ie, ok := e.(*agentsession.ItemEntry)
+		if !ok || ie.Source == nil || ie.Source.Kind != agentturn.TriggerSourceEvent || ie.Source.Ref == "" {
+			continue
+		}
+		if string(ie.Source.Unknown["source_id"]) != string(want) {
+			continue
+		}
+		ids = append(ids, ie.Source.Ref)
+	}
+	if n > 0 && len(ids) > n {
+		ids = ids[len(ids)-n:]
+	}
+	return ids
+}

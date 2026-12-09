@@ -71,6 +71,12 @@ type WatchedSource struct {
 	// no event taken and no position or gap told between them: past it
 	// the watch ends as "failed: <the last error>". 0 is a default of 8.
 	MaxFailures int
+	// Seen are the ids of the source's events already delivered, the
+	// latest last, which seed its deduplication: a host resuming a
+	// session passes what the record holds (session.SeenSourceEvents),
+	// so a batch replayed after a restart from a cursor older than its
+	// last event is not handled twice. At most the latest 256 are kept.
+	Seen []string
 }
 
 // CursorStore keeps a watched source's last cursor taken, by the
@@ -248,6 +254,21 @@ func (a *Agent) Watch(ctx context.Context, s WatchedSource) error {
 	w.p = a.openProducer(EventOrigin{SourceID: s.ID, Source: s.Source}, consent, nil, base)
 	w.p.source = true
 	w.p.watch = w
+	if len(s.Seen) > 0 {
+		// What an earlier process delivered, so a batch replayed from a
+		// cursor older than its last event is not handled twice.
+		a.mu.Lock()
+		seen := s.Seen
+		if len(seen) > eventSeen {
+			seen = seen[len(seen)-eventSeen:]
+		}
+		for _, id := range seen {
+			if id != "" && !w.p.seen[id] {
+				w.p.remember(id)
+			}
+		}
+		a.mu.Unlock()
+	}
 	go a.runWatch(wctx, w)
 	return nil
 }

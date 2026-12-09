@@ -13,9 +13,13 @@ versions may break the API.
   allowed and before its tool runs (`ConsentCall`: the call's ID, its
   tool, and whether a person approved it). The agent keeps the answer,
   checked with `agenttool.ValidConsent`, and the recorder it installs
-  over `Config.ToolRecorder` stamps it on every started
-  `agenttool.Background` record filed for the call, replacing whatever
-  the tool wrote: no tool can grant itself consent. A foreign task's
+  over `Config.ToolRecorder` for each call stamps it on every started
+  `agenttool.Background` record of kind task filed for that call,
+  replacing whatever the tool wrote, and clears a consent from a record
+  of any other kind: no tool can grant itself consent, nor borrow
+  another call's by naming it (`agenttool.WithCall`), since the stamp
+  is bound to the call the recorder was installed for. Records that
+  need no change pass through as written. A foreign task's
   record is stamped the same way, and `ResumeTask` keeps the consent
   the resumed task's record carries, never more. With no `ToolRecorder`
   no record carries consent, so no producer has any.
@@ -59,7 +63,14 @@ versions may break the API.
   the session left open, read over the whole session and not the path
   alone, since a source is the session's; `EndLostSources(ctx, s, rec)`
   ends each as `lost: the session restarted`, which a host runs once on
-  resume, before any `Agent.Watch`.
+  resume, before any `Agent.Watch`. `OpenTasks` takes its calls from the
+  path but treats a task ended on any branch as ended, and
+  `OpenOffPath` lists the work left open on branches off the path, for
+  the resume sweep to end as lost. `SeenSourceEvents(s, id, n)` gives
+  the ids of a source's recorded events, which a host passes as the new
+  `WatchedSource.Seen`, so a batch replayed after a restart is not
+  handled twice. A task's event-started run takes the harness's call
+  context, not the context the tool handed `Tasks.Start`.
 - Added (experimental): after the person aborts a run an event started,
   that producer starts no run until a run a person started has run; its
   events wait as follow-ups. A run an event starts carries the values of
