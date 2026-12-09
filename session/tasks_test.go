@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -171,4 +172,124 @@ func t1Record(phase, ref string) agenttool.Background {
 		b.Ref = json.RawMessage(ref)
 	}
 	return b
+}
+
+// branchedRecords starts a session, appends onFork on a branch off a
+// fork entry, onPath on another, and leaves the leaf on the second.
+func branchedRecords(t *testing.T, onFork, onPath []agentsession.Entry) *agentsession.Session {
+	t.Helper()
+	ctx := context.Background()
+	store := agentsession.NewMemoryStore()
+	_, s, err := Start(ctx, store, agentsession.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fork, err := store.Append(ctx, s.ID(), &agentsession.CustomEntry{NS: "test", Data: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := ""
+	for _, list := range [][]agentsession.Entry{onFork, onPath} {
+		parent := fork
+		for _, e := range list {
+			setParent(e, parent)
+			if parent, err = store.Append(ctx, s.ID(), e); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if head == "" {
+			head = parent
+		}
+	}
+	last := fork
+	if len(onPath) > 0 {
+		last = onPath[len(onPath)-1].Base().ID
+	}
+	if err := store.SetHead(ctx, s.ID(), head, last); err != nil {
+		t.Fatal(err)
+	}
+	_, s, err = Resume(ctx, store, s.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func setParent(e agentsession.Entry, parent string) {
+	switch e := e.(type) {
+	case *agentsession.CustomEntry:
+		e.Parent = parent
+	case *agentsession.ItemEntry:
+		e.Parent = parent
+	}
+}
+
+func bgEntry(t *testing.T, callID string, b agenttool.Background) *agentsession.CustomEntry {
+	t.Helper()
+	data, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &agentsession.CustomEntry{NS: agenttool.BackgroundNS, Data: data, CallID: callID}
+}
+
+// TestOpenTasksEndedOnAnotherBranch: a task whose call is on the path
+// but whose ended record is on another branch is not open.
+func TestOpenTasksEndedOnAnotherBranch(t *testing.T) {
+	started := agenttool.Background{Phase: agenttool.BackgroundStarted, Kind: agenttool.BackgroundKindTask, ID: "t1"}
+	ended := agenttool.Background{Phase: agenttool.BackgroundEnded, Kind: agenttool.BackgroundKindTask, ID: "t1", Reason: "done"}
+	other := agenttool.Background{Phase: agenttool.BackgroundStarted, Kind: agenttool.BackgroundKindTask, ID: "t2"}
+	call := &agentsession.ItemEntry{Item: &openresponses.FunctionCall{CallID: "c1", Name: "slow", Arguments: "{}"}}
+	call2 := &agentsession.ItemEntry{Item: &openresponses.FunctionCall{CallID: "c2", Name: "slow", Arguments: "{}"}}
+	s := branchedRecords(t,
+		[]agentsession.Entry{bgEntry(t, "c1", ended)},
+		[]agentsession.Entry{call, bgEntry(t, "c1", started), call2, bgEntry(t, "c2", other)},
+	)
+	open, err := OpenTasks(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(open) != 1 || open[0].CallID != "c2" || open[0].Started.ID != "t2" {
+		t.Errorf("OpenTasks = %+v, want only c2's t2", open)
+	}
+}
+
+// TestOpenOffPath: work started on a branch the person left is listed;
+// work ended there, work on the path, and sources are not.
+func TestOpenOffPath(t *testing.T) {
+	bg := func(phase, kind, id string) agenttool.Background {
+		return agenttool.Background{Phase: phase, Kind: kind, ID: id}
+	}
+	call := &agentsession.ItemEntry{Item: &openresponses.FunctionCall{CallID: "c1", Name: "slow", Arguments: "{}"}}
+	s := branchedRecords(t,
+		[]agentsession.Entry{
+			call,
+			bgEntry(t, "c1", bg(agenttool.BackgroundStarted, agenttool.BackgroundKindTask, "t1")),
+			bgEntry(t, "c1", bg(agenttool.BackgroundStarted, "process", "p1")),
+			bgEntry(t, "c1", bg(agenttool.BackgroundStarted, "process", "p2")),
+			bgEntry(t, "c1", bg(agenttool.BackgroundEnded, "process", "p2")),
+			bgEntry(t, "c1", bg(agenttool.BackgroundStarted, agenttool.BackgroundKindSource, "s1")),
+		},
+		[]agentsession.Entry{
+			bgEntry(t, "c3", bg(agenttool.BackgroundStarted, agenttool.BackgroundKindTask, "t3")),
+		},
+	)
+	open, err := OpenOffPath(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, o := range open {
+		got = append(got, o.CallID+" "+o.Tool+" "+o.Started.Kind+" "+o.Started.ID)
+	}
+	if want := []string{"c1 slow task t1", "c1 slow process p1"}; !slices.Equal(got, want) {
+		t.Errorf("OpenOffPath = %q, want %q", got, want)
+	}
+	onPath, err := OpenTasks(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(onPath) != 1 || onPath[0].CallID != "c3" {
+		t.Errorf("OpenTasks = %+v, want c3's alone", onPath)
+	}
 }
