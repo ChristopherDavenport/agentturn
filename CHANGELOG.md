@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.48 - 2026-12-08
 
 - Added (experimental, agenttool RFC 0002 draft 0.5): consent decided
   by the harness. `Config.Consent(ctx, ConsentCall) string` decides each
