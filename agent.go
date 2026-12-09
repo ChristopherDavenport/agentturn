@@ -156,7 +156,7 @@ type Agent struct {
 	// at a time, whichever goroutine raised it.
 	emitMu sync.Mutex
 
-	mu         sync.Mutex
+	mu sync.Mutex
 	// inbox is the agent's event producers and watched sources
 	// (agenttool RFC 0002, Part II), made on first use and guarded by
 	// mu.
