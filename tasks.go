@@ -629,7 +629,7 @@ func (a *Agent) resumeTask(ctx context.Context, callID, name string, tool agentt
 	if events {
 		// The resumed work emits into an inbox bound to the call and
 		// the task, as the work did before the restart.
-		lt.inbox = a.openProducer(toolOrigin(name, callID, started.ID), consent, nil)
+		lt.inbox = a.openProducer(toolOrigin(name, callID, started.ID), consent, nil, ctx)
 		ctx = agenttool.ContextWithEvents(ctx, lt.inbox.sink())
 	}
 	var err error

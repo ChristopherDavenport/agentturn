@@ -361,6 +361,12 @@ type producer struct {
 	// when full rather than dropping; watch is the watch.
 	source bool
 	watch  *watch
+	// base is the context the harness set p going with, without its
+	// cancellation: a watch's for a watched source, the call's for a
+	// task's work. A run p's event starts runs under it (agenttool RFC
+	// 0002, The context of a run an event starts); nil for a call's own
+	// inbox, which starts none.
+	base context.Context
 
 	// The rest is guarded by a.mu.
 	seen        map[string]bool
@@ -414,9 +420,13 @@ func (p *producer) mayStart() bool {
 }
 
 // openProducer returns a new producer bound to o, with consent, refusing
-// every event with refuse when it is set.
-func (a *Agent) openProducer(o EventOrigin, consent string, refuse error) *producer {
-	p := &producer{a: a, origin: o, consent: consent, refuse: refuse,
+// every event with refuse when it is set; base is the context a run its
+// events start runs under, its cancellation dropped.
+func (a *Agent) openProducer(o EventOrigin, consent string, refuse error, base context.Context) *producer {
+	if base != nil {
+		base = context.WithoutCancel(base)
+	}
+	p := &producer{a: a, origin: o, consent: consent, refuse: refuse, base: base,
 		seen: map[string]bool{}, causes: map[string]bool{}, room: make(chan struct{}, 1)}
 	if refuse != nil {
 		return p
@@ -760,7 +770,8 @@ func (a *Agent) parkedItems() openresponses.Items {
 // pending, the last run not ended on a terminating result, which is the
 // host's to read, and the items something a model can answer; a.mu
 // held, and held still on return. p is the producer whose event starts
-// it, which an abort of a run it started holds (abortHeld).
+// it, the first queued that may: the run takes p's base context, and an
+// abort of it holds p (abortHeld).
 func (a *Agent) startForEvents(p *producer, trig Trigger) (func() (*RunEnd, error), bool) {
 	if a.running || a.held || len(a.pending) > 0 || a.inbox == nil || a.inbox.closed || p.abortHeld {
 		return nil, false
@@ -772,7 +783,9 @@ func (a *Agent) startForEvents(p *producer, trig Trigger) (func() (*RunEnd, erro
 	if !CanContinue(append(append(Transcript(nil), a.transcript...), queued...)) {
 		return nil, false
 	}
-	base := a.lastCtx
+	// The values the harness gave the producer, never the last run's
+	// (agenttool RFC 0002, The context of a run an event starts).
+	base := p.base
 	if base == nil {
 		base = context.Background()
 	}
@@ -931,7 +944,7 @@ func (r *runner) callTool(p *callState) agenttool.Tool {
 			// The call's own inbox starts no run, whatever the call's
 			// consent: only a task's or a source's events, whose
 			// consent a started record carries, may.
-			b := a.openProducer(toolOrigin(name, call.ID, ""), "", nil)
+			b := a.openProducer(toolOrigin(name, call.ID, ""), "", nil, nil)
 			defer a.endProducer(b)
 			ctx = agenttool.ContextWithEvents(ctx, b.sink())
 			if ts, ok := agenttool.TasksFrom(ctx); ok {
@@ -1057,11 +1070,11 @@ func (it inboxTasks) Start(ctx context.Context, fn agenttool.TaskFunc) (agenttoo
 	return it.Tasks.Start(ctx, func(w context.Context) (agenttool.Result, error) {
 		var b *producer
 		if id, ok := agenttool.TaskIDFrom(w); ok && id != "" {
-			b = it.a.openProducer(toolOrigin(it.tool, it.callID, id), it.consent, nil)
+			b = it.a.openProducer(toolOrigin(it.tool, it.callID, id), it.consent, nil, ctx)
 		} else {
 			// A task's work whose task cannot be named: its events'
 			// origin cannot be said, and the inbox refuses them.
-			b = it.a.openProducer(toolOrigin(it.tool, it.callID, ""), "", errEventNoOrigin)
+			b = it.a.openProducer(toolOrigin(it.tool, it.callID, ""), "", errEventNoOrigin, nil)
 		}
 		defer it.a.endProducer(b)
 		return fn(agenttool.ContextWithEvents(w, b.sink()))

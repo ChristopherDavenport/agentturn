@@ -621,7 +621,7 @@ func TestCallInboxStartsNoRun(t *testing.T) {
 
 	// A call's own inbox, consented, emitting with no run going: its
 	// event waits for the next run and is never kicked.
-	b := a.openProducer(toolOrigin("ping", "call_x", ""), agenttool.ConsentPerson, nil)
+	b := a.openProducer(toolOrigin("ping", "call_x", ""), agenttool.ConsentPerson, nil, nil)
 	defer a.endProducer(b)
 	if err := b.sink().Emit(context.Background(), occurrence("e9")); err != nil {
 		t.Fatal(err)
@@ -900,5 +900,62 @@ func TestAbortHoldsTheProducer(t *testing.T) {
 	}
 	if got := eventTexts(w.end(t).Items); len(got) != 1 || !strings.Contains(got[0], "id e3") {
 		t.Errorf("the event's run took %q, want e3", got)
+	}
+}
+
+func TestEventRunTakesTheProducersContext(t *testing.T) {
+	m := &gateModel{entered: make(chan struct{}, 1)}
+	a := New(Config{Model: m, ToolRecorder: noRecord})
+	w := watchRuns(t, a)
+	// A run before the watch's, under values of its own, which the
+	// event's run must not take.
+	if _, err := a.Prompt(context.WithValue(context.Background(), runValueKey{}, "prompt"), openresponses.UserText("hello")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	src := newFakeSource()
+	wctx, cancel := context.WithCancel(context.WithValue(context.Background(), runValueKey{}, "watch"))
+	defer cancel()
+	if err := a.Watch(wctx, WatchedSource{ID: "src-1", Consent: agenttool.ConsentPerson, Src: src}); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.send(t, occurrence("e1")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	if got := m.lastValue(); got != "watch" {
+		t.Errorf("the event's run carried %v, want the watch's value", got)
+	}
+}
+
+func TestTaskEventRunTakesTheCallsContext(t *testing.T) {
+	sinks := make(chan agenttool.EventSink, 1)
+	m := &gateModel{entered: make(chan struct{}, 1)}
+	m.calls = []string{"watch"}
+	a := New(Config{
+		Model:        m,
+		Tools:        []agenttool.Tool{emitterTool(sinks)},
+		Tasks:        true,
+		Events:       true,
+		Consent:      func(context.Context, ConsentCall) string { return agenttool.ConsentPerson },
+		ToolRecorder: noRecord,
+	})
+	t.Cleanup(func() { _, _ = a.CloseTasks(context.Background()) })
+	w := watchRuns(t, a)
+	if _, err := a.Prompt(context.WithValue(context.Background(), runValueKey{}, "call"), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	sink := next(t, sinks, "the task's inbox")
+	if _, err := a.Prompt(context.WithValue(context.Background(), runValueKey{}, "later"), openresponses.UserText("hello")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	if err := sink.Emit(context.Background(), occurrence("e1")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	if got := m.lastValue(); got != "call" {
+		t.Errorf("the event's run carried %v, want the call's value", got)
 	}
 }

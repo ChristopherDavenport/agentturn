@@ -240,7 +240,7 @@ func (a *Agent) Watch(ctx context.Context, s WatchedSource) error {
 		close(w.done)
 		return err
 	}
-	w.p = a.openProducer(EventOrigin{SourceID: s.ID, Source: s.Source}, consent, nil)
+	w.p = a.openProducer(EventOrigin{SourceID: s.ID, Source: s.Source}, consent, nil, base)
 	w.p.source = true
 	w.p.watch = w
 	go a.runWatch(wctx, w)
