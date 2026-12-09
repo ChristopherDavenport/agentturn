@@ -2194,6 +2194,7 @@ func (a *Agent) queue(trigger Trigger, mode QueueMode, how InputMode, outside bo
 }
 
 func (a *Agent) drainSteer() []TurnInput {
+	defer a.saveCursors()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.takeSteer()
@@ -2217,6 +2218,7 @@ func (a *Agent) takeSteer() []TurnInput {
 // last drain in the same step, so nothing steered can fall between the
 // drain and the mark.
 func (a *Agent) drainLast() []TurnInput {
+	defer a.saveCursors()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.eventsTaken(a.followUp, true)
@@ -2258,6 +2260,7 @@ func (a *Agent) steerSignal() <-chan struct{} {
 }
 
 func (a *Agent) drainFollowUp() []TurnInput {
+	defer a.saveCursors()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	items := a.followUp

@@ -240,6 +240,7 @@ func (a *Agent) Watch(ctx context.Context, s WatchedSource) error {
 	}
 	w.p = a.openProducer(EventOrigin{SourceID: s.ID, Source: s.Source}, consent, nil)
 	w.p.source = true
+	w.p.watch = w
 	go a.runWatch(wctx, w)
 	return nil
 }
@@ -332,37 +333,39 @@ func (a *Agent) waitEnded(ctx context.Context, w *watch) error {
 	return ctx.Err()
 }
 
-// waitRoom waits until p has room for an event, or ctx ends, which it
-// reports with false.
+// waitRoom waits until p has room for an event and the cursor of what
+// a run took of it is saved, or ctx ends, which it reports with false.
 func (a *Agent) waitRoom(ctx context.Context, p *producer) bool {
-	a.mu.Lock()
-	if !p.full() {
+	for {
+		a.mu.Lock()
+		if !p.full() && (a.inbox == nil || a.inbox.saves[p] == "") {
+			a.mu.Unlock()
+			return true
+		}
+		// eventsTaken and saveCursors signal under a.mu, so a signal
+		// from before now is stale.
+		select {
+		case <-p.room:
+		default:
+		}
 		a.mu.Unlock()
-		return true
-	}
-	// eventsTaken signals under a.mu, so a signal from before now is
-	// stale.
-	select {
-	case <-p.room:
-	default:
-	}
-	a.mu.Unlock()
-	select {
-	case <-p.room:
-		return true
-	case <-ctx.Done():
-		return false
+		select {
+		case <-p.room:
+		case <-ctx.Done():
+			return false
+		}
 	}
 }
 
-// watchSink is a watch's producer as the sink its source emits to,
-// keeping the cursor of each event taken.
+// watchSink is a watch's producer as the sink its source emits to. An
+// event's cursor is saved once a run takes the event (eventsTaken), a
+// gap's at once, since it names no event.
 type watchSink struct {
 	a *Agent
 	w *watch
 }
 
-func (s watchSink) Emit(ctx context.Context, ev agenttool.EventOccurrence) error {
+func (s watchSink) Emit(_ context.Context, ev agenttool.EventOccurrence) error {
 	err := s.a.emitEvent(s.w.p, ev)
 	if errors.Is(err, errSourceFull) {
 		s.w.full.Store(true)
@@ -371,9 +374,6 @@ func (s watchSink) Emit(ctx context.Context, ev agenttool.EventOccurrence) error
 		return err
 	}
 	s.w.took.Store(true)
-	if ev.Cursor != "" {
-		return s.w.cursors.Save(ctx, s.w.id, ev.Cursor)
-	}
 	return nil
 }
 

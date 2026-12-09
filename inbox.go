@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -324,6 +325,13 @@ type eventHub struct {
 	// sleep is a watch's wait between failed attempts, nil for the
 	// clock's; a test replaces it.
 	sleep func(context.Context, time.Duration) error
+	// saves are, per watched source's producer, the latest cursor of
+	// its events a run took, to be saved once a.mu is released
+	// (saveCursors), and kept until it is.
+	saves map[*producer]string
+	// saving serialises saveCursors, so a cursor is never saved over a
+	// later one. It is taken before a.mu, never under it.
+	saving sync.Mutex
 }
 
 // hub returns the agent's event hub, made on first use; a.mu held.
@@ -350,8 +358,9 @@ type producer struct {
 	// cannot be said.
 	refuse error
 	// source says the producer is a watched source, which is refused
-	// when full rather than dropping.
+	// when full rather than dropping; watch is the watch.
 	source bool
+	watch  *watch
 
 	// The rest is guarded by a.mu.
 	seen        map[string]bool
@@ -372,6 +381,7 @@ type producer struct {
 type heldEvent struct {
 	item    openresponses.Item
 	trigger Trigger
+	cursor  string
 }
 
 // eventMark is what the agent's queues know of an item a producer
@@ -387,6 +397,8 @@ type eventMark struct {
 	// aborts is the agent's abort count when it was handed over: an
 	// abort since stops it from starting a run.
 	aborts int
+	// cursor is a watched source's event's, saved once a run takes it.
+	cursor string
 }
 
 // mayStart says p's events may start a run: p is a task's or a watched
@@ -426,6 +438,44 @@ func (a *Agent) endProducer(p *producer) {
 	defer a.mu.Unlock()
 	p.ended = true
 	a.hub().forget(p)
+}
+
+// saveCursors saves the cursors of the watched sources' events runs
+// took (eventsTaken), each through its watch's store, with a.mu not
+// held, and signals each producer's room once its cursor is saved, so a
+// watch resuming from the bound resumes after it. A cursor that fails
+// to save goes to [Config.OnWatchError].
+func (a *Agent) saveCursors() {
+	a.mu.Lock()
+	h := a.inbox
+	none := h == nil || len(h.saves) == 0
+	a.mu.Unlock()
+	if none {
+		return
+	}
+	h.saving.Lock()
+	defer h.saving.Unlock()
+	a.mu.Lock()
+	saves := maps.Clone(h.saves)
+	hook := a.cfg.OnWatchError
+	a.mu.Unlock()
+	for p, cursor := range saves {
+		w := p.watch
+		if err := w.cursors.Save(w.rec, w.id, cursor); err != nil && hook != nil {
+			hook(w.id, fmt.Errorf("agentturn: source %q: saving cursor: %w", w.id, err))
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for p, cursor := range saves {
+		if h.saves[p] == cursor {
+			delete(h.saves, p)
+		}
+		select {
+		case p.room <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // forget drops p once it has ended and nothing of it waits; a.mu held.
@@ -529,11 +579,11 @@ func (a *Agent) emitEvent(p *producer, ev agenttool.EventOccurrence) error {
 	a.mu.Lock()
 	p.inflight--
 	if guarded {
-		p.held = append(p.held, heldEvent{item: item, trigger: de.Trigger})
+		p.held = append(p.held, heldEvent{item: item, trigger: de.Trigger, cursor: ev.Cursor})
 		a.mu.Unlock()
 		return nil
 	}
-	after := a.handOver(p, item, de.Trigger, true, p.mayStart())
+	after := a.handOver(p, item, de.Trigger, true, p.mayStart(), ev.Cursor)
 	a.mu.Unlock()
 	after()
 	return nil
@@ -572,7 +622,7 @@ func (a *Agent) gapEvent(p *producer) error {
 
 	a.mu.Lock()
 	p.inflight--
-	after := a.handOver(p, item, de.Trigger, false, false)
+	after := a.handOver(p, item, de.Trigger, false, false, "")
 	a.mu.Unlock()
 	after()
 	return nil
@@ -580,9 +630,10 @@ func (a *Agent) gapEvent(p *producer) error {
 
 // handOver queues item, of p, as a follow-up, and starts the run that
 // takes it when start says it may and no run is going; a.mu held. It
-// returns what to do once a.mu is released.
-func (a *Agent) handOver(p *producer, item openresponses.Item, trig Trigger, counted, start bool) func() {
-	a.queueEvent(item, trig, &eventMark{p: p, counted: counted, start: start, aborts: a.aborts})
+// returns what to do once a.mu is released. cursor is a watched
+// source's event's.
+func (a *Agent) handOver(p *producer, item openresponses.Item, trig Trigger, counted, start bool, cursor string) func() {
+	a.queueEvent(item, trig, &eventMark{p: p, counted: counted, start: start, aborts: a.aborts, cursor: cursor})
 	if a.running {
 		// A follow-up of the run in flight, or, past its last drain,
 		// of the next run, which the run's end starts when start says
@@ -620,7 +671,10 @@ func (a *Agent) queueEvent(item openresponses.Item, trig Trigger, mark *eventMar
 // dropping them: what of them producers handed over no longer waits,
 // and with taken, the run taking them has handled those producers'
 // events, so their loop guard holds the calls it makes from here; a.mu
-// held.
+// held. With taken, a watched source's latest cursor taken is kept to
+// be saved: a caller taking items defers [Agent.saveCursors] to run
+// after it releases a.mu. Dropped items save nothing, so a restarted
+// watch delivers them again (agenttool RFC 0002, A source's records).
 func (a *Agent) eventsTaken(q []queuedItem, taken bool) {
 	for _, e := range q {
 		m := e.event
@@ -638,6 +692,12 @@ func (a *Agent) eventsTaken(q []queuedItem, taken bool) {
 		if h == nil {
 			continue
 		}
+		if taken && m.cursor != "" && m.p.watch != nil {
+			if h.saves == nil {
+				h.saves = map[*producer]string{}
+			}
+			h.saves[m.p] = m.cursor
+		}
 		if taken && m.counted && a.running && a.runID != "" {
 			if h.runs[a.runID] == nil {
 				h.runs[a.runID] = map[*producer]bool{}
@@ -652,6 +712,7 @@ func (a *Agent) eventsTaken(q []queuedItem, taken bool) {
 // queue, for a run's first drain, leaving every other follow-up where
 // it was.
 func (a *Agent) drainParked() []TurnInput {
+	defer a.saveCursors()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var parked, rest []queuedItem
@@ -779,7 +840,7 @@ func (h *eventHub) release(a *Agent, trig Trigger) {
 		held := p.held
 		p.held = nil
 		for _, e := range held {
-			a.queueEvent(e.item, e.trigger, &eventMark{p: p, counted: true, aborts: a.aborts})
+			a.queueEvent(e.item, e.trigger, &eventMark{p: p, counted: true, aborts: a.aborts, cursor: e.cursor})
 		}
 	}
 }

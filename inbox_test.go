@@ -346,14 +346,15 @@ func TestWatchedSource(t *testing.T) {
 			if err := src.send(t, ev); err != nil {
 				t.Fatal(err)
 			}
-			if c, _ := cursors.Load(context.Background(), "src-1"); c != "c1" {
-				t.Errorf("cursor = %q, want c1", c)
-			}
 			var end *RunEnd
 			if tc.consent != "" {
 				end = w.end(t)
 			} else {
 				w.noRun(t)
+				// No run has taken e1, so its cursor is not saved.
+				if c, _ := cursors.Load(context.Background(), "src-1"); c != "c0" {
+					t.Errorf("cursor before a run took e1 = %q, want c0", c)
+				}
 				var err error
 				if end, err = a.Prompt(context.Background(), openresponses.UserText("hello")); err != nil {
 					t.Fatal(err)
@@ -362,6 +363,9 @@ func TestWatchedSource(t *testing.T) {
 			}
 			if got := eventTexts(end.Items); len(got) != 1 || !strings.Contains(got[0], `watched source "the repo" (id src-1)`) {
 				t.Errorf("event messages = %q, want e1's from the source", got)
+			}
+			if c, _ := cursors.Load(context.Background(), "src-1"); c != "c1" {
+				t.Errorf("cursor after a run took e1 = %q, want c1", c)
 			}
 			ins := w.events(TriggerSourceEvent)
 			if len(ins) != 1 {
@@ -447,6 +451,7 @@ func TestWatchedSourceFullResumesFromTheLastCursor(t *testing.T) {
 	a := New(Config{Model: &taskModel{}})
 	src := newFakeSource()
 	cursors := &MemoryCursors{}
+	_ = cursors.Save(context.Background(), "s", "c0")
 	if err := a.Watch(context.Background(), WatchedSource{ID: "s", Src: src, Cursors: cursors}); err != nil {
 		t.Fatal(err)
 	}
@@ -463,8 +468,10 @@ func TestWatchedSourceFullResumesFromTheLastCursor(t *testing.T) {
 	if err := src.send(t, over); err == nil {
 		t.Fatal("the event past the bound was taken")
 	}
-	if c, _ := cursors.Load(context.Background(), "s"); c != "eh" {
-		t.Errorf("cursor = %q, want the last taken, eh", c)
+	// No run has taken the events handed over, so the store still holds
+	// the cursor from before them.
+	if c, _ := cursors.Load(context.Background(), "s"); c != "c0" {
+		t.Errorf("cursor = %q, want the earlier one, c0", c)
 	}
 	// A run takes the waiting events; the watch resumes from eh.
 	end, err := a.Prompt(context.Background(), openresponses.UserText("hello"))
@@ -477,8 +484,19 @@ func TestWatchedSourceFullResumesFromTheLastCursor(t *testing.T) {
 	if err := src.send(t, over); err != nil {
 		t.Fatalf("after a run took the events: %v", err)
 	}
-	if got := src.from(); !slices.Equal(got, []string{"", "eh"}) {
-		t.Errorf("watched from %q, want from now, then eh", got)
+	if got := src.from(); !slices.Equal(got, []string{"c0", "eh"}) {
+		t.Errorf("watched from %q, want from c0, then eh", got)
+	}
+	// The event past the bound is delivered by the next run, in full.
+	end, err = a.Prompt(context.Background(), openresponses.UserText("again"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := eventTexts(end.Items); len(got) != 1 || !strings.Contains(got[0], "id over") {
+		t.Errorf("event messages = %q, want over's", got)
+	}
+	if c, _ := cursors.Load(context.Background(), "s"); c != "over" {
+		t.Errorf("cursor = %q, want over", c)
 	}
 }
 
