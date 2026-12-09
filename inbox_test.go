@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -784,4 +785,45 @@ func TestWatched(t *testing.T) {
 	if got := a.Watched(); len(got) != 0 {
 		t.Errorf("Watched after CloseEvents = %+v", got)
 	}
+}
+
+// TestWatchRacingCloseEvents runs Watch against CloseEvents, which
+// -race checks: each ends cleanly, a watch taken writes its ended record
+// exactly once, and no watch's goroutine is left.
+func TestWatchRacingCloseEvents(t *testing.T) {
+	base := runtime.NumGoroutine()
+	for i := range 50 {
+		log := &backgroundLog{}
+		a := New(Config{Model: &taskModel{}, ToolRecorder: log.record})
+		var wg sync.WaitGroup
+		var watchErr, closeErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			watchErr = a.Watch(context.Background(), WatchedSource{ID: "s", Src: newFakeSource()})
+		}()
+		go func() {
+			defer wg.Done()
+			closeErr = a.CloseEvents(context.Background())
+		}()
+		wg.Wait()
+		if closeErr != nil {
+			t.Fatalf("round %d: CloseEvents = %v", i, closeErr)
+		}
+		var want []string
+		switch {
+		case watchErr == nil:
+			want = []string{"started source s", "ended source s session closed"}
+		case errors.Is(watchErr, ErrEventsClosed):
+		default:
+			t.Fatalf("round %d: Watch = %v", i, watchErr)
+		}
+		if got := log.list(); !slices.Equal(got, want) {
+			t.Fatalf("round %d: records = %q, want %q", i, got, want)
+		}
+		if got := a.Watched(); len(got) != 0 {
+			t.Fatalf("round %d: Watched after CloseEvents = %+v", i, got)
+		}
+	}
+	eventually(t, "the watches' goroutines to end", func() bool { return runtime.NumGoroutine() <= base })
 }
