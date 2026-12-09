@@ -5,6 +5,88 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (experimental, agenttool RFC 0002 draft 0.5): consent decided
+  by the harness. `Config.Consent(ctx, ConsentCall) string` decides each
+  call's consent for its tasks' events to start runs, once the call is
+  allowed and before its tool runs (`ConsentCall`: the call's ID, its
+  tool, and whether a person approved it). The agent keeps the answer,
+  checked with `agenttool.ValidConsent`, and the recorder it installs
+  over `Config.ToolRecorder` for each call stamps it on every started
+  `agenttool.Background` record of kind task filed for that call,
+  replacing whatever the tool wrote, and clears a consent from a record
+  of any other kind: no tool can grant itself consent, nor borrow
+  another call's by naming it (`agenttool.WithCall`), since the stamp
+  is bound to the call the recorder was installed for. Records that
+  need no change pass through as written. A foreign task's
+  record is stamped the same way, and `ResumeTask` keeps the consent
+  the resumed task's record carries, never more. With no `ToolRecorder`
+  no record carries consent, so no producer has any.
+- Added (experimental): one event inbox for every producer. With
+  `Config.Events` each call's context carries an inbox bound to its tool
+  and call, and each task's work one bound to the task as well. The
+  agent stamps the origin (`EventOrigin`), deduplicates by id, bounds
+  what waits per producer (`EventBound`, dropping the oldest with a
+  note), applies the loop guard, and delivers an event as untrusted
+  input (`EventItem`, `Config.FrameEvent`, `DeliveredEvent`) under a
+  trigger of kind `TriggerToolEvent`. An event never steers: it joins a
+  run in flight as a follow-up, and starts a run when the agent is idle
+  only for a task's or a source's producer with consent; a call's own
+  inbox, which no record declares, never starts one.
+- Added (experimental): watched sources. `Agent.Watch(ctx,
+  WatchedSource)` runs an `agenttool.EventSource` through the same
+  inbox, writes its `agenttool.SourceStart` record before its first
+  event (refusing the watch with the write's error), keeps its cursor
+  (`CursorStore`, `MemoryCursors`), restarts it with backoff from that
+  cursor, and delivers its events under `TriggerSourceEvent` with the
+  source's `source_id` (an event's data is cut at `EventPayloadBytes`).
+  A cursor is never saved past an event no run has taken: an event's
+  is saved once a run has taken it and appended the input (not on
+  hand-over, nor when the append fails), and a position the source tells
+  with no event (`agenttool.EventPositioner`, a poll that found nothing)
+  or with a gap waits while any of the source's events wait, and gives
+  way to a later event's cursor, so the cursor never moves back. A
+  source watched again while its earlier watch's events wait takes that
+  watch's seen ids, and its cursor wins. `WatchedSource.Seen` seeds the
+  seen ids. The ended record's reason is `stopped` (`Agent.Unwatch`),
+  `session closed` (`Agent.CloseEvents`, which `CloseTasks` calls;
+  later calls get `ErrEventsClosed`), `ended` (the source's `Watch`
+  returned nil), or `failed: <error>` once `WatchedSource.MaxFailures`
+  (default 8) attempts in a row fail with no event taken and no
+  position or gap told. A watch leaves `Agent.Watched()` (`WatchedInfo`)
+  once its ended record is written. `Unwatch` and `CloseEvents` return
+  the ended records' write errors (joined); `Config.OnWatchError(id,
+  err)`, called with no lock held, gets those of a watch that ended on
+  its own, and a cursor's failed save.
+- Added (experimental): session `OpenSources` (`OpenSource`) lists the
+  watched sources the session left open, read over the whole session and
+  not the path alone, since a source is the session's;
+  `EndLostSources(ctx, s, rec)` ends each as `lost: the session
+  restarted`, which a host runs once on resume, before any
+  `Agent.Watch`. `OpenOffPath` lists the work left open on branches off
+  the path, which `Recorder.EndOffPath(ctx, s, reason)` ends beside its
+  call, for the resume sweep. `SeenSourceEvents(s, id, n)` gives the
+  ids of a source's events the session holds, taken or still queued,
+  which a host passes as `WatchedSource.Seen`, so an event replayed
+  after a restart is not handed over twice.
+- Changed (experimental): session `OpenTasks` still takes its calls from
+  the path, but a task whose ended record is on any branch is no longer
+  open, so the harness and a client reading the whole session agree.
+- Added (experimental): a task's event-started run takes the harness's
+  call context, not the context the tool handed `Tasks.Start`. A kick
+  that starts a run for events left queued lets the next kick go once
+  its run has started, so one run's end can start the next.
+- Added (experimental): after the person aborts a run an event started,
+  that producer starts no run until a run a person started has run; its
+  events wait as follow-ups. A run an event starts carries the values of
+  its producer's context: `Watch`'s for a source, the call's for a
+  task's work, never the last run's.
+- Dependencies: every module requires agenttool v0.0.36, up from
+  v0.0.35, for consent in the record (`Background.Consent`,
+  `ValidConsent`), watched sources' records (`SourceStart`, `SourceEnd`)
+  and `EventPositioner`.
+
 ## v0.0.47 - 2026-12-07
 
 - Added (experimental, agenttool RFC 0002 draft 0.5): the agent takes

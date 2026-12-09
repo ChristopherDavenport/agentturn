@@ -654,6 +654,11 @@ type runner struct {
 	send       func(Event) error
 	steer      func() []TurnInput
 	followUp   func() []TurnInput
+	// parked drains the items event producers handed over (agenttool
+	// RFC 0002, Part III), which the run takes at its first drain and
+	// never mid-run: an event does not steer. nil for the low-level
+	// loop.
+	parked func() []TurnInput
 	// last drains both queues for a run that would otherwise end and,
 	// when they are empty, marks it past its last drain in the same
 	// step; closing marks it so when the run decides to stop, and
@@ -675,6 +680,18 @@ type runner struct {
 	// an agent whose Config.Tasks is unset (experimental, agenttool RFC
 	// 0002).
 	tasks *agentTasks
+	// agent is the agent whose event inboxes and consent the calls'
+	// contexts carry, nil for the low-level loop and an agent with
+	// neither Config.Events nor Config.Consent (agenttool RFC 0002).
+	agent *Agent
+	// inputsRecorded runs once the items a drain took are appended
+	// (appendArrived): it saves the watched sources' cursors of the
+	// events among them, so no cursor passes an event the transcript
+	// does not hold; nil for the low-level loop.
+	inputsRecorded func()
+	// inputsDropped runs instead when the append failed: the cursors
+	// taken with the items are not saved. nil for the low-level loop.
+	inputsDropped func()
 	// resuming is set for a run Agent.Resume started, whose leading
 	// outputs answer pending calls rather than carry what the trigger
 	// sent.
@@ -1214,8 +1231,14 @@ func (r *runner) run(ctx context.Context, prompts openresponses.Items, approved 
 	ctx = ContextWithRunID(ctx, r.runID)
 	r.runCtx = ContextWithRunID(r.runCtx, r.runID)
 	if r.cfg.ToolRecorder != nil {
-		// A record a background job writes goes where its call's would.
-		r.runCtx = agenttool.ContextWithRecorder(r.runCtx, r.cfg.ToolRecorder)
+		// A record a background job writes goes where its call's would,
+		// stamped with no consent: only a recorder bound to the call
+		// stamps one.
+		r.runCtx = agenttool.ContextWithRecorder(r.runCtx, r.recorder())
+	} else if fn, ok := agenttool.RecorderFrom(r.runCtx); ok {
+		// One the run's context carried stamps none: no record of the
+		// harness's, no consent.
+		r.runCtx = agenttool.ContextWithRecorder(r.runCtx, stampConsentFor(fn, "", ""))
 	}
 	ctx = context.WithValue(ctx, runContextKey{}, r.runCtx)
 	r.ctx = ctx
@@ -1433,7 +1456,7 @@ func (r *runner) loop(ctx context.Context, prompts openresponses.Items, approved
 		// flight before its next one. A run that begins with approved
 		// calls drains after their batch, and a refusal leaves the
 		// queue for the run that follows it.
-		if err := r.appendArrived(r.drain(r.steer)); err != nil {
+		if err := r.appendArrived(append(r.drain(r.steer), r.drain(r.parked)...)); err != nil {
 			return err
 		}
 	}
@@ -1452,8 +1475,9 @@ func (r *runner) loop(ctx context.Context, prompts openresponses.Items, approved
 			return stopped(cause, nil)
 		}
 		// What was steered in while the caller was deciding goes to the
-		// model with the answers, as after any batch.
-		if err := r.appendArrived(r.drain(r.steer)); err != nil {
+		// model with the answers, as after any batch, and what event
+		// producers handed over before the run with it.
+		if err := r.appendArrived(append(r.drain(r.steer), r.drain(r.parked)...)); err != nil {
 			return err
 		}
 	}
@@ -1675,13 +1699,19 @@ func (r *runner) appendWith(items openresponses.Items, mode InputMode, trigger, 
 
 // appendArrived appends the items a drain took from the queues, each
 // as it was queued: steered, followed up or delivered, with the trigger
-// its Queued report carried. Their item_end carries no trigger, as
+// its Queued report carried, and then runs inputsRecorded. Their item_end carries no trigger, as
 // before; the run's trigger names what started the run, not them.
 func (r *runner) appendArrived(inputs []TurnInput) error {
 	for _, in := range inputs {
 		if err := r.appendOne(in.Item, in.Mode, in.Trigger, Trigger{}); err != nil {
+			if r.inputsDropped != nil {
+				r.inputsDropped()
+			}
 			return err
 		}
+	}
+	if r.inputsRecorded != nil {
+		r.inputsRecorded()
 	}
 	return nil
 }
@@ -2909,6 +2939,15 @@ type callState struct {
 	// read by the loop after the executor has drained.
 	key        string
 	dispatched bool
+	// consent is the call's consent for its events to start runs, set
+	// on the call's goroutine before its tool runs ([Config.Consent])
+	// and read by the loop once the executor has handed back the
+	// call's result (agenttool RFC 0002).
+	consent string
+	// personApproved says a person approved the call, held, through
+	// Agent.Resume, set before the call is dispatched
+	// ([ConsentCall.Approved]).
+	personApproved bool
 	// trust is what the flow its tool states gives the call's output,
 	// set by finish for a call its tool ran, nil for one whose tool
 	// states no flow or never ran.
@@ -3005,6 +3044,10 @@ func (r *runner) toolContext(ctx context.Context, tools agenttool.Set) context.C
 	} else {
 		ctx = agenttool.ContextWithTasks(ctx, nil)
 	}
+	// A call's inbox is its own, put on its context as it runs
+	// (callTool): none is inherited from a parent's call, so no producer
+	// is granted what its own call was not.
+	ctx = agenttool.ContextWithEvents(ctx, nil)
 	// The turn is taken here, on the loop's goroutine: a tool that
 	// keeps its context past its batch and invokes from a goroutine of
 	// its own must not read a turn the loop is writing.
@@ -3012,6 +3055,16 @@ func (r *runner) toolContext(ctx context.Context, tools agenttool.Set) context.C
 	return context.WithValue(ctx, invokerKey{}, invoker(func(ctx context.Context, name string, args json.RawMessage) (agenttool.Result, error) {
 		return r.invoke(ctx, tools, turn, name, args, runAsk)
 	}))
+}
+
+// recorder is [Config.ToolRecorder] stamping no consent on any started
+// record, nil when it is unset: only the recorder bound to one call
+// (callTool, the task's records) stamps that call's ([stampConsentFor]).
+func (r *runner) recorder() agenttool.RecordFunc {
+	if r.cfg.ToolRecorder == nil {
+		return nil
+	}
+	return stampConsentFor(r.cfg.ToolRecorder, "", "")
 }
 
 // preflightAll runs preflight for every call in the model's order and
@@ -3153,7 +3206,7 @@ func (r *runner) execute(ctx context.Context, batch []*callState) error {
 		if p.settled {
 			continue
 		}
-		jobs = append(jobs, agenttool.Job{Tool: p.tool, Call: agenttool.Call{ID: p.call.CallID, Args: p.args, IdempotencyKey: p.key}})
+		jobs = append(jobs, agenttool.Job{Tool: r.callTool(p), Call: agenttool.Call{ID: p.call.CallID, Args: p.args, IdempotencyKey: p.key}})
 		jobIndex = append(jobIndex, i)
 		byID[p.call.CallID] = p
 	}
@@ -3327,7 +3380,7 @@ func (r *runner) executor(find func(agenttool.Job) *callState) agenttool.Executo
 	return agenttool.Executor{
 		MaxParallel: r.cfg.MaxParallelTools,
 		Sequential:  r.cfg.ToolExecution == ExecSequential,
-		Recorder:    r.cfg.ToolRecorder,
+		Recorder:    r.recorder(),
 		OnStart: func(ctx context.Context, job agenttool.Job) error {
 			p := find(job)
 			if p == nil {
@@ -3416,6 +3469,7 @@ func (r *runner) approvedBatch(ctx context.Context, approved []approval) ([]agen
 			r.approved = map[string]bool{}
 		}
 		r.approved[ap.call.CallID] = true
+		p.personApproved = ap.by == "" || ap.by == "human"
 		if ap.key != "" {
 			p.key = ap.key
 		}
@@ -3642,7 +3696,13 @@ func (r *runner) finish(p *callState) error {
 	p.result.Task = nil
 	if p.task != nil {
 		if r.tasks != nil && p.parent == "" {
-			r.tasks.returned(r.runCtx, r.runID, p)
+			rc := r.runCtx
+			if r.cfg.ToolRecorder != nil {
+				// The task's records are stamped with its call's consent,
+				// bound to the call.
+				rc = agenttool.ContextWithRecorder(rc, stampConsentFor(r.cfg.ToolRecorder, p.call.CallID, p.consent))
+			}
+			r.tasks.returned(rc, r.runID, p)
 		} else {
 			// A task this loop gave no consent for, a nested call's or
 			// one of a tool that ignored its context: nothing would

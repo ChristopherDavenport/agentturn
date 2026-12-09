@@ -156,7 +156,11 @@ type Agent struct {
 	// at a time, whichever goroutine raised it.
 	emitMu sync.Mutex
 
-	mu         sync.Mutex
+	mu sync.Mutex
+	// inbox is the agent's event producers and watched sources
+	// (agenttool RFC 0002, Part II), made on first use and guarded by
+	// mu.
+	inbox      *eventHub
 	transcript Transcript
 	subs       []subscription
 	nextSub    int
@@ -201,6 +205,11 @@ type Agent struct {
 	// having ended or being past its last drain, starts none (#312).
 	aborts     int
 	abortCause error
+	// eventStarter is the producer whose events started the run in
+	// flight, nil for a run anything else started: an abort of the run
+	// holds it from starting another until a person's run has run
+	// (agenttool RFC 0002, Part II).
+	eventStarter *producer
 	// queued holds the accepts not yet reported: Steer and FollowUp
 	// append, and the goroutine that owns delivery reports them at its
 	// next event, or, while a run is in flight, the accept itself when
@@ -1312,6 +1321,17 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 	// cancellation, and not by the run ending.
 	runCtx, runCancel := linkRunContext(ctx)
 	ctx, cancel := context.WithCancelCause(ctx)
+	a.eventStarter = nil
+	if a.inbox != nil {
+		trig := TriggerFromContext(ctx)
+		// A run something else starts takes what the loop guard held
+		// of every other producer (agenttool RFC 0002, Part II).
+		a.inbox.release(a, trig)
+		if trig.Kind == TriggerHuman || trig.IsZero() {
+			// A run a person starts lifts every producer's abort hold.
+			a.inbox.clearAbortHolds()
+		}
+	}
 	a.running = true
 	a.lastCtx = context.WithoutCancel(ctx)
 	a.closing = false
@@ -1335,38 +1355,53 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 	return func() (*RunEnd, error) {
 		ctx := context.WithValue(ctx, inRunKey{a}, runID)
 		r := &runner{
-			cfg:         cfg,
-			transcript:  transcript,
-			send:        func(ev Event) error { return a.deliver(subCtx, ev) },
-			steer:       a.drainSteer,
-			followUp:    a.drainFollowUp,
-			last:        a.drainLast,
-			closing:     a.close,
-			steered:     a.steerSignal,
-			runCtx:      runCtx,
-			prior:       prior,
-			reserved:    a.reserved,
-			reasoning:   a.reasoning.merged(reasoningFromContext(ctx)),
-			persons:     a.persons.merged(personsFromContext(ctx)),
-			quarantine:  inheritQuarantine(ctx, a.quarantine),
-			runID:       runID,
-			resuming:    resuming,
-			notes:       held,
-			resumeNotes: notes,
+			cfg:            cfg,
+			transcript:     transcript,
+			send:           func(ev Event) error { return a.deliver(subCtx, ev) },
+			steer:          a.drainSteer,
+			followUp:       a.drainFollowUp,
+			parked:         a.drainParked,
+			last:           a.drainLast,
+			inputsRecorded: a.saveCursors,
+			inputsDropped:  a.dropSaves,
+			closing:        a.close,
+			steered:        a.steerSignal,
+			runCtx:         runCtx,
+			prior:          prior,
+			reserved:       a.reserved,
+			reasoning:      a.reasoning.merged(reasoningFromContext(ctx)),
+			persons:        a.persons.merged(personsFromContext(ctx)),
+			quarantine:     inheritQuarantine(ctx, a.quarantine),
+			runID:          runID,
+			resuming:       resuming,
+			notes:          held,
+			resumeNotes:    notes,
 		}
 		if cfg.Tasks {
 			r.tasks = a.taskState()
 		}
+		if cfg.Events || cfg.Consent != nil {
+			r.agent = a
+		}
 		end := r.run(ctx, prompts, approved, terminate)
+		// An abort is an Abort or the run's context cancelled while the
+		// run is still going, read before the cancel below; the context
+		// cancelled once the run has ended is no abort.
+		aborted := end.Reason == ReasonAborted || ctx.Err() != nil
 		if r.tasks != nil {
-			// An abort is an Abort or the run's context cancelled while
-			// the run is still going, read before the cancel below; the
-			// context cancelled once the run has ended is no abort.
-			r.tasks.runEnded(runID, end.Reason == ReasonAborted || ctx.Err() != nil, cfg.KeepTasksOnAbort)
+			r.tasks.runEnded(runID, aborted, cfg.KeepTasksOnAbort)
 		}
 		cancel(nil)
 
 		a.mu.Lock()
+		if p := a.eventStarter; p != nil {
+			if aborted {
+				// The person stopped the work the producer's events
+				// started: its next event would undo the abort.
+				p.abortHeld = true
+			}
+			a.eventStarter = nil
+		}
 		a.reasoning = r.reasoning.retain(a.transcript)
 		a.persons = r.persons.retain(a.transcript)
 		a.running = false
@@ -1374,7 +1409,15 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 		a.cancel, a.runCancel = nil, nil
 		close(a.idle)
 		a.signal()
+		// A consented task's or source's events queued as the run passed
+		// its last drain, which no run would otherwise take; a call's own
+		// inbox's never kick one.
+		kick := func() {}
+		if a.inbox != nil && a.inbox.kickable(a) {
+			kick = a.kickOnce()
+		}
 		a.mu.Unlock()
+		kick()
 
 		if end.Reason == ReasonError {
 			return end, end.Err
@@ -1516,6 +1559,9 @@ func (a *Agent) dispatch(ctx context.Context, ev Event) error {
 		a.pending = e.Pending
 		a.notes = e.Notes
 		a.lastEnd = e
+		if a.inbox != nil {
+			a.inbox.runEnded(e.RunID)
+		}
 		// Taken under a.mu with the end marked, so a quarantine made
 		// since the run took its copy is in it or reported after it,
 		// never in neither.
@@ -1523,6 +1569,10 @@ func (a *Agent) dispatch(ctx context.Context, ev Event) error {
 			e.Quarantined = q
 		}
 		a.runEnded = true
+	case *ToolStart:
+		if a.inbox != nil {
+			a.inbox.toolStarted(e.RunID, e.CallID)
+		}
 	case *Question:
 		a.waiting = append(a.waiting, e)
 	case *QuestionClosed:
@@ -2090,6 +2140,10 @@ type queuedItem struct {
 	// queued it, nil for an item queued otherwise.
 	report *Queued
 	drop   *dropMark
+	// event marks an item an event producer handed over, nil for any
+	// other: a run takes such an item at its first drain, and its
+	// producer counts it against its bound until it is taken.
+	event *eventMark
 	// outside says whether the accept came from outside the agent's
 	// subscribers, which a.queuedOutside counts while report is owed.
 	outside bool
@@ -2177,6 +2231,7 @@ func (a *Agent) takeSteer() []TurnInput {
 		a.steered = make(chan struct{})
 		a.drains++
 	}
+	a.eventsTaken(items, true)
 	return inputsOf(items)
 }
 
@@ -2187,6 +2242,7 @@ func (a *Agent) takeSteer() []TurnInput {
 func (a *Agent) drainLast() []TurnInput {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.eventsTaken(a.followUp, true)
 	items := append(a.takeSteer(), inputsOf(a.followUp)...)
 	a.followUp = nil
 	if len(items) == 0 {
@@ -2229,6 +2285,7 @@ func (a *Agent) drainFollowUp() []TurnInput {
 	defer a.mu.Unlock()
 	items := a.followUp
 	a.followUp = nil
+	a.eventsTaken(items, true)
 	return inputsOf(items)
 }
 
@@ -2276,6 +2333,9 @@ func (a *Agent) DropQueued(ctx context.Context) (openresponses.Items, error) {
 		a.steered = make(chan struct{})
 	}
 	a.steer, a.followUp = nil, nil
+	// An event producer's items are no longer waiting for the agent,
+	// though no run took them.
+	a.eventsTaken(q, false)
 	// gone maps each dropped item's report to whether its accept came
 	// from outside, so only the outside reports withdrawn from
 	// a.queued leave a.queuedOutside.

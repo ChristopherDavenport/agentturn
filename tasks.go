@@ -126,6 +126,9 @@ type liveTask struct {
 	// rec is the call's context for the records: the call and the
 	// recorder, without cancellation.
 	rec context.Context
+	// inbox is the event producer of a resumed task's work, ended with
+	// the task; nil for any other (agenttool RFC 0002, Part II).
+	inbox *producer
 	// mu guards why and quiet.
 	mu sync.Mutex
 	// why is the reason the agent cancelled the task with, empty when it
@@ -172,11 +175,19 @@ func (ts *agentTasks) Start(ctx context.Context, fn agenttool.TaskFunc) (agentto
 	if closed {
 		return nil, ErrTasksClosed
 	}
+	return ts.local.Start(withoutBatchValues(ctx, ts.a), fn)
+}
+
+// withoutBatchValues is ctx without the agent a's values scoped to a
+// call's batch: the transcript, the invoker, the steer signal, the note
+// sink, and the mark that tells [Agent.Deliver] it is called from inside
+// the run.
+func withoutBatchValues(ctx context.Context, a *Agent) context.Context {
 	ctx = context.WithValue(ctx, transcriptKey{}, Transcript(nil))
-	for _, k := range []any{invokerKey{}, steeredKey{}, noteSinkKey{}, inRunKey{ts.a}} {
+	for _, k := range []any{invokerKey{}, steeredKey{}, noteSinkKey{}, inRunKey{a}} {
 		ctx = context.WithValue(ctx, k, nil)
 	}
-	return ts.local.Start(ctx, fn)
+	return ctx
 }
 
 // returned takes the task the call p of the run runID handed back.
@@ -184,6 +195,9 @@ func (ts *agentTasks) Start(ctx context.Context, fn agenttool.TaskFunc) (agentto
 // written with.
 func (ts *agentTasks) returned(runCtx context.Context, runID string, p *callState) {
 	call := agenttool.Call{ID: p.call.CallID, Args: p.args, IdempotencyKey: p.key}
+	// The recorder on runCtx stamps the call's consent on the started
+	// record, so a foreign task's carries it as a local one's does
+	// (agenttool RFC 0002, The harness's part, step 2).
 	rec := agenttool.WithCall(context.WithoutCancel(runCtx), call)
 	_, owned := ts.local.Get(p.task.ID())
 	if !owned {
@@ -260,6 +274,9 @@ func (ts *agentTasks) watch(lt *liveTask) {
 
 // forget drops lt from the live tasks, and its task from LocalTasks.
 func (ts *agentTasks) forget(lt *liveTask) {
+	if lt.inbox != nil {
+		ts.a.endProducer(lt.inbox)
+	}
 	ts.mu.Lock()
 	delete(ts.live, lt.task.ID())
 	ts.mu.Unlock()
@@ -510,8 +527,13 @@ func (a *Agent) Tasks() map[string]agenttool.Task {
 // the agent to have let go of every task, or for ctx; a task started or
 // resumed after it is refused with [ErrTasksClosed].
 //
+// Closing the session closes its events too: CloseTasks first does what
+// [Agent.CloseEvents] does, so every watched source ends with the
+// reason "session closed" and no inbox takes another event.
+//
 // Experimental: agenttool RFC 0002.
 func (a *Agent) CloseTasks(ctx context.Context) ([]KeptTask, error) {
+	eerr := a.CloseEvents(ctx)
 	ts := a.taskState()
 	ts.mu.Lock()
 	ts.isClosed = true
@@ -527,7 +549,7 @@ func (a *Agent) CloseTasks(ctx context.Context) ([]KeptTask, error) {
 	go func() { ts.watchers.Wait(); close(done) }()
 	select {
 	case <-done:
-		return kept, nil
+		return kept, eerr
 	case <-ctx.Done():
 		return kept, ctx.Err()
 	}
@@ -591,13 +613,33 @@ func (a *Agent) resumeTask(ctx context.Context, callID, name string, tool agentt
 		return ErrTasksClosed
 	}
 	a.mu.Lock()
-	recorder := a.cfg.ToolRecorder
+	recorder, events := a.cfg.ToolRecorder, a.cfg.Events
 	a.mu.Unlock()
-	rec := agenttool.WithCall(context.WithoutCancel(ctx), agenttool.Call{ID: callID})
-	if recorder != nil {
-		rec = agenttool.ContextWithRecorder(rec, recorder)
+	// The record's consent, and none it does not carry, nor any with no
+	// recorder to write it again: the resumed task's events start runs
+	// as they did before, and its started record, written again, keeps
+	// it, stamped by the harness as the call's was (agenttool RFC 0002,
+	// Replay and resume).
+	consent := started.Consent
+	if recorder == nil || !agenttool.ValidConsent(consent) {
+		consent = ""
 	}
+	ctx = agenttool.WithCall(ctx, agenttool.Call{ID: callID})
+	if recorder != nil {
+		// The resumed work writes its started record again, with a new
+		// Ref, beside the call, as the work did before the restart.
+		ctx = agenttool.ContextWithRecorder(ctx, stampConsentFor(recorder, callID, consent))
+	} else if fn, ok := agenttool.RecorderFrom(ctx); ok {
+		ctx = agenttool.ContextWithRecorder(ctx, stampConsentFor(fn, "", ""))
+	}
+	rec := context.WithoutCancel(ctx)
 	lt := &liveTask{callID: callID, tool: name, trust: flowTrust(tool), foreign: true, rec: rec}
+	if events {
+		// The resumed work emits into an inbox bound to the call and
+		// the task, as the work did before the restart.
+		lt.inbox = a.openProducer(toolOrigin(name, callID, started.ID), consent, nil, ctx)
+		ctx = agenttool.ContextWithEvents(ctx, lt.inbox.sink())
+	}
 	var err error
 	if tool == nil {
 		err = fmt.Errorf("%w: agentturn: the agent has no tool %q", agenttool.ErrTaskLost, name)

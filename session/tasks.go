@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 
@@ -37,8 +38,10 @@ type OpenTask struct {
 //
 // A started record is an [agenttool.Background] custom entry of kind
 // [agenttool.BackgroundKindTask] naming its call in call_id; an ended
-// one of the same call closes it, whatever its task ID. OpenTasks reads
-// the path's own entries alone: opts are the [ReadOption] values the
+// one of the same call on the path closes it, whatever its task ID, and
+// one of the same call and task ID anywhere in the session, on any
+// branch, closes it too. The calls are the path's alone; work started on
+// a branch the person left is [OpenOffPath]'s. opts are the [ReadOption] values the
 // session's other readers take, so a host passes [Recorder.ReadOptions]
 // to each alike, and none of them changes what it reads.
 //
@@ -53,22 +56,127 @@ func OpenTasks(s *agentsession.Session, opts ...ReadOption) ([]OpenTask, error) 
 	if len(open) == 0 {
 		return nil, nil
 	}
-	var out []OpenTask
-	for _, id := range started {
-		if open[id] {
-			out = append(out, OpenTask{CallID: id, Started: latest(path, id)})
+	// An ended record anywhere in the session closes the task it names,
+	// on whatever branch it was written: a task is the session's, and
+	// one that ended is not resumed, nor ended again as lost.
+	ended := map[[2]string]bool{}
+	for _, e := range s.Entries() {
+		if c, b, ok := taskRecord(e); ok && b.Phase == agenttool.BackgroundEnded {
+			ended[[2]string{c.CallID, b.ID}] = true
 		}
 	}
+	var out []OpenTask
+	for _, id := range started {
+		if !open[id] {
+			continue
+		}
+		b := latest(path, id)
+		if ended[[2]string{id, b.ID}] {
+			continue
+		}
+		out = append(out, OpenTask{CallID: id, Started: b})
+	}
+	names := callNames(path)
+	for i := range out {
+		out[i].Tool = names[out[i].CallID]
+	}
+	return out, nil
+}
+
+// callNames returns the tool name of each function_call item among
+// entries, by call ID.
+func callNames(entries []agentsession.Entry) map[string]string {
 	names := map[string]string{}
-	for _, e := range path {
+	for _, e := range entries {
 		if ie, ok := e.(*agentsession.ItemEntry); ok {
 			if call, ok := ie.Item.(*openresponses.FunctionCall); ok && call.CallID != "" {
 				names[call.CallID] = call.Name
 			}
 		}
 	}
-	for i := range out {
-		out[i].Tool = names[out[i].CallID]
+	return names
+}
+
+// OpenOffPath returns the call-scoped background work, tasks and any
+// other [agenttool.Background] kind but a source, whose latest record in
+// the whole session, in file order, is a started one, and whose call is
+// not on the session's path: work started on a branch the person has
+// since left, which ran until the process stopped. [OpenTasks] does not
+// list it, since a task is resumed with its call, which only the path
+// answers; a host's resume sweep ends it as lost instead, writing the
+// ended record beside its call. Each is listed once, by call, kind and
+// ID, in the order of its first started record, with its latest started
+// record and its call's tool name, as the session's function_call item
+// names it. A call is on the path when its items, or a record other
+// than an ended Background one, on the path name it: the sweep's ended
+// records, filed at the leaf, do not put a call there.
+// opts are as [OpenTasks] takes them.
+//
+// Experimental: part of agenttool RFC 0002 (tasks and events), which is
+// a draft; it may change in any release.
+func OpenOffPath(s *agentsession.Session, opts ...ReadOption) ([]OpenTask, error) {
+	entries := s.Entries()
+	onPath := map[string]bool{}
+	if s.Leaf() != "" {
+		for _, e := range s.Path(s.Leaf()) {
+			// A call is on the path by its items and the records its
+			// work wrote there, not by an ended record the sweep filed at
+			// the leaf naming it.
+			switch e := e.(type) {
+			case *agentsession.CustomEntry:
+				if e.CallID == "" {
+					continue
+				}
+				if e.NS == agenttool.BackgroundNS {
+					var b agenttool.Background
+					if json.Unmarshal(e.Data, &b) == nil && b.Phase == agenttool.BackgroundEnded {
+						continue
+					}
+				}
+				onPath[e.CallID] = true
+			case *agentsession.ItemEntry:
+				if call, ok := e.Item.(*openresponses.FunctionCall); ok && call.CallID != "" {
+					onPath[call.CallID] = true
+				}
+				if out, ok := e.Item.(*openresponses.FunctionCallOutput); ok && out.CallID != "" {
+					onPath[out.CallID] = true
+				}
+			}
+		}
+	}
+	type key struct{ call, kind, id string }
+	var order []key
+	last := map[key]agenttool.Background{}
+	for _, e := range entries {
+		c, ok := e.(*agentsession.CustomEntry)
+		if !ok || c.NS != agenttool.BackgroundNS || c.CallID == "" || onPath[c.CallID] {
+			continue
+		}
+		var b agenttool.Background
+		if json.Unmarshal(c.Data, &b) != nil || b.Kind == agenttool.BackgroundKindSource {
+			continue
+		}
+		k := key{c.CallID, b.Kind, b.ID}
+		if _, seen := last[k]; !seen {
+			if b.Phase != agenttool.BackgroundStarted {
+				continue
+			}
+			order = append(order, k)
+		}
+		if b.Phase == agenttool.BackgroundStarted {
+			last[k] = b
+		} else if b.Phase == agenttool.BackgroundEnded {
+			b0 := last[k]
+			b0.Phase = agenttool.BackgroundEnded
+			last[k] = b0
+		}
+	}
+	names := callNames(entries)
+	var out []OpenTask
+	for _, k := range order {
+		if b := last[k]; b.Phase == agenttool.BackgroundStarted {
+			out = append(out, OpenTask{CallID: k.call, Tool: names[k.call], Started: b})
+		}
 	}
 	return out, nil
 }
@@ -142,6 +250,108 @@ func taskRecord(e agentsession.Entry) (*agentsession.CustomEntry, agenttool.Back
 	return c, b, true
 }
 
+// OpenSource is a watched source the session started and no later record
+// of it ends: its ID, what it is, who allowed its events to start runs,
+// and its latest started [agenttool.Background] record.
+//
+// Experimental: part of agenttool RFC 0002 (tasks and events), which is
+// a draft; it may change in any release.
+type OpenSource struct {
+	ID      string
+	Source  string
+	Consent string
+	Started agenttool.Background
+}
+
+// OpenSources returns the watched sources whose latest record in the
+// whole session, in file order, is a started one, in the order of each
+// one's first started record, so a host resuming the session can watch
+// each again under the same ID ([agentturn.Agent.Watch]), or end it
+// ([EndLostSources]). It reads every entry, not the path alone: a
+// source is the session's, not a branch's, and one started on a branch
+// the person has since left is still open, its watch having run until
+// the process stopped (agenttool RFC 0002, A source's records). A
+// source's records are [agenttool.Background] custom entries of kind
+// [agenttool.BackgroundKindSource] the session wrote itself, naming no
+// call; one naming a call is not a source's. opts are as [OpenTasks]
+// takes them.
+//
+// [OpenTasks] takes its calls from the path alone: a task is resumed with its call,
+// which only the path answers.
+//
+// Experimental: part of agenttool RFC 0002 (tasks and events), which is
+// a draft; it may change in any release.
+func OpenSources(s *agentsession.Session, opts ...ReadOption) ([]OpenSource, error) {
+	var order []string
+	last := map[string]agenttool.Background{}
+	for _, e := range s.Entries() {
+		b, ok := sourceRecord(e)
+		if !ok {
+			continue
+		}
+		if _, seen := last[b.ID]; !seen {
+			order = append(order, b.ID)
+		}
+		last[b.ID] = b
+	}
+	var out []OpenSource
+	for _, id := range order {
+		if b := last[id]; b.Phase == agenttool.BackgroundStarted {
+			out = append(out, OpenSource{ID: id, Source: b.Source, Consent: b.Consent, Started: b})
+		}
+	}
+	return out, nil
+}
+
+// lostSourceReason is the reason [EndLostSources] ends a source with.
+const lostSourceReason = "lost: the session restarted"
+
+// EndLostSources ends every watched source [OpenSources] finds open in
+// s, writing for each the ended record agenttool.SourceEnd writes with
+// the reason "lost: the session restarted", through rec, the session's
+// own recorder ([Recorder.RecordFunc]), on ctx with no call on it, so
+// each record is the session's. It returns the sources it ended, in
+// [OpenSources]' order, and stops at the first record that fails to
+// write, returning those it ended before it. A nil rec ends none.
+//
+// A host runs it once on resume, before any [agentturn.Agent.Watch]: a
+// source the process watched until it stopped is no longer watched, and
+// one the host watches again writes a new started record after the
+// ended one (agenttool RFC 0002, A source's records). opts are as
+// [OpenSources] takes them.
+//
+// Experimental: part of agenttool RFC 0002 (tasks and events), which is
+// a draft; it may change in any release.
+func EndLostSources(ctx context.Context, s *agentsession.Session, rec agenttool.RecordFunc, opts ...ReadOption) ([]OpenSource, error) {
+	open, err := OpenSources(s, opts...)
+	if err != nil || len(open) == 0 || rec == nil {
+		return nil, err
+	}
+	ctx = agenttool.ContextWithRecorder(agenttool.WithCall(ctx, agenttool.Call{}), rec)
+	for i, o := range open {
+		if err := agenttool.SourceEnd(ctx, o.ID, lostSourceReason); err != nil {
+			return open[:i], fmt.Errorf("session: ending source %q: %w", o.ID, err)
+		}
+	}
+	return open, nil
+}
+
+// sourceRecord reads e as a watched source's [agenttool.Background]
+// record: a custom entry in its namespace that names no call and
+// decodes to a record of kind [agenttool.BackgroundKindSource] with an
+// ID.
+func sourceRecord(e agentsession.Entry) (agenttool.Background, bool) {
+	c, ok := e.(*agentsession.CustomEntry)
+	if !ok || c.NS != agenttool.BackgroundNS || c.CallID != "" {
+		return agenttool.Background{}, false
+	}
+	var b agenttool.Background
+	if json.Unmarshal(c.Data, &b) != nil || b.Kind != agenttool.BackgroundKindSource || b.ID == "" {
+		return agenttool.Background{}, false
+	}
+	return b, true
+}
+
 // startedTaskReason is the reason of the answer [ReplayAnswers] gives a
 // call that may have run and started a task, with the task's ID after
 // it.
@@ -154,4 +364,43 @@ const startedTaskReason = "not run again: started as task "
 func startedTaskAnswer(callID string, b agenttool.Background) agentturn.Answer {
 	text := fmt.Sprintf("[task %s was started before the session stopped; its result follows as a message]", b.ID)
 	return agentturn.Output(openresponses.NewFunctionCallOutput(callID, text)).WithReason(startedTaskReason + b.ID)
+}
+
+// SeenSourceEvents returns the ids of the last n events of the watched
+// source sourceID the session holds, oldest first: the Ref of each item
+// entry, and of each queued entry (an event handed over and not yet
+// taken, which a resume hands back), whose trigger is of kind
+// [agentturn.TriggerSourceEvent] and names sourceID as its source_id,
+// read over the whole session, each once. A host resuming a session
+// passes them as [agentturn.WatchedSource.Seen], so an event the source
+// replays from a cursor older than it is not handed over twice. n of 0
+// or less returns them all.
+//
+// Experimental: part of agenttool RFC 0002 (tasks and events), which is
+// a draft; it may change in any release.
+func SeenSourceEvents(s *agentsession.Session, sourceID string, n int) []string {
+	var ids []string
+	seen := map[string]bool{}
+	for _, e := range s.Entries() {
+		var t *agentsession.Trigger
+		switch e := e.(type) {
+		case *agentsession.ItemEntry:
+			t = e.Source
+		case *agentsession.QueuedEntry:
+			t = e.Trigger
+		}
+		if t == nil || t.Kind != agentturn.TriggerSourceEvent || t.Ref == "" || seen[t.Ref] {
+			continue
+		}
+		var id string
+		if json.Unmarshal(t.Unknown["source_id"], &id) != nil || id != sourceID {
+			continue
+		}
+		seen[t.Ref] = true
+		ids = append(ids, t.Ref)
+	}
+	if n > 0 && len(ids) > n {
+		ids = ids[len(ids)-n:]
+	}
+	return ids
 }
