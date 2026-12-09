@@ -574,3 +574,51 @@ func TestResumeTaskConsent(t *testing.T) {
 		})
 	}
 }
+
+// noRecord is a recorder that keeps nothing, so a call may have
+// consent.
+func noRecord(context.Context, *agenttool.Record) error { return nil }
+
+func TestCallInboxStartsNoRun(t *testing.T) {
+	a := New(Config{
+		Model:        &taskModel{calls: []string{"ping"}},
+		Tools:        []agenttool.Tool{pingTool("e1")},
+		Events:       true,
+		Consent:      func(context.Context, string) string { return agenttool.ConsentPerson },
+		ToolRecorder: noRecord,
+	})
+	w := watchRuns(t, a)
+	end, err := a.Prompt(context.Background(), openresponses.UserText("go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	if got := eventTexts(end.Items); len(got) != 1 {
+		t.Fatalf("event messages = %q, want e1's", got)
+	}
+	// The run's end kicks no run for the call's own events.
+	w.noRun(t)
+
+	// A call's own inbox, consented, emitting with no run going: its
+	// event waits for the next run and is never kicked.
+	b := a.openProducer(toolOrigin("ping", "call_x", ""), agenttool.ConsentPerson, nil)
+	defer a.endProducer(b)
+	if err := b.sink().Emit(context.Background(), occurrence("e9")); err != nil {
+		t.Fatal(err)
+	}
+	w.noRun(t)
+	a.mu.Lock()
+	kick := a.inbox.kickable(a)
+	a.mu.Unlock()
+	if kick {
+		t.Error("a call's own event is kickable")
+	}
+	end, err = a.Prompt(context.Background(), openresponses.UserText("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	if got := eventTexts(end.Items); len(got) != 1 || !strings.Contains(got[0], "id e9") {
+		t.Fatalf("event messages = %q, want e9's in the next run", got)
+	}
+}

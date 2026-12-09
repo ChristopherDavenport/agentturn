@@ -11,9 +11,10 @@ package agentturn
 // framed as untrusted data ([Config.FrameEvent]) and queued as a
 // follow-up, never a steer: a run in flight takes it when it would
 // otherwise end, and with no run going it waits for the next run, which
-// takes it at its first drain, before its first model call. A producer
-// whose consent is not empty starts that run itself; any other waits
-// for a run something else starts. The loop guard holds an event whose
+// takes it at its first drain, before its first model call. A task or
+// a watched source whose consent is not empty starts that run itself;
+// any other producer, a call's own inbox whatever its call's consent
+// included, waits for a run something else starts. The loop guard holds an event whose
 // cause is a call the agent made while it handled an event of the same
 // producer, until a run something else starts.
 //
@@ -388,6 +389,14 @@ type eventMark struct {
 	aborts int
 }
 
+// mayStart says p's events may start a run: p is a task's or a watched
+// source's, whose consent a started record carries, and has consent. A
+// call's own inbox never starts one, whatever the call's consent: its
+// events join the run in flight or wait for the next.
+func (p *producer) mayStart() bool {
+	return p.consent != "" && (p.origin.TaskID != "" || p.origin.SourceID != "")
+}
+
 // openProducer returns a new producer bound to o, with consent, refusing
 // every event with refuse when it is set.
 func (a *Agent) openProducer(o EventOrigin, consent string, refuse error) *producer {
@@ -524,7 +533,7 @@ func (a *Agent) emitEvent(p *producer, ev agenttool.EventOccurrence) error {
 		a.mu.Unlock()
 		return nil
 	}
-	after := a.handOver(p, item, de.Trigger, true, p.consent != "")
+	after := a.handOver(p, item, de.Trigger, true, p.mayStart())
 	a.mu.Unlock()
 	after()
 	return nil
@@ -700,7 +709,8 @@ func (a *Agent) startForEvents(trig Trigger) (func() (*RunEnd, error), bool) {
 	return run, true
 }
 
-// kickable reports whether a consented producer's event waits in the
+// kickable reports whether the event of a producer that may start a
+// run ([producer.mayStart]), a consented task or source, waits in the
 // follow-up queue with no run to take it, handed over since the last
 // abort; a.mu held.
 func (h *eventHub) kickable(a *Agent) bool {
@@ -722,7 +732,8 @@ func (h *eventHub) kickTrigger(a *Agent) (Trigger, bool) {
 	return Trigger{}, false
 }
 
-// kickEvents starts the run that takes a consented producer's events
+// kickEvents starts the run that takes a consented task's or source's
+// events
 // left queued with no run to take them, waiting out a hold.
 func (a *Agent) kickEvents() {
 	for {
