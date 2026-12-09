@@ -82,6 +82,10 @@ versions may break the API.
   events wait as follow-ups. A run an event starts carries the values of
   its producer's context: `Watch`'s for a source, the call's for a
   task's work, never the last run's.
+- Dependencies: every module requires agenttool v0.0.36, up from
+  v0.0.35, for consent in the record (`Background.Consent`,
+  `ValidConsent`), watched sources' records (`SourceStart`, `SourceEnd`)
+  and `EventPositioner`.
 
 ## v0.0.47 - 2026-12-07
 
