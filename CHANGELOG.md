@@ -33,11 +33,20 @@ versions may break the API.
 - Added (experimental): watched sources. `Agent.Watch(ctx,
   WatchedSource)` runs an `agenttool.EventSource` through the same
   inbox, writes its `agenttool.SourceStart` record before its first
-  event, keeps its cursor (`CursorStore`, `MemoryCursors`), restarts it
-  with backoff from that cursor, and delivers its events under
-  `TriggerSourceEvent` with the source's `source_id`. `Agent.Unwatch`
-  ends one (`stopped`) and `Agent.CloseEvents` all (`session closed`);
-  `CloseTasks` closes the events too.
+  event (refusing the watch with the write's error), keeps its cursor
+  (`CursorStore`, `MemoryCursors`), restarts it with backoff from that
+  cursor, and delivers its events under `TriggerSourceEvent` with the
+  source's `source_id`. An event's cursor is saved once a run takes the
+  event, not on hand-over, so an event no run took is delivered again
+  by a restarted watch; a gap's is saved at once. The ended record's
+  reason is `stopped` (`Agent.Unwatch`), `session closed`
+  (`Agent.CloseEvents`, which `CloseTasks` calls), `ended` (the
+  source's `Watch` returned nil), or `failed: <error>` once
+  `WatchedSource.MaxFailures` (default 8) attempts in a row fail with
+  no event taken. `Unwatch` and `CloseEvents` return the ended records'
+  write errors (joined); `Config.OnWatchError(id, err)` gets those of a
+  watch that ended on its own, and a cursor's failed save.
+  `Agent.Watched()` lists the open watches (`WatchedInfo`), by ID.
 - Added (experimental): session `OpenSources` lists the watched sources
   a path left open, so a host resuming a session ends them as lost and
   watches its configured sources again.
