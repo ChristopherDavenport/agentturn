@@ -15,8 +15,13 @@ import (
 const (
 	sourceStopped = "stopped"
 	sourceClosed  = "session closed"
-	sourceEnded   = "the source ended"
+	sourceEnded   = "ended"
+	// sourceFailed prefixes the error a watch gave up on.
+	sourceFailed = "failed: "
 )
+
+// defaultMaxFailures is [WatchedSource.MaxFailures]'s default.
+const defaultMaxFailures = 8
 
 // The backoff between a watch's failed attempts: from watchBackoff,
 // doubling, to watchBackoffMax.
@@ -58,6 +63,10 @@ type WatchedSource struct {
 	// Cursors keeps the last cursor taken, so a restarted watch resumes
 	// after it. nil keeps them in memory for the agent's life.
 	Cursors CursorStore
+	// MaxFailures bounds the watch's consecutive failed attempts, with
+	// no event taken between them: past it the watch ends as "failed:
+	// <the last error>". 0 is a default of 8.
+	MaxFailures int
 }
 
 // CursorStore keeps a watched source's last cursor taken, by the
@@ -110,9 +119,19 @@ type watch struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	sleep  func(context.Context, time.Duration) error
+	// source and consent are what the started record says.
+	source, consent string
+	maxFailures     int
 
-	// reason is the ended record's; a.mu guards it.
+	// The rest to endErr is guarded by a.mu.
+	// reason is the ended record's.
 	reason string
+	// waiters counts the Unwatch and CloseEvents calls waiting for the
+	// watch to end, which its ended record's error is returned to.
+	waiters int
+	// ended says the ended record has been written, with endErr.
+	ended  bool
+	endErr error
 	// full says an attempt ended on the bound; took that it took an
 	// event.
 	full, took atomic.Bool
@@ -140,8 +159,17 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // of the source's events. A gap the source reports is said in the next
 // delivery. A watch that fails is restarted, from the cursor saved,
 // after a backoff from a second doubling to a minute; it is the same
-// watch, with no new started record. A source that ends on its own ends
-// the watch.
+// watch, with no new started record, until [WatchedSource.MaxFailures]
+// attempts in a row fail with no event taken, when it ends as "failed:
+// <the last error>". A source whose Watch returns nil, saying it has no
+// more, ends the watch as "ended". A watch's cursor is saved once a run
+// takes its event, not when the event is handed over, so an event no
+// run took is delivered again by a restarted watch; a gap's is saved at
+// once. A cursor that fails to save, and the ended record of a watch
+// that ends on its own failing to write, go to [Config.OnWatchError].
+//
+// Watch returns the error of writing the started record, and the watch
+// is not taken.
 //
 // ctx's values reach the watch and its records, its end does not. Watch
 // refuses an empty ID, a nil Src, an invalid Consent, an ID already
@@ -172,7 +200,11 @@ func (a *Agent) Watch(ctx context.Context, s WatchedSource) error {
 		consent = ""
 	}
 	wctx, cancel := context.WithCancel(base)
-	w := &watch{id: s.ID, src: s.Src, cursors: s.Cursors, rec: rec, cancel: cancel, done: make(chan struct{})}
+	w := &watch{id: s.ID, src: s.Src, cursors: s.Cursors, rec: rec, cancel: cancel, done: make(chan struct{}),
+		source: s.Source, consent: consent, maxFailures: s.MaxFailures}
+	if w.maxFailures <= 0 {
+		w.maxFailures = defaultMaxFailures
+	}
 
 	a.mu.Lock()
 	h := a.hub()
@@ -216,6 +248,7 @@ func (a *Agent) Watch(ctx context.Context, s WatchedSource) error {
 func (a *Agent) runWatch(ctx context.Context, w *watch) {
 	defer close(w.done)
 	backoff := watchBackoff
+	failures := 0
 	for ctx.Err() == nil {
 		w.full.Store(false)
 		w.took.Store(false)
@@ -228,6 +261,7 @@ func (a *Agent) runWatch(ctx context.Context, w *watch) {
 		}
 		if w.took.Load() {
 			backoff = watchBackoff
+			failures = 0
 		}
 		if w.full.Load() {
 			if !a.waitRoom(ctx, w.p) {
@@ -239,6 +273,14 @@ func (a *Agent) runWatch(ctx context.Context, w *watch) {
 			a.mu.Lock()
 			if w.reason == "" {
 				w.reason = sourceEnded
+			}
+			a.mu.Unlock()
+			break
+		}
+		if failures++; failures >= w.maxFailures {
+			a.mu.Lock()
+			if w.reason == "" {
+				w.reason = sourceFailed + err.Error()
 			}
 			a.mu.Unlock()
 			break
@@ -261,7 +303,33 @@ func (a *Agent) runWatch(ctx context.Context, w *watch) {
 	a.mu.Unlock()
 	a.endProducer(w.p)
 	w.cancel()
-	_ = agenttool.SourceEnd(w.rec, w.id, reason)
+	err := agenttool.SourceEnd(w.rec, w.id, reason)
+	a.mu.Lock()
+	w.ended, w.endErr = true, err
+	report := err != nil && w.waiters == 0
+	hook := a.cfg.OnWatchError
+	a.mu.Unlock()
+	if report && hook != nil {
+		hook(w.id, err)
+	}
+}
+
+// waitEnded waits for w, which the caller counted in w.waiters, to end,
+// returning its ended record's error, or for ctx, when the error, if
+// any comes, goes to [Config.OnWatchError].
+func (a *Agent) waitEnded(ctx context.Context, w *watch) error {
+	select {
+	case <-w.done:
+		return w.endErr
+	case <-ctx.Done():
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	w.waiters--
+	if w.ended {
+		return w.endErr
+	}
+	return ctx.Err()
 }
 
 // waitRoom waits until p has room for an event, or ctx ends, which it
@@ -320,7 +388,8 @@ func (s watchSink) Gap(ctx context.Context, cursor string) error {
 }
 
 // Unwatch stops watching the source id, writing its ended record with
-// the reason "stopped", and waits for its watch to end or for ctx.
+// the reason "stopped", and waits for its watch to end or for ctx. It
+// returns the error of writing the ended record.
 //
 // Experimental: agenttool RFC 0002.
 func (a *Agent) Unwatch(ctx context.Context, id string) error {
@@ -336,21 +405,18 @@ func (a *Agent) Unwatch(ctx context.Context, id string) error {
 	if w.reason == "" {
 		w.reason = sourceStopped
 	}
+	w.waiters++
 	a.mu.Unlock()
 	w.cancel()
-	select {
-	case <-w.done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return a.waitEnded(ctx, w)
 }
 
 // CloseEvents closes the agent's events: it stops every watched source,
 // writing each one's ended record with the reason "session closed",
 // ends every inbox, so an event emitted after it is refused with
 // [ErrEventsClosed], and refuses a later [Agent.Watch]. It waits for
-// the watches to end, or for ctx. [Agent.CloseTasks] calls it.
+// the watches to end, or for ctx, and returns the errors of writing
+// their ended records, joined. [Agent.CloseTasks] calls it.
 //
 // Experimental: agenttool RFC 0002.
 func (a *Agent) CloseEvents(ctx context.Context) error {
@@ -365,6 +431,7 @@ func (a *Agent) CloseEvents(ctx context.Context) error {
 		if w.reason == "" {
 			w.reason = sourceClosed
 		}
+		w.waiters++
 		ws = append(ws, w)
 	}
 	for p := range h.producers {
@@ -375,12 +442,9 @@ func (a *Agent) CloseEvents(ctx context.Context) error {
 	for _, w := range ws {
 		w.cancel()
 	}
+	var errs []error
 	for _, w := range ws {
-		select {
-		case <-w.done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		errs = append(errs, a.waitEnded(ctx, w))
 	}
-	return nil
+	return errors.Join(errs...)
 }

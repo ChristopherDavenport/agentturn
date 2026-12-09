@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -621,4 +622,116 @@ func TestCallInboxStartsNoRun(t *testing.T) {
 	if got := eventTexts(end.Items); len(got) != 1 || !strings.Contains(got[0], "id e9") {
 		t.Fatalf("event messages = %q, want e9's in the next run", got)
 	}
+}
+
+// sourceFunc is an event source as a function.
+type sourceFunc func(ctx context.Context, from string, sink agenttool.EventSink) error
+
+func (f sourceFunc) Watch(ctx context.Context, from string, sink agenttool.EventSink) error {
+	return f(ctx, from, sink)
+}
+
+// eventually waits for ok, failing the test after five seconds.
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestWatchedSourceEndedReason(t *testing.T) {
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{}, ToolRecorder: log.record})
+	src := sourceFunc(func(context.Context, string, agenttool.EventSink) error { return nil })
+	if err := a.Watch(context.Background(), WatchedSource{ID: "s", Src: src}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the ended record", func() bool { return log.has("ended source s ended") })
+	if err := a.Unwatch(context.Background(), "s"); err == nil {
+		t.Error("Unwatch of an ended watch was taken")
+	}
+}
+
+func TestWatchedSourceFailsAfterMaxFailures(t *testing.T) {
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{}, ToolRecorder: log.record})
+	a.mu.Lock()
+	a.hub().sleep = func(context.Context, time.Duration) error { return nil }
+	a.mu.Unlock()
+	var attempts atomic.Int32
+	src := sourceFunc(func(context.Context, string, agenttool.EventSink) error {
+		attempts.Add(1)
+		return errors.New("refused")
+	})
+	if err := a.Watch(context.Background(), WatchedSource{ID: "s", Src: src, MaxFailures: 3}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the ended record", func() bool { return log.has("ended source s failed: refused") })
+	if n := attempts.Load(); n != 3 {
+		t.Errorf("attempts = %d, want 3", n)
+	}
+	want := []string{"started source s", "ended source s failed: refused"}
+	if got := log.list(); !slices.Equal(got, want) {
+		t.Errorf("records = %q, want %q", got, want)
+	}
+}
+
+// failingRecorder fails to write the source records of the phases in
+// fail, and logs the others.
+func failingRecorder(log *backgroundLog, fail ...string) agenttool.RecordFunc {
+	return func(ctx context.Context, rec *agenttool.Record) error {
+		var b agenttool.Background
+		if rec.NS == agenttool.BackgroundNS && json.Unmarshal(rec.Data, &b) == nil && slices.Contains(fail, b.Phase) {
+			return errors.New("disk full: " + b.Phase)
+		}
+		return log.record(ctx, rec)
+	}
+}
+
+func TestWatchedSourceRecordErrors(t *testing.T) {
+	t.Run("started", func(t *testing.T) {
+		log := &backgroundLog{}
+		a := New(Config{Model: &taskModel{}, ToolRecorder: failingRecorder(log, agenttool.BackgroundStarted)})
+		err := a.Watch(context.Background(), WatchedSource{ID: "s", Src: newFakeSource()})
+		if err == nil || !strings.Contains(err.Error(), "disk full: started") {
+			t.Fatalf("Watch = %v, want the started record's error", err)
+		}
+		if err := a.Unwatch(context.Background(), "s"); err == nil {
+			t.Error("the refused watch is watched")
+		}
+	})
+	t.Run("ended by Unwatch and CloseEvents", func(t *testing.T) {
+		log := &backgroundLog{}
+		a := New(Config{Model: &taskModel{}, ToolRecorder: failingRecorder(log, agenttool.BackgroundEnded),
+			OnWatchError: func(id string, err error) { t.Errorf("OnWatchError(%s, %v) for a returned error", id, err) }})
+		for _, id := range []string{"s1", "s2", "s3"} {
+			if err := a.Watch(context.Background(), WatchedSource{ID: id, Src: newFakeSource()}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := a.Unwatch(context.Background(), "s1"); err == nil || !strings.Contains(err.Error(), "disk full: ended") {
+			t.Errorf("Unwatch = %v, want the ended record's error", err)
+		}
+		err := a.CloseEvents(context.Background())
+		if err == nil || strings.Count(err.Error(), "disk full: ended") != 2 {
+			t.Errorf("CloseEvents = %v, want both ended records' errors", err)
+		}
+	})
+	t.Run("self-ended", func(t *testing.T) {
+		log := &backgroundLog{}
+		got := make(chan string, 1)
+		a := New(Config{Model: &taskModel{}, ToolRecorder: failingRecorder(log, agenttool.BackgroundEnded),
+			OnWatchError: func(id string, err error) { got <- id + ": " + err.Error() }})
+		src := sourceFunc(func(context.Context, string, agenttool.EventSink) error { return nil })
+		if err := a.Watch(context.Background(), WatchedSource{ID: "s", Src: src}); err != nil {
+			t.Fatal(err)
+		}
+		if g := next(t, got, "the watch error"); g != "s: disk full: ended" {
+			t.Errorf("OnWatchError got %q", g)
+		}
+	})
 }

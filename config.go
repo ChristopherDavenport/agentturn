@@ -322,6 +322,14 @@ type Config struct {
 	// recorder already on the run's context in place and installs
 	// nothing else, so under nil a tool's WriteRecord is a no-op.
 	ToolRecorder agenttool.RecordFunc
+	// OnWatchError, when set, is given an error of a watched source
+	// ([Agent.Watch]) that no call returns: the ended record of a watch
+	// that ended on its own, or whose Unwatch or CloseEvents stopped
+	// waiting, failing to write, and a cursor failing to save. id is the
+	// source's.
+	//
+	// Experimental: agenttool RFC 0002.
+	OnWatchError func(id string, err error)
 	// ToolElicitor, when set, is installed on the context of every tool
 	// call with agenttool.ContextWithElicitor, so a question a tool asks
 	// the user mid-call, an MCP server's elicitation through mcpclient
