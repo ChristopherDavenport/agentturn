@@ -8,6 +8,8 @@ import (
 
 	"github.com/ChristopherDavenport/agentsession"
 	"github.com/ChristopherDavenport/agenttool"
+	"github.com/ChristopherDavenport/agentturn"
+	"github.com/ChristopherDavenport/openresponses"
 )
 
 // TestOpenSources pins which watched sources a path leaves open: those
@@ -206,5 +208,74 @@ func TestEndLostSources(t *testing.T) {
 	}
 	if open, err := OpenSources(s); err != nil || len(open) != 0 {
 		t.Errorf("OpenSources after = %+v, %v; want none", open, err)
+	}
+}
+
+// oneEvent is a source that emits one event, then waits for its context.
+type oneEvent struct{}
+
+func (oneEvent) Watch(ctx context.Context, _ string, sink agenttool.EventSink) error {
+	if err := sink.Emit(ctx, agenttool.EventOccurrence{ID: "e1", Name: "ping", Data: json.RawMessage(`{}`)}); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestASourceStartedDuringARunIsOnThePathBeforeItsEvent: a source the
+// host watches while a run is going writes its started record at the
+// store's leaf, so it is on the path, and before the input its first
+// event arrives as (agenttool RFC 0002, A source's records, step 1).
+func TestASourceStartedDuringARunIsOnThePathBeforeItsEvent(t *testing.T) {
+	ctx := context.Background()
+	store := agentsession.NewMemoryStore()
+	rec, s, err := Start(ctx, store, agentsession.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	tool := agenttool.New("wait", "", func(ctx context.Context, _ echoArgs) (string, error) {
+		started <- struct{}{}
+		<-release
+		return "ok", nil
+	})
+	a := agentturn.New(agentturn.Config{Model: allCalls{}, Tools: []agenttool.Tool{tool}, MaxTurns: 6, Events: true, ToolRecorder: rec.RecordFunc()})
+	defer rec.Attach(a)()
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Prompt(ctx, openresponses.UserText("go"))
+		done <- err
+	}()
+	<-started
+	if err := a.Watch(ctx, agentturn.WatchedSource{ID: "s1", Source: "one event", Consent: agenttool.ConsentConfig, Src: oneEvent{}}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// The event joins the run as a follow-up; wait for no run to go.
+	if err := a.WaitForIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.CloseEvents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, s, err = Resume(ctx, store, s.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	startAt, eventAt := -1, -1
+	for i, e := range s.Path(s.Leaf()) {
+		if b, ok := sourceRecord(e); ok && b.Phase == agenttool.BackgroundStarted && startAt < 0 {
+			startAt = i
+		}
+		if ie, ok := e.(*agentsession.ItemEntry); ok && ie.Source != nil && ie.Source.Kind == agentturn.TriggerSourceEvent && eventAt < 0 {
+			eventAt = i
+		}
+	}
+	if startAt < 0 || eventAt < 0 || startAt > eventAt {
+		t.Errorf("started record at %d, first event's input at %d; want both on the path, the record first", startAt, eventAt)
 	}
 }
