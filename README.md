@@ -504,6 +504,24 @@ leaves a call out, and `ForkChildBefore` forks there given the call's
 ID. `OwnPath` is what the child itself wrote and `PrefixPath` what it
 inherited.
 
+A tool whose every call should be such a fork takes `agent.WithFork`
+with `Recorder.ForkCall` as its hook. The child is anchored at
+`EntryBeforeResponse` of the call, the entry before the response that
+made it, so it opens with what the model had seen, holds nothing of
+that response, and takes its task as a first prompt; parallel calls of
+one response share a base. Its session is linked by the call, and each
+attempt of a call is a session of its own
+(`agentsession.SubsessionAttemptID`), while a call run again under its
+dispatch's key goes on in the session it was in.
+
+```go
+fork := agent.New(cfg,
+	agent.WithObserver(rec.Observe),
+	agent.WithRunContext(rec.ChildContext),
+	agent.WithRecord(rec.ChildRecord),
+	agent.WithFork(rec.ForkCall))
+```
+
 ```go
 ctx, err := rec.ForkChild(ctx, agentsession.NewSpawnID(), at)
 if err != nil {

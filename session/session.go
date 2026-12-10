@@ -1041,6 +1041,12 @@ type Recorder struct {
 	// written, so a record naming one by [SessionIDFromContext] after
 	// its run ended is filed there rather than at the root.
 	childIDs map[string]bool
+	// attempts is the child session of a call that is not the call's
+	// own, agentsession.SubsessionID: the attempt [Recorder.ForkCall]
+	// made last for it, or the one [Recorder.ChildRecord] read from its
+	// link, by the session holding the call and the call's ID. A run of
+	// the call's child is filed in it ([Recorder.callChild]).
+	attempts map[[2]string]string
 	// compactOpts seeds a compact transform with the path the recorder
 	// was seeded from, as [CompactOptions] does for the session: set
 	// wherever the root writer is seeded, nil on a fresh session.
@@ -4773,7 +4779,7 @@ func (r *Recorder) ChildContext(ctx context.Context, callID string) context.Cont
 	if p, ok := r.runs[agentturn.RunIDFromContext(ctx)]; ok {
 		parent = p
 	}
-	id := agentsession.SubsessionID(parent.id, callID)
+	id := r.callChild(parent.id, callID)
 	r.mu.Unlock()
 	ctx = ContextWithSessionID(ctx, id)
 	if s, err := r.store.Open(context.WithoutCancel(ctx), id); err == nil {
@@ -4883,6 +4889,9 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 	}
 	r.mu.Lock()
 	r.addChild(cs.ID())
+	// The run that goes on is filed in the session the link names,
+	// which for a call's second attempt is not the call's own.
+	r.setCallChild(parentID, call.ID, cs.ID())
 	r.mu.Unlock()
 	if cs.Leaf() == "" {
 		return nil, nil
@@ -4891,6 +4900,10 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 	if err != nil {
 		return nil, fmt.Errorf("session: runs of %s: %w", childID, err)
 	}
+	// A fork's path opens with its parent's, whose runs are not the
+	// child's: one cut off before its first run has none to continue,
+	// and the call run again starts it ([Recorder.ForkCall]).
+	runs = slices.DeleteFunc(runs, func(run *agentsession.Run) bool { return cs.Prefix(run.Start.ID) })
 	if len(runs) == 0 {
 		return nil, nil
 	}
@@ -5801,7 +5814,34 @@ func (r *Recorder) observedChild(ctx context.Context) (*writer, childKey, string
 	if callID == "" {
 		return parent, childKey{}, "", nil
 	}
-	return parent, childKey{call: callID}, agentsession.SubsessionID(parent.id, callID), nil
+	id := r.callChild(parent.id, callID)
+	return parent, childKey{call: callID, id: id}, id, nil
+}
+
+// callChild returns the session of the child of the call callID that
+// the session parent holds: the attempt [Recorder.ForkCall] made last
+// for it or [Recorder.ChildRecord] read from its link, and otherwise
+// the call's own, agentsession.SubsessionID, which is every call's
+// whose child is no fork. The caller holds r.mu.
+func (r *Recorder) callChild(parent, callID string) string {
+	if id := r.attempts[[2]string{parent, callID}]; id != "" {
+		return id
+	}
+	return agentsession.SubsessionID(parent, callID)
+}
+
+// setCallChild records id as the session of the child of the call
+// callID of the session parent, for [Recorder.callChild]. The caller
+// holds r.mu.
+func (r *Recorder) setCallChild(parent, callID, id string) {
+	if id == agentsession.SubsessionID(parent, callID) {
+		delete(r.attempts, [2]string{parent, callID})
+		return
+	}
+	if r.attempts == nil {
+		r.attempts = map[[2]string]string{}
+	}
+	r.attempts[[2]string{parent, callID}] = id
 }
 
 // runSession returns the session the run runID is written to, or was
@@ -6129,7 +6169,11 @@ func (r *Recorder) newChild(ctx context.Context, parent *writer, by childKey, li
 			h.ID = agentsession.SpawnedSessionID(parent.id, by.spawn)
 		}
 	case by.call != "":
-		h.ID = agentsession.SubsessionID(parent.id, by.call)
+		// The call's own session, or the attempt's the key names.
+		h.ID = by.id
+		if h.ID == "" {
+			h.ID = agentsession.SubsessionID(parent.id, by.call)
+		}
 	}
 	s, err := r.store.Create(ctx, h)
 	if errors.Is(err, agentsession.ErrSessionExists) {
@@ -8528,7 +8572,7 @@ func (r *Recorder) holdsRun(ctx context.Context, w *writer, callID, runID string
 	if runID == "" {
 		return ""
 	}
-	id := agentsession.SubsessionID(w.id, callID)
+	id := r.callChild(w.id, callID)
 	s, err := r.peek(context.WithoutCancel(ctx), id)
 	if err != nil || s.Leaf() == "" {
 		return ""

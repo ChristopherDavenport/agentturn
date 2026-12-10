@@ -5,6 +5,50 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: a call's child as a fork of its caller. `agent.WithFork(fn)`
+  (tools/agent) makes every call's child open with what the hook gives:
+  `fn` is asked once for a call's child, before its run, and returns
+  the options its agent is made with. A fork's first run carries no
+  retry mark, `WithTranscript`'s seed is not given to it, and a child
+  `WithRecord` restores is not forked again. A child that sometimes
+  forks and sometimes starts fresh is two tools.
+- Added (session): `Recorder.ForkCall`, the hook `agent.WithFork` takes
+  for a recorded run. The child's session is a subsession and a fork
+  both: its header names the parent, the call in `spawned_by` and, as
+  its `base`, the entry before the response that made the call, so the
+  child opens with what the parent's model had seen and takes its task
+  as a first prompt, parallel calls of one response share a base, and
+  the child's requests are recorded with hashes that verify. The
+  parent's link, carrying the `call_id` and the base, is written before
+  the child's header. Each attempt of a call is a session of its own,
+  `agentsession.SubsessionAttemptID`'s, the first the store does not
+  hold or holds with no run of its own; a call run again under its
+  dispatch's key is restored by `ChildRecord` into the session it was
+  in, and is no new attempt.
+- Added (session): `EntryBeforeResponse`, the entry the first item of
+  the response that made a call hangs from. `EntryBefore` keeps what
+  the response put out ahead of the call, which leaves that response's
+  earlier calls unanswered on the prefix.
+- Fixed (session): a call's child is filed in the session its link
+  names. `ChildContext`, `Observe` and the call's end derived the
+  child's session from the call alone, so the run of a restored child
+  whose link names another session, a call's second attempt, would
+  have been written into the first attempt's. `ChildRecord` now says
+  which session it read, and a fork cut off before its first run has
+  nothing to continue: its parent's runs, which open its path, are not
+  its own.
+- Dependencies: `session` requires agentsession v0.0.45, which brings
+  format 0.24 (delegated work counted each entry once across sessions,
+  so a fork's prefix is counted where it was written) and
+  `SubsessionAttemptID`. A recorder now raises every file it appends
+  to to 0.24, and a reader of 0.23 refuses those files.
+- Dependencies: `tools/a2a` requires golang.org/x/net v0.64.0, up from
+  v0.60.0, which fixes GO-2026-7052 (excessive CPU use forwarding many
+  trailers), reached through its HTTP/2 writer; golang.org/x/sync,
+  x/sys and x/text move with it.
+
 ## v0.0.48 - 2026-12-08
 
 - Added (experimental, agenttool RFC 0002 draft 0.5): consent decided
