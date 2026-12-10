@@ -44,6 +44,10 @@ versions may break the API.
   so a fork's prefix is counted where it was written) and
   `SubsessionAttemptID`. A recorder now raises every file it appends
   to to 0.24, and a reader of 0.23 refuses those files.
+- Dependencies: `tools/a2a` requires golang.org/x/net v0.64.0, up from
+  v0.60.0, which fixes GO-2026-7052 (excessive CPU use forwarding many
+  trailers), reached through its HTTP/2 writer; golang.org/x/sync,
+  x/sys and x/text move with it.
 
 ## v0.0.48 - 2026-12-08
 
