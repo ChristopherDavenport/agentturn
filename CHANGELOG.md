@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.49 - 2026-12-10
 
 - Added: a call's child as a fork of its caller. `agent.WithFork(fn)`
   (tools/agent) makes every call's child open with what the hook gives:
