@@ -285,6 +285,8 @@ type options struct {
 	askParent bool
 	// load is [WithRecord].
 	load func(ctx context.Context, call agenttool.Call, cfg agentturn.Config) (*Record, error)
+	// fork is [WithFork].
+	fork func(ctx context.Context, call agenttool.Call, cfg agentturn.Config) ([]agentturn.Option, error)
 }
 
 // toolName is the form a provider accepts for a function tool's name.
@@ -632,6 +634,34 @@ func WithRecord(load func(ctx context.Context, call agenttool.Call, cfg agenttur
 	return func(o *options) { o.load = load }
 }
 
+// WithFork makes every call's child a fork of its caller: an agent
+// that opens with what the caller's model had seen when it made the
+// call, and takes the call's prompt as its first input after that.
+// fn is asked once for a call's child, before its run, with the call's
+// context and the configuration it runs under, and returns the options
+// the child's agent is made with, which seed it with the caller's
+// conversation; session.Recorder.ForkCall is that hook for a recorded
+// run, which makes the child's session a fork of the caller's before
+// the response that made the call. An error fails the call before any
+// run.
+//
+// The tool reads no session, so where the fork is anchored and how the
+// child is seeded are the hook's; what the tool changes for a fork is
+// the run. A fork's first run is not marked a retry
+// ([ContextWithRetry]): its session is new with its prefix on it, and
+// the run continues from there. [WithTranscript]'s seed is not given
+// to a fork, which has its opening from the hook. A call run again
+// whose child [WithRecord] restores is not forked again: the child
+// goes on from its record, prefix included. One run again with nothing
+// restored, as a detached call is, is forked afresh, which for
+// session.Recorder.ForkCall is another session at the same anchor.
+//
+// A fork is a tool of its own: a child that should sometimes fork and
+// sometimes start fresh is two tools.
+func WithFork(fn func(ctx context.Context, call agenttool.Call, cfg agentturn.Config) ([]agentturn.Option, error)) Option {
+	return func(o *options) { o.fork = fn }
+}
+
 type configKey struct{}
 type retryKey struct{}
 
@@ -790,8 +820,17 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 		return a.result(restored.End, restored.End.Items)
 	}
 	var seed agentturn.Transcript
-	if a.opts.seed != nil && restored == nil {
+	if a.opts.seed != nil && restored == nil && a.opts.fork == nil {
 		seed = a.opts.seed(parent)
+	}
+	// A fork's opening is the hook's: the caller's conversation up to
+	// the point it forks at. A restored child holds it already.
+	var forkOpts []agentturn.Option
+	forked := a.opts.fork != nil && restored == nil
+	if forked {
+		if forkOpts, err = a.opts.fork(ctx, call, cfg); err != nil {
+			return agenttool.Result{}, fmt.Errorf("agent %q: fork the caller: %w", a.cfg.Name, err)
+		}
 	}
 
 	// The observer sees the values of the call's context but never its
@@ -821,6 +860,7 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 		answers, pending, held = restoredAnswers(restored, asks != nil)
 		opts = append(append(opts, restored.Options...), agentturn.WithPending(pending))
 	}
+	opts = append(opts, forkOpts...)
 	child := agentturn.New(runCfg, opts...)
 	var mu sync.Mutex
 	var soFar []string
@@ -906,8 +946,9 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 	// Execute under one call ID, a cut-off call run again, opens a new
 	// root rather than continue a path this agent never read. The
 	// subscriber above carries the mark to the observer's context. A
-	// child seeded from its record holds that path, and continues it.
-	if restored == nil {
+	// child seeded from its record holds that path, and continues it,
+	// and so does a fork, seeded with the prefix its session opens with.
+	if restored == nil && !forked {
 		ctx = ContextWithRetry(ctx)
 	}
 	if a.opts.runCtx != nil {
