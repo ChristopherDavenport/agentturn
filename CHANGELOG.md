@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.51 - 2026-12-11
 
 - Added (tools/a2a): an agent served in this process, reached as a
   remote one. `WithInProcessHTTP(handler)` is the client factory option
