@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/agentturn"
@@ -560,6 +561,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		run = func(ctx context.Context) (*agentturn.RunEnd, error) { return agent.Resume(ctx, answers...) }
 	}
 	out := e.relay(ctx, runCtx, cancel, reqCtx, q, agent, run, caller, rt)
+	closeTasks(runCtx, agent)
 	e.keepQuarantine(reqCtx.ContextID, quarantined)
 	if err := e.persist(ctx, reqCtx.ContextID, transcript, out); err != nil {
 		return err
@@ -705,7 +707,9 @@ type outcome struct {
 // continues it under each configuration WithHandoff returns, and,
 // under [WithDeliverWhileBusy], while a steer a caller delivered into
 // the task is still queued after a run, as a delivery's own continue
-// would. Under a
+// would. After a run that ended with an answer it waits while the
+// agent's tasks are in motion and follows the runs their late results
+// start (hold). Under a
 // configuration with an OutputGuard a message's artifact is written
 // whole from its item_end, the guard's replacement, so text the guard
 // withheld never enters the task's artifacts. A failed write aborts
@@ -723,8 +727,16 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		}
 		cancel()
 	}
+	ends := &runEnds{wake: make(chan struct{}, 1)}
+	if rt != nil {
+		rt.mu.Lock()
+		rt.wake = ends.wake
+		rt.mu.Unlock()
+	}
 	unsubscribe := agent.Subscribe(func(_ context.Context, ev agentturn.Event) error {
 		switch ev := ev.(type) {
+		case *agentturn.RunEnd:
+			ends.add(ev)
 		case *agentturn.RunStart, *agentturn.TurnStart:
 			out.results = nil
 		case *agentturn.ToolEnd:
@@ -779,6 +791,7 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 			// any event, which fails the task as a run would.
 			end = &agentturn.RunEnd{Reason: agentturn.ReasonError, Err: err}
 		}
+		ends.drop(end)
 		out.end = end
 		out.items = append(out.items, end.Items...)
 		if out.writeErr != nil {
@@ -791,21 +804,11 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 			next, ok = e.handoff(runCtx, end, out.results)
 		}
 		if !ok {
-			// A steer delivered into the task and not yet taken keeps
-			// the task going: the run it starts is the task's.
-			if trigger, more := e.outstanding(rt, end); more {
-				end, err = agent.Continue(agentturn.ContextWithTrigger(runCtx, trigger))
-				continue
+			var more bool
+			if end, err, more = e.settleTask(runCtx, agent, rt, ends, end, &out); !more {
+				return out
 			}
-			if terminated(end) && agent.State().Steering > 0 {
-				// A delivery the terminating stop left queued, for which
-				// the agent started no run (agentturn.ErrTerminated), is
-				// taken by a run of this task: the task's agent goes with
-				// the task (#290).
-				end, err = agent.Continue(runCtx)
-				continue
-			}
-			return out
+			continue
 		}
 		if handoffs == limit {
 			// The caller is told, not answered with the transfer's
@@ -851,6 +854,162 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 			end = nil
 		}
 	}
+}
+
+// settleTask is what relay does after a run of the task's agent that no
+// handoff follows, which ended with end: it reports the end of the next
+// run of the task with more true, or more false when the task is over,
+// with out as it ends.
+//
+// After a run that ended with an answer the task stays working while
+// the tasks its agent's calls handed back are in motion (hold): a late
+// result starts a run of the agent's own, which is this task's as the
+// first was. Then a steer delivered into the task and not yet taken
+// keeps the task going, the run it starts being the task's, and so does
+// a delivery a terminating stop left queued, for which the agent
+// started no run (agentturn.ErrTerminated): the task's agent goes with
+// the task (#290). A late result that starts its run first takes what
+// was queued, so a continue refused because the agent is running goes
+// back to following that run.
+func (e *Executor) settleTask(runCtx context.Context, agent *agentturn.Agent, rt *running, ends *runEnds, end *agentturn.RunEnd, out *outcome) (next *agentturn.RunEnd, err error, more bool) {
+	for {
+		if end.Reason == agentturn.ReasonDone || end.Reason == agentturn.ReasonStopped {
+			late, canceled := e.hold(runCtx, agent, rt, ends)
+			if n := len(late); n > 0 {
+				for _, l := range late[:n-1] {
+					out.items = append(out.items, l.Items...)
+				}
+				return late[n-1], nil, true
+			}
+			if canceled {
+				// Given up with no run going: the task ends as a run
+				// aborted would end it.
+				out.end = &agentturn.RunEnd{Reason: agentturn.ReasonAborted, Err: context.Cause(runCtx)}
+				e.outstanding(rt, nil)
+				return nil, nil, false
+			}
+		}
+		ctx := runCtx
+		trigger, steered := e.outstanding(rt, end)
+		if steered {
+			ctx = agentturn.ContextWithTrigger(runCtx, trigger)
+		} else if !terminated(end) || agent.State().Steering == 0 {
+			return nil, nil, false
+		}
+		next, err = agent.Continue(ctx)
+		if next == nil && errors.Is(err, agentturn.ErrRunning) && runCtx.Err() == nil {
+			if errors.Is(err, agentturn.ErrHeld) {
+				time.Sleep(heldRetry)
+			}
+			continue
+		}
+		return next, err, true
+	}
+}
+
+// heldRetry is how long settleTask waits before continuing an agent
+// again that agentturn's Agent.WhileIdle held.
+const heldRetry = 10 * time.Millisecond
+
+// runEnds keeps the ends of the agent's runs as relay's subscriber sees
+// them, for the runs relay did not start: the ones the agent starts
+// for its tasks' late results.
+type runEnds struct {
+	mu   sync.Mutex
+	ends []*agentturn.RunEnd
+	// wake is sent to, never blocking, at each run's end and at each
+	// steer delivered into the task.
+	wake chan struct{}
+}
+
+func (r *runEnds) add(end *agentturn.RunEnd) {
+	r.mu.Lock()
+	r.ends = append(r.ends, end)
+	r.mu.Unlock()
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+// drop forgets end, a run relay started.
+func (r *runEnds) drop(end *agentturn.RunEnd) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ends = slices.DeleteFunc(r.ends, func(e *agentturn.RunEnd) bool {
+		return e == end || e.RunID != "" && e.RunID == end.RunID
+	})
+}
+
+// take returns the ends kept, in order, and forgets them.
+func (r *runEnds) take() []*agentturn.RunEnd {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ends := r.ends
+	r.ends = nil
+	return ends
+}
+
+// hold keeps a task open, after a run of its agent that ended with an
+// answer, while the tasks the agent's calls handed back are in motion
+// (agenttool RFC 0002, The harness's part, step 7): the executor makes
+// an agent a message and lets go of it when the task ends, so a late
+// result arriving after that would start a run nobody relays, stores or
+// records. It returns the ends of the runs the agent started meanwhile,
+// one per late result that found it idle, with no run in flight; none
+// once the tasks are at rest (agentturn's Agent.WaitForTasks), or once
+// a steer delivered into the task waits to be taken; and canceled when
+// runCtx ended first, a cancel of the task or the host stopping, having
+// aborted a run in flight.
+func (e *Executor) hold(runCtx context.Context, agent *agentturn.Agent, rt *running, ends *runEnds) (late []*agentturn.RunEnd, canceled bool) {
+	for {
+		ctx, stop := context.WithCancel(runCtx)
+		rest := make(chan error, 1)
+		go func() { rest <- agent.WaitForTasks(ctx) }()
+		woken := false
+		select {
+		case <-rest:
+		case <-ends.wake:
+			woken = true
+			stop()
+			<-rest
+		}
+		stop()
+		if runCtx.Err() != nil {
+			// A late result's run is on the run's values without its
+			// cancellation, so only an abort stops it.
+			agent.AbortCause(context.Cause(runCtx))
+			_ = agent.WaitForIdle(context.WithoutCancel(runCtx))
+			return ends.take(), true
+		}
+		if woken && agent.WaitForIdle(runCtx) != nil {
+			continue
+		}
+		if late := ends.take(); len(late) > 0 || !woken {
+			return late, false
+		}
+		if rt != nil {
+			rt.mu.Lock()
+			steered := len(rt.untaken()) > 0
+			rt.mu.Unlock()
+			if steered {
+				return nil, false
+			}
+		}
+	}
+}
+
+// closeTasksWait is how long a task's end waits for its agent's tasks to
+// let go.
+const closeTasksWait = 5 * time.Second
+
+// closeTasks ends what the task's agent still has in motion when the
+// task ends, before the record lets go of the session: the agent goes
+// with the task, and no run of it would take a late result.
+func closeTasks(ctx context.Context, agent *agentturn.Agent) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTasksWait)
+	defer cancel()
+	_, _ = agent.CloseTasks(ctx)
 }
 
 // messageText returns the text and refusal parts of m in order, what
@@ -1121,6 +1280,10 @@ func (e *Executor) startFor(ctx context.Context, t agentturn.Transcript) agenttu
 // tool, one a tool made with agentturn.Invoke, is blocked, since the
 // caller can answer only the calls the model made.
 //
+// The configuration keeps its tasks through an abort
+// (agentturn.Config.KeepTasksOnAbort), whatever cfg says: the executor
+// ends them when the A2A task ends.
+//
 // The caller answers only calls to the tools it owns. A call to one of
 // cfg's own tools that cfg's hook defers is a question for the serving
 // side, and is put to cfg.ToolElicitor with agentturn.Ask, as the loop
@@ -1140,6 +1303,11 @@ func (e *Executor) startFor(ctx context.Context, t agentturn.Transcript) agenttu
 // batch waits on the answer as it would on any hook; the deferral this
 // replaces ended the run.
 func (e *Executor) runConfig(cfg agentturn.Config, caller []*openresponses.FunctionTool) agentturn.Config {
+	// An aborted run is the task's end, and the agent goes with the
+	// task: its tasks are ended when the task is (closeTasks), which
+	// delivers nothing, and not by the abort, which would queue each
+	// one's late result for a next run this agent never has.
+	cfg.KeepTasksOnAbort = true
 	if len(caller) == 0 && cfg.BeforeToolCall == nil {
 		// No caller-owned tool to defer to, and no hook to hold a
 		// call of the agent's own.

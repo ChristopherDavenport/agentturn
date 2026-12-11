@@ -251,6 +251,35 @@
 // refused, and the conversation still runs one task at a time.
 // tools/a2a's Steer sends one.
 //
+// # The agent's tasks
+//
+// Under a configuration that takes tasks (agentturn.Config.Tasks,
+// agenttool RFC 0002) a call may answer at once and hand back work that
+// ends later, whose end the agent delivers as a late result, starting a
+// run of its own when it is idle. The executor makes an agent for each
+// A2A task and lets go of it when that task ends, so the A2A task is
+// what waits: after a run that ended with an answer it stays working
+// while the agent's tasks are in motion (agentturn's
+// Agent.WaitForTasks), each run a late result starts is the task's,
+// relayed, recorded and stored as the first, and the last run's answer
+// is the task's. A cancel of the task ends the wait and aborts a run in
+// flight, and under [WithDeliverWhileBusy] a steer delivered meanwhile
+// is taken at once, by a run of the task, which then waits again. Work
+// that never ends, a server a tool started, holds the task working
+// until the caller cancels it.
+//
+// When the task ends, however it ends, the agent's tasks are closed
+// (agentturn's Agent.CloseTasks): one still running is cancelled with
+// the reason "session closed", which its record says, and no late
+// result is delivered for it, since the agent goes with the task. An
+// abort leaves the agent's tasks to that close, whatever the
+// configuration's KeepTasksOnAbort says, so none of them queues a late
+// result for a run the agent never has. That
+// is every task of a run that was cancelled or failed, and of a run
+// that ended input-required: the caller's answer is another task, on
+// another agent, so the work a call started beside the one put to the
+// caller does not outlive the question.
+//
 // # Durability
 //
 // Two stores keep what a conversation needs, and both are the host's.

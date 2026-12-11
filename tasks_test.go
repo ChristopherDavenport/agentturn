@@ -325,6 +325,94 @@ func TestTaskLateResultStartsARunWhenIdle(t *testing.T) {
 	}
 }
 
+func TestWaitForTasks(t *testing.T) {
+	t.Run("an agent with no task is at rest", func(t *testing.T) {
+		a := New(Config{Model: &taskModel{}, Tasks: true})
+		if err := a.WaitForTasks(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("it returns once the run the late result started has ended", func(t *testing.T) {
+		release := make(chan struct{})
+		a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{slowTool(release)}, Tasks: true})
+		var mu sync.Mutex
+		var ends []*RunEnd
+		a.Subscribe(func(_ context.Context, ev Event) error {
+			if e, ok := ev.(*RunEnd); ok {
+				mu.Lock()
+				ends = append(ends, e)
+				mu.Unlock()
+			}
+			return nil
+		})
+		if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+			t.Fatal(err)
+		}
+		short, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if err := a.WaitForTasks(short); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("with the task running: err %v, want the context's", err)
+		}
+		// Every time it returns the late result's run has ended: there
+		// is no moment between the task leaving Tasks and that run's
+		// start at which the agent passes for at rest.
+		close(release)
+		if err := a.WaitForTasks(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(ends) != 2 {
+			t.Fatalf("runs ended = %d, want the prompt's and the late result's", len(ends))
+		}
+		if got := finalText(ends[1].Items); !strings.Contains(got, "the answer is 42") {
+			t.Errorf("the late result's run answered %q", got)
+		}
+		if a.State().Running || len(a.Tasks()) != 0 {
+			t.Errorf("at rest with a run in flight or a task left")
+		}
+	})
+	t.Run("a task an abort cancelled is at rest once its result is queued", func(t *testing.T) {
+		gate := make(chan struct{})
+		hold := agenttool.NewFunc("hold", "", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+			close(gate)
+			<-ctx.Done()
+			return agenttool.Result{}, ctx.Err()
+		})
+		a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{slowTool(make(chan struct{})), hold}, Tasks: true})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = a.Prompt(context.Background(), openresponses.UserText("go"))
+		}()
+		next(t, gate, "the run to reach hold")
+		a.Abort()
+		next(t, done, "the aborted run")
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := a.WaitForTasks(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if a.State().Steering == 0 {
+			t.Errorf("the cancelled task's late result is not queued")
+		}
+	})
+	t.Run("closed tasks are at rest", func(t *testing.T) {
+		a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{slowTool(make(chan struct{}))}, Tasks: true})
+		if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.CloseTasks(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := a.WaitForTasks(ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestTaskAbort(t *testing.T) {
 	for _, tc := range []struct {
 		name string
