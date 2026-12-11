@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -125,10 +124,9 @@ func serveEscalating(t *testing.T, names []string, hook func(context.Context, ag
 		fopts = append(fopts, fronta2a.WithChosenBy(func(context.Context, string) bool { return true }))
 	}
 	exec := fronta2a.New(remoteCfg, fopts...)
-	srv := httptest.NewServer(a2asrv.NewJSONRPCHandler(exec.RequestHandler()))
-	t.Cleanup(srv.Close)
-	card := &a2a.AgentCard{Name: "Refunds", URL: srv.URL, PreferredTransport: a2a.TransportProtocolJSONRPC, Capabilities: a2a.AgentCapabilities{Streaming: true}}
-	client, err := a2aclient.NewFromCard(context.Background(), card, a2aclient.WithInterceptors(ObserveEndpoint(), bearer{token: "a-token"}))
+	card := &a2a.AgentCard{Name: "Refunds", Capabilities: a2a.AgentCapabilities{Streaming: true}}
+	expose(t, a2asrv.NewJSONRPCHandler(exec.RequestHandler()), card)
+	client, err := dial(card, a2aclient.WithInterceptors(ObserveEndpoint(), bearer{token: "a-token"}))
 	if err != nil {
 		t.Fatal(err)
 	}

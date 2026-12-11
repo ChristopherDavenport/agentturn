@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"sync"
 	"testing"
@@ -332,7 +331,7 @@ func (s working) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q ev
 func TestACallThatEndsBeforeItsTaskCancelsIt(t *testing.T) {
 	remote := working{cancelled: make(chan a2a.TaskID, 4)}
 	_, card := serve(t, remote, nil)
-	client, err := a2aclient.NewFromCard(context.Background(), card, a2aclient.WithConfig(a2aclient.Config{Polling: true}))
+	client, err := dial(card, a2aclient.WithConfig(a2aclient.Config{Polling: true}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +364,7 @@ func TestACallThatEndsBeforeItsTaskCancelsIt(t *testing.T) {
 func TestTheEndpointIsTheOneCalled(t *testing.T) {
 	remoteCfg := agentturn.Config{Name: "Echo", Model: &echo.Adapter{}, ModelName: "remote"}
 	observed, card := serve(t, fronta2a.New(remoteCfg), nil)
-	plain, err := a2aclient.NewFromCard(context.Background(), card)
+	plain, err := dial(card)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -748,19 +747,29 @@ func (s *replies) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var result any
 	switch req.Method {
 	case "message/send":
-		s.mu.Lock()
-		result, s.next = s.next[0], s.next[1:]
-		s.mu.Unlock()
+		result = s.send()
 	case "tasks/cancel":
 		var p a2a.TaskIDParams
 		_ = json.Unmarshal(req.Params, &p)
-		s.cancelled <- p.ID
-		result = &a2a.Task{ID: p.ID, ContextID: "ctx", Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}
+		result = s.cancel(p.ID)
 	default:
 		http.Error(w, "unexpected method "+req.Method, http.StatusBadRequest)
 		return
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+}
+
+func (s *replies) send() a2a.SendMessageResult {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var result a2a.SendMessageResult
+	result, s.next = s.next[0], s.next[1:]
+	return result
+}
+
+func (s *replies) cancel(id a2a.TaskID) *a2a.Task {
+	s.cancelled <- id
+	return &a2a.Task{ID: id, ContextID: "ctx", Status: a2a.TaskStatus{State: a2a.TaskStateCanceled}}
 }
 
 // TestACallCancelsEveryTaskItLeaves pins that a call stops each task it
@@ -787,10 +796,11 @@ func TestACallCancelsEveryTaskItLeaves(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			remote := &replies{next: []a2a.SendMessageResult{asks("t1", a2a.TaskStateInputRequired), tc.second}, cancelled: make(chan a2a.TaskID, 4)}
-			srv := httptest.NewServer(remote)
-			t.Cleanup(srv.Close)
-			card := &a2a.AgentCard{Name: "Remote", URL: srv.URL, PreferredTransport: a2a.TransportProtocolJSONRPC}
-			client, err := a2aclient.NewFromCard(context.Background(), card, a2aclient.WithInterceptors(ObserveEndpoint()))
+			card := &a2a.AgentCard{Name: "Remote"}
+			expose(t, remote, card)
+			// srv is where the agent is, as the assertions below name it.
+			srv := struct{ URL string }{card.URL}
+			client, err := dial(card, a2aclient.WithInterceptors(ObserveEndpoint()))
 			if err != nil {
 				t.Fatal(err)
 			}
