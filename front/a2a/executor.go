@@ -1141,6 +1141,17 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 				msg.SetMeta(MetaIncomplete, details)
 			}
 		}
+		if out.end.Reason == agentturn.ReasonStopped && out.end.Cause != "" && out.end.Cause != agentturn.StopGuard && out.end.Incomplete == nil && !terminated(out.end) {
+			// The run stopped short, at its turn limit for one: the
+			// caller is told the cause, with or without text, so it can
+			// tell an agent that gave no answer from one that gave an
+			// empty one. A guard's stop after an answer is not told: it
+			// is the host's, as the guard's error is.
+			if msg == nil {
+				msg = a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx)
+			}
+			msg.SetMeta(MetaStopped, map[string]any{"cause": string(out.end.Cause)})
+		}
 		return e.finish(ctx, reqCtx, q, a2a.TaskStateCompleted, msg)
 	case agentturn.ReasonAborted:
 		// The canceler usually wrote the canceled status already and the

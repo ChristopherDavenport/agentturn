@@ -199,7 +199,7 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 		case err != nil:
 			t.end(agenttool.Result{}, fmt.Errorf("%w: %w", agenttool.ErrTaskDetached, err))
 		default:
-			t.end(out.result())
+			t.end(r.result(&out))
 		}
 	}()
 	return t, nil

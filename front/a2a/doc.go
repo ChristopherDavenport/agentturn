@@ -30,7 +30,13 @@
 // cut text, which is the agent's answer, and its status message carries
 // [MetaIncomplete], the response's incomplete_details: A2A has no state
 // for a partial answer, and failed would have a caller retry or re-plan
-// over an answer it has.
+// over an answer it has. A run that stopped short for another cause of
+// its own, its turn limit (agentturn.StopMaxTurns) for one, completes
+// the task too, with the text the agent had written if any, and its
+// status message carries [MetaStopped] with the cause: a completed task
+// with no text is then an agent that gave no answer, not an empty
+// answer, and tools/a2a fails its call on one as tools/agent fails a
+// local child's.
 //
 // A task keeps its artifacts, so under a configuration with an
 // OutputGuard the executor does not stream a message's text: it writes

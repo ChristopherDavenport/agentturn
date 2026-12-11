@@ -37,7 +37,19 @@
 // local child's. A task rejected with front/a2a's FilteredText, the
 // remote model's provider refusing, fails the call with the refusal
 // text the task's artifacts hold after it, so the parent's model reads
-// why.
+// why. A completed task with no text and no files whose status message
+// carries front/a2a's MetaStopped, a run that stopped at its turn limit
+// before the agent answered, fails the call with a [NoAnswerError], in
+// the words tools/agent has for a local child that stops so; with text
+// the task is an answer as any other.
+//
+// A task left input-required on calls the remote agent's policy
+// escalated to its caller (front/a2a's WithEscalation), which nobody on
+// this side answered, reads as those calls: the [InputRequiredError]
+// names the agent and each call it was asked about, with its
+// arguments, as tools/agent names a local child's pending calls, and
+// not the calls the remote holds beside them. Every other
+// input-required task reads as the agent's question.
 //
 // The call records the callee it reaches as soon as it knows it, with
 // agenttool.WriteRecord: a [Callee] naming the URL it called, the task
@@ -100,12 +112,49 @@ type InputRequiredError struct {
 	ContextID string
 	// Message is the agent's question, or empty when it sent none.
 	Message string
+	// Agent is the remote agent's name: its card's, or the tool's name
+	// for a tool made without a card. Error names it when the task
+	// waits on calls nobody answered.
+	Agent string
 	// waiting is what the task's status message waits on.
 	waiting []agentturn.WaitingCall
+	// escalated is whether the task waits on calls the agent's policy
+	// escalated to its caller ([fronta2a.MetaEscalatedCalls]), and
+	// asked the IDs of those calls: a call held beside one is waited
+	// on and not asked about.
+	escalated bool
+	asked     map[string]bool
 }
 
-// Error phrases the question for the model.
+// Error phrases the question for the model. A task that waits on calls
+// its agent's policy escalated, which nobody answered, is named as
+// tools/agent names a child's deferred calls, call by call with the
+// arguments abbreviated: one text for a local child and a remote agent.
 func (e *InputRequiredError) Error() string {
+	if e.escalated {
+		var calls []agentturn.WaitingCall
+		for _, w := range e.waiting {
+			if w.Name != "" && e.asked[w.ID] {
+				calls = append(calls, w)
+			}
+		}
+		if len(calls) > 0 {
+			name := "the agent"
+			if e.Agent != "" {
+				name = fmt.Sprintf("agent %q", e.Agent)
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "%s needs input before it can finish: %d pending tool call(s):", name, len(calls))
+			for _, w := range calls {
+				args := string(w.Args)
+				if len(args) > 200 {
+					args = args[:200] + "..."
+				}
+				fmt.Fprintf(&b, " %s(%s)", w.Name, args)
+			}
+			return b.String()
+		}
+	}
 	if e.Message == "" {
 		return "the agent needs more input before it can continue; call it again with the missing details"
 	}
@@ -529,7 +578,27 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 	// moved off with its reply to an answer. Each is stopped as an abort
 	// stops it.
 	c.leave(ctx, out)
-	return out.result()
+	return r.result(out)
+}
+
+// result is out's result, an input-required error naming r's agent.
+func (r *remote) result(out *outcome) (agenttool.Result, error) {
+	res, err := out.result()
+	var ire *InputRequiredError
+	if errors.As(err, &ire) {
+		ire.Agent = r.agent
+		if ire.Agent == "" {
+			ire.Agent = r.name
+		}
+	}
+	var nae *NoAnswerError
+	if errors.As(err, &nae) {
+		nae.Agent = r.agent
+		if nae.Agent == "" {
+			nae.Agent = r.name
+		}
+	}
+	return res, err
 }
 
 // askEscalated puts the calls a task's status message says the remote
@@ -1100,6 +1169,42 @@ func (o *outcome) cut() (string, bool) {
 	return reason, true
 }
 
+// stopped is the cause of the stop a completed task's status reports
+// ([fronta2a.MetaStopped]).
+func (o *outcome) stopped() (string, bool) {
+	if o.status == nil {
+		return "", false
+	}
+	m, ok := o.status.Metadata[fronta2a.MetaStopped].(map[string]any)
+	if !ok {
+		return "", false
+	}
+	cause, _ := m["cause"].(string)
+	return cause, cause != ""
+}
+
+// NoAnswerError is returned when the remote agent's task completed with
+// no answer, neither text nor files, because its run stopped, at its
+// turn limit for one ([fronta2a.MetaStopped]): the call fails where an
+// empty answer would tell the model nothing. The text is tools/agent's
+// for a local child that stops so. A stopped task with text is the
+// agent's answer and no error.
+type NoAnswerError struct {
+	// Agent is the remote agent's name: its card's, or the tool's name
+	// for a tool made without a card.
+	Agent string
+	// Cause is the agentturn.StopCause the remote reported.
+	Cause string
+}
+
+func (e *NoAnswerError) Error() string {
+	name := "the agent"
+	if e.Agent != "" {
+		name = fmt.Sprintf("agent %q", e.Agent)
+	}
+	return fmt.Sprintf("%s stopped (%s) without a final answer", name, e.Cause)
+}
+
 // info is the [TaskInfo] of the task as last seen.
 func (o *outcome) info() TaskInfo {
 	return TaskInfo{TaskID: o.taskID, ContextID: o.contextID, State: o.state, RecordErr: o.recordErr}
@@ -1139,10 +1244,27 @@ func (o *outcome) result() (agenttool.Result, error) {
 			}
 			text += fmt.Sprintf("[the agent's answer was cut short at its model's output limit (%s)]", reason)
 		}
-		res.Output = output(text, o.fileParts())
+		files := o.fileParts()
+		if cause, ok := o.stopped(); ok && text == "" && len(files) == 0 {
+			// The remote agent's run stopped with no answer: the call
+			// fails in tools/agent's words for a local child's.
+			return res, &NoAnswerError{Cause: cause}
+		}
+		res.Output = output(text, files)
 		return res, nil
 	case a2a.TaskStateInputRequired, a2a.TaskStateAuthRequired:
-		return res, &InputRequiredError{TaskID: o.taskID, ContextID: o.contextID, Message: o.text(), waiting: waitingOn(o.taskID, o.status)}
+		ire := &InputRequiredError{TaskID: o.taskID, ContextID: o.contextID, Message: o.text(), waiting: waitingOn(o.taskID, o.status)}
+		if o.status != nil {
+			escalated, _ := o.status.Metadata[fronta2a.MetaEscalatedCalls].([]any)
+			ire.escalated = len(escalated) > 0
+			ire.asked = map[string]bool{}
+			for _, e := range escalated {
+				m, _ := e.(map[string]any)
+				id, _ := m["call_id"].(string)
+				ire.asked[id] = true
+			}
+		}
+		return res, ire
 	case a2a.TaskStateCanceled:
 		return res, errors.New("the agent's task was canceled")
 	case a2a.TaskStateRejected:
