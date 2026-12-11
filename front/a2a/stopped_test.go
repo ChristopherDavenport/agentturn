@@ -46,13 +46,14 @@ func (m neverAnswers) CreateStream(_ context.Context, req openresponses.Request,
 
 // TestAStoppedRunSaysSoOnItsCompletedStatus pins MetaStopped: a run
 // that stopped at its turn limit completes its task, and the status
-// message carries the cause, alone when the agent wrote no text and
-// beside the text when it did, so a caller can tell an agent that gave
-// no answer from an empty answer. A run that ended done carries none.
+// message carries the cause and what the agent had got to, its partial
+// work, whether it wrote text or not, so a caller can tell an agent
+// that gave no answer from an empty answer and from a preamble. A run
+// that ended done carries none.
 func TestAStoppedRunSaysSoOnItsCompletedStatus(t *testing.T) {
 	work := agenttool.NewFunc("work", "works", json.RawMessage(`{"type":"object"}`),
 		func(context.Context, agenttool.Call) (agenttool.Result, error) { return agenttool.Text("worked"), nil })
-	stopped := map[string]any{"cause": string(agentturn.StopMaxTurns)}
+	const frame = "Its partial work when it stopped, which is not a final answer:\n"
 	for _, tc := range []struct {
 		name string
 		say  string
@@ -60,8 +61,14 @@ func TestAStoppedRunSaysSoOnItsCompletedStatus(t *testing.T) {
 		text string
 		want any
 	}{
-		{name: "at its turn limit with no text", want: stopped},
-		{name: "at its turn limit with text", say: "so far: half", text: "so far: half", want: stopped},
+		{name: "at its turn limit with no text", want: map[string]any{
+			"cause":   string(agentturn.StopMaxTurns),
+			"partial": frame + "It wrote no text.\nThe tool calls it made before it stopped:\n- work({})",
+		}},
+		{name: "at its turn limit with text", say: "so far: half", text: "so far: half", want: map[string]any{
+			"cause":   string(agentturn.StopMaxTurns),
+			"partial": frame + "The last text it wrote:\nso far: half\nThe tool calls it made after that text:\n- work({})",
+		}},
 		{name: "done", done: true, text: "done"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -40,8 +40,11 @@
 // why. A completed task with no text and no files whose status message
 // carries front/a2a's MetaStopped, a run that stopped at its turn limit
 // before the agent answered, fails the call with a [NoAnswerError], in
-// the words tools/agent has for a local child that stops so; with text
-// the task is an answer as any other.
+// the words tools/agent has for a local child that stops so, followed
+// by what the agent had got to when the status says (MetaStopped's
+// "partial", which marks a task with no answer even with text); from a
+// server that does not say, a stopped task with text is an answer as
+// any other.
 //
 // A task left input-required on calls the remote agent's policy
 // escalated to its caller (front/a2a's WithEscalation), which nobody on
@@ -1173,31 +1176,43 @@ func (o *outcome) cut() (string, bool) {
 }
 
 // stopped is the cause of the stop a completed task's status reports
-// ([fronta2a.MetaStopped]).
-func (o *outcome) stopped() (string, bool) {
+// ([fronta2a.MetaStopped]) and what the agent had got to, its
+// "partial", which a server sends when the agent gave no answer and an
+// older server never sends: partial says whether it did.
+func (o *outcome) stopped() (cause, text string, partial, ok bool) {
 	if o.status == nil {
-		return "", false
+		return "", "", false, false
 	}
-	m, ok := o.status.Metadata[fronta2a.MetaStopped].(map[string]any)
-	if !ok {
-		return "", false
+	m, found := o.status.Metadata[fronta2a.MetaStopped].(map[string]any)
+	if !found {
+		return "", "", false, false
 	}
-	cause, _ := m["cause"].(string)
-	return cause, cause != ""
+	cause, _ = m["cause"].(string)
+	text, partial = m["partial"].(string)
+	return cause, text, partial, cause != ""
 }
 
 // NoAnswerError is returned when the remote agent's task completed with
-// no answer, neither text nor files, because its run stopped, at its
-// turn limit for one ([fronta2a.MetaStopped]): the call fails where an
-// empty answer would tell the model nothing. The text is tools/agent's
-// for a local child that stops so. A stopped task with text is the
-// agent's answer and no error.
+// no answer because its run stopped, at its turn limit for one
+// ([fronta2a.MetaStopped]): the call fails where an empty answer, or
+// the preamble the agent wrote before a call, would tell the model
+// nothing of the stop. A server that says what the agent had got to
+// (MetaStopped's "partial") marks a task with no answer whatever text
+// it holds; from an older server, which sends only the cause, a task
+// with neither text nor files is one, and a stopped task with text is
+// the agent's answer and no error. The text is tools/agent's for a
+// local child that stops so, the partial work included.
 type NoAnswerError struct {
 	// Agent is the remote agent's name: its card's, or the tool's name
 	// for a tool made without a card.
 	Agent string
 	// Cause is the agentturn.StopCause the remote reported.
 	Cause string
+	// Partial is what the remote agent had got to, as the remote
+	// reported it: tools/agent's PartialWork of its runs, its last text
+	// bounded and the calls it made after it. It is empty from a server
+	// that does not report it.
+	Partial string
 }
 
 func (e *NoAnswerError) Error() string {
@@ -1205,7 +1220,11 @@ func (e *NoAnswerError) Error() string {
 	if e.Agent != "" {
 		name = fmt.Sprintf("agent %q", e.Agent)
 	}
-	return fmt.Sprintf("%s stopped (%s) without a final answer", name, e.Cause)
+	text := fmt.Sprintf("%s stopped (%s) without a final answer", name, e.Cause)
+	if e.Partial != "" {
+		text += "\n\n" + e.Partial
+	}
+	return text
 }
 
 // info is the [TaskInfo] of the task as last seen.
@@ -1248,10 +1267,11 @@ func (o *outcome) result() (agenttool.Result, error) {
 			text += fmt.Sprintf("[the agent's answer was cut short at its model's output limit (%s)]", reason)
 		}
 		files := o.fileParts()
-		if cause, ok := o.stopped(); ok && text == "" && len(files) == 0 {
+		if cause, partial, told, ok := o.stopped(); ok && (told || text == "" && len(files) == 0) {
 			// The remote agent's run stopped with no answer: the call
-			// fails in tools/agent's words for a local child's.
-			return res, &NoAnswerError{Cause: cause}
+			// fails in tools/agent's words for a local child's, with
+			// what the agent had got to when the server says.
+			return res, &NoAnswerError{Cause: cause, Partial: partial}
 		}
 		res.Output = output(text, files)
 		return res, nil
