@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -23,14 +22,11 @@ import (
 // returns a client for it.
 func serve(t *testing.T, exec a2asrv.AgentExecutor, card *a2a.AgentCard) (*a2aclient.Client, *a2a.AgentCard) {
 	t.Helper()
-	srv := httptest.NewServer(a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(exec)))
-	t.Cleanup(srv.Close)
 	if card == nil {
 		card = &a2a.AgentCard{Name: "Remote", Description: "remote agent", Capabilities: a2a.AgentCapabilities{Streaming: true}}
 	}
-	card.URL = srv.URL
-	card.PreferredTransport = a2a.TransportProtocolJSONRPC
-	client, err := a2aclient.NewFromCard(context.Background(), card, a2aclient.WithInterceptors(ObserveEndpoint()))
+	expose(t, a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(exec)), card)
+	client, err := dial(card, a2aclient.WithInterceptors(ObserveEndpoint()))
 	if err != nil {
 		t.Fatal(err)
 	}

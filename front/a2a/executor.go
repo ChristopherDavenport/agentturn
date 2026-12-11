@@ -1141,6 +1141,17 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 				msg.SetMeta(MetaIncomplete, details)
 			}
 		}
+		if out.end.Reason == agentturn.ReasonStopped && out.end.Cause != "" && out.end.Cause != agentturn.StopGuard && out.end.Incomplete == nil && !terminated(out.end) {
+			// The run stopped short, at its turn limit for one: the
+			// caller is told the cause, with or without text, so it can
+			// tell an agent that gave no answer from one that gave an
+			// empty one. A guard's stop after an answer is not told: it
+			// is the host's, as the guard's error is.
+			if msg == nil {
+				msg = a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx)
+			}
+			msg.SetMeta(MetaStopped, map[string]any{"cause": string(out.end.Cause)})
+		}
 		return e.finish(ctx, reqCtx, q, a2a.TaskStateCompleted, msg)
 	case agentturn.ReasonAborted:
 		// The canceler usually wrote the canceled status already and the
@@ -1357,6 +1368,16 @@ func (e *Executor) runConfig(cfg agentturn.Config, caller []*openresponses.Funct
 		}
 	}
 	before, elicitor, escalate := cfg.BeforeToolCall, cfg.ToolElicitor, e.escalate
+	// asked is the batch, by run and turn, in which a call was last
+	// escalated to the caller: the hook runs for each call of a batch
+	// in order before any executes, so the calls after it are seen
+	// while it is set.
+	var askedMu sync.Mutex
+	var asked struct {
+		run  string
+		turn int
+		set  bool
+	}
 	cfg.BeforeToolCall = func(ctx context.Context, info agentturn.ToolCallInfo) (*agentturn.ToolDecision, error) {
 		var decision *agentturn.ToolDecision
 		if before != nil {
@@ -1367,6 +1388,31 @@ func (e *Executor) runConfig(cfg agentturn.Config, caller []*openresponses.Funct
 			}
 		}
 		if _, ok := info.Tool.(*callerTool); !ok {
+			if escalate && info.Parent == "" && info.Tool != nil {
+				askedMu.Lock()
+				beside := asked.set && asked.run == info.RunID && asked.turn == info.Turn
+				if decision != nil && decision.Action == agentturn.Defer && !decision.Held {
+					asked.run, asked.turn, asked.set = info.RunID, info.Turn, true
+				}
+				askedMu.Unlock()
+				if beside && (decision == nil || decision.Action == agentturn.Allow) {
+					// A call the hook lets run, after one of its batch
+					// the caller is asked about: it is held beside
+					// that one, and released or refused with the
+					// answers, so it does not run ahead of a call the
+					// model made before it (a hook that decides each
+					// call alone holds nothing itself).
+					held := agentturn.ToolDecision{}
+					if decision != nil {
+						held = *decision
+					}
+					held.Action, held.Held = agentturn.Defer, true
+					if held.Reason == "" {
+						held.Reason = "held beside a call of its batch the caller is asked about"
+					}
+					return &held, nil
+				}
+			}
 			if decision == nil || decision.Action != agentturn.Defer || info.Parent != "" || info.Tool == nil {
 				// A nested call is the loop's to ask about, and a call
 				// to a name no tool has is refused by the loop whatever

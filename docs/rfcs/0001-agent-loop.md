@@ -1883,7 +1883,10 @@ An agent stands in four places inside another system:
   its batch was accepted, and refused unrun, by the policy, once one
   was declined, with its own hold's decline text when it has one; a
   front that escalates held calls to its caller
-  settles them the same way. The call
+  settles them the same way, and holds beside an asked call each call
+  of its batch the hook let run after it, so that none runs ahead of a
+  call the model made before it or after the caller refused that one.
+  The call
   fails with input-required only when there is nobody to ask, no
   elicitor, a failure to ask or a cancel: an error that says so and
   names the calls, so the parent's model sees it as an error output.
@@ -1942,6 +1945,11 @@ An agent stands in four places inside another system:
   error the model can answer, naming what the task waits on in the
   shape a child's input-required does: each call its status message
   lists, else the question, with the task as the callee. A front
+  serving the loop as a peer SHOULD say on a completed task that its
+  run stopped short of done, and the cause, and a consuming tool
+  SHOULD fail its call on a completed task that says so and carries no
+  answer, in the words a local child's call fails with, where an empty
+  answer would tell the parent's model nothing. A front
   serving the loop as a peer MUST NOT leave a pending call answerable
   only through a task it no longer knows: either it keeps its tasks as
   long as the conversations that refer to them, or the next message on

@@ -5,6 +5,72 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (tools/a2a): an agent served in this process, reached as a
+  remote one. `WithInProcessHTTP(handler)` is the client factory option
+  for it: the A2A SDK's JSON-RPC client transport over
+  `HandlerRoundTripper(handler)`, a round tripper that serves each
+  request by calling the agent's HTTP handler in memory, with no
+  listener and no socket. `InProcessCard(card)`, `InProcessURL(name)`
+  and `InProcessProtocol` name such an agent on its card, and
+  `InProcessJSONRPC(h)` is the handler of a request handler with
+  nothing around it. The join is HTTP in memory, not a direct call of
+  the request handler, so that the agent behaves as it would behind a
+  socket: the served run sees none of the caller's context (its
+  elicitor, recorder, trigger, values), errors arrive as the SDK reads
+  them off the wire, and no value is shared by pointer. A handler
+  wrapped with front/a2a's `Executor.Handler` authenticates as over a
+  socket. What differs from the network: a call records the URL
+  `inprocess:<name>`, the request lacks the `Accept-Encoding`,
+  `Content-Length` and `User-Agent` headers net/http adds, and nothing
+  can fail to connect.
+- Added (front/a2a): `MetaStopped`. A run that stopped short, at its
+  turn limit for one, completes its task as before, and the status
+  message now carries the cause (`{"cause": "max_turns"}`), with or
+  without text, so a caller can tell an agent that gave no answer from
+  an empty answer. It is not set for a guard's stop, a content-filter
+  refusal, an answer cut at the output limit (`MetaIncomplete`) or a
+  terminating result.
+- Added (tools/a2a): `NoAnswerError{Agent, Cause}` and
+  `InputRequiredError.Agent`, the remote agent's name: its card's, or
+  the tool's name for a tool made without a card.
+- Changed (tools/a2a): a call to an agent whose run stopped with a
+  cause and no answer fails. A completed task with no text and no
+  files that carries `MetaStopped` returns a `NoAnswerError`, `agent
+  "<name>" stopped (<cause>) without a final answer`, the words
+  tools/agent has for a local child; the call used to return an empty
+  answer. A stopped task with text is still the agent's answer. An
+  agent served by an older front/a2a sends no `MetaStopped`, and its
+  empty answer is returned as before.
+- Changed (tools/a2a): an escalated call nobody could answer reads as
+  pending calls by name. When the remote task waits on calls its
+  policy escalated to the caller (`MetaEscalatedCalls`) and nobody on
+  the calling side answered, the `InputRequiredError`'s text is `agent
+  "<name>" needs input before it can finish: N pending tool call(s):
+  name({args})`, as tools/agent names a child's pending calls, where
+  it was `the agent needs more input: ` and the remote's question.
+  Only the calls asked about are named, not the ones held beside them.
+  Every other input-required text is unchanged.
+- Changed (front/a2a): under `WithEscalation`, a call the policy
+  allows after an asked call of the same response waits for the
+  caller's answer. `BeforeToolCall` decides each call alone, so a call
+  it let run after one put to the caller ran at once, ahead of the
+  call the model made before it and whatever the caller then said. It
+  is now held beside the asked call (`ToolDecision.Held`), not put to
+  the caller, run in the model's order when every approval accepts,
+  and not run when the caller refuses one: its output then reads `not
+  run: the caller <principal> refused the call this one was held
+  beside`. A call allowed before the asked one still runs at once, and
+  without `WithEscalation` nothing changes. A caller sees the
+  difference as work that no longer happens before it answers.
+- Changed (tools/a2a): the texts the model reads name the agent, not
+  the tool. The hand-off text of a held task (`[agent "<name>" is
+  still working: …]`), a detached call's output and the error for a
+  task the tool could not ask after again quoted the tool's name
+  (`WithName`); they now name the agent by its card, and by the tool's
+  name only for a tool made without a card.
+
 ## v0.0.50 - 2026-12-10
 
 - Added: `Agent.WaitForTasks(ctx)`, which blocks until the agent's

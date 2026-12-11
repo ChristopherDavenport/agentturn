@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -360,10 +359,9 @@ func TestSteerAWorkingTask(t *testing.T) {
 		return "worked", nil
 	})
 	exec := fronta2a.New(agentturn.Config{Name: "Worker", Model: worksThenReads{}, Tools: []agenttool.Tool{work}}, fronta2a.WithDeliverWhileBusy())
-	srv := httptest.NewServer(a2asrv.NewJSONRPCHandler(exec.RequestHandler()))
-	t.Cleanup(srv.Close)
-	card := &a2a.AgentCard{Name: "Worker", URL: srv.URL, PreferredTransport: a2a.TransportProtocolJSONRPC, Capabilities: a2a.AgentCapabilities{Streaming: true}}
-	client, err := a2aclient.NewFromCard(context.Background(), card, a2aclient.WithInterceptors(ObserveEndpoint()))
+	card := &a2a.AgentCard{Name: "Worker", Capabilities: a2a.AgentCapabilities{Streaming: true}}
+	expose(t, a2asrv.NewJSONRPCHandler(exec.RequestHandler()), card)
+	client, err := dial(card, a2aclient.WithInterceptors(ObserveEndpoint()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +431,7 @@ func TestThePollIntervalHasALowerBound(t *testing.T) {
 	remote := newGated("lint")
 	_, card := serve(t, remote, nil)
 	gets := &countingGets{}
-	client, err := a2aclient.NewFromCard(context.Background(), card, a2aclient.WithInterceptors(gets))
+	client, err := dial(card, a2aclient.WithInterceptors(gets))
 	if err != nil {
 		t.Fatal(err)
 	}

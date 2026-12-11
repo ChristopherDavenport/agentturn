@@ -38,6 +38,18 @@ const (
 	// caller that takes tasks, tools/a2a among them, may stop waiting on
 	// its own call there and follow the task in the background.
 	MetaHeld = "agentturn.held"
+	// MetaStopped, on a completed status message, says the run ended
+	// stopped rather than done, at its turn limit for one: a JSON
+	// object with "cause", the agentturn.StopCause. It is not set for a
+	// stop that has a state or a member of its own (a guard's or the
+	// content filter's refusal, an answer cut at the output limit under
+	// [MetaIncomplete]), for a guard's stop after an answer, nor for a
+	// terminating result, which is how a run is meant to end. A message
+	// with text still carries what the agent had written; one with none
+	// says the agent gave no answer, and a caller, tools/a2a among
+	// them, may fail its call on it as tools/agent fails a local
+	// child's.
+	MetaStopped = "agentturn.stopped"
 )
 
 // ItemsFromMessage converts a caller's A2A message into Open Responses

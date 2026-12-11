@@ -115,8 +115,9 @@ func TestACallHandsBackAHeldTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	callID, out := outputOf(end.Items)
-	if !strings.HasPrefix(out, "first: started") || !strings.Contains(out, "is still working") {
-		t.Fatalf("the call's output = %q, want the agent's answer so far and that it is still working", out)
+	// The agent is named by its card, not by the tool's own name.
+	if !strings.HasPrefix(out, "first: started") || !strings.Contains(out, `[agent "Worker" is still working`) {
+		t.Fatalf("the call's output = %q, want the agent's answer so far and that the agent, by its name, is still working", out)
 	}
 	task := a.Tasks()[callID]
 	if task == nil {

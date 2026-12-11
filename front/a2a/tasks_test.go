@@ -262,6 +262,12 @@ func TestACancelMidRunQueuesNoLateResult(t *testing.T) {
 	var keeps atomic.Bool
 	exec := New(agentturn.Config{
 		Model: worksAndWaits{}, Tools: []agenttool.Tool{backgroundWork(release, stopped), wait}, Tasks: true,
+		// One call at a time, in the model's order: work has handed its
+		// task back before wait is entered, which is when the test
+		// cancels. Side by side, wait could be entered, and the run
+		// aborted, before work was called at all, leaving no task to
+		// stop and the test waiting for one.
+		ToolExecution: agentturn.ExecSequential,
 		RedeliverLate: func(ctx context.Context, a *agentturn.Agent, items ...openresponses.Item) error {
 			queued.Add(1)
 			return a.Redeliver(ctx, items...)
