@@ -100,6 +100,10 @@ type running struct {
 	// same step as the check that finds none outstanding.
 	open    bool
 	steered []steer
+	// wake is told, never blocking, of each steer handed over, so a task
+	// held open for its agent's tasks takes the steer without waiting
+	// for them; nil until the task's relay sets it.
+	wake chan struct{}
 }
 
 // owedSteers are the steers a task left queued when it stopped for
@@ -271,6 +275,12 @@ func (e *Executor) deliver(ctx context.Context, msg *a2a.Message) (bool, error) 
 	}
 	for _, item := range items {
 		rt.steered = append(rt.steered, steer{item: item, trigger: trigger})
+	}
+	if rt.wake != nil {
+		select {
+		case rt.wake <- struct{}{}:
+		default:
+		}
 	}
 	return true, nil
 }

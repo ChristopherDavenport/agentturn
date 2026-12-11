@@ -104,6 +104,12 @@ type agentTasks struct {
 	live       map[string]*liveTask
 	isClosed   bool
 	watchers   sync.WaitGroup
+	// moving counts the tasks watched whose end the agent has not yet
+	// done with: one still running, and one ended whose late result is
+	// not yet settled. rest is open while it is not zero, and nil or
+	// closed when it is ([Agent.WaitForTasks]).
+	moving int
+	rest   chan struct{}
 	// delivered, when set, is told of each late result once the agent
 	// delivered it, or failed to: the Delivery for one Accept took, nil
 	// for one queued without starting a run. Tests read it.
@@ -255,9 +261,14 @@ func (ts *agentTasks) watch(lt *liveTask) {
 	}
 	ts.live[lt.task.ID()] = lt
 	ts.watchers.Add(1)
+	if ts.moving == 0 {
+		ts.rest = make(chan struct{})
+	}
+	ts.moving++
 	ts.mu.Unlock()
 	go func() {
 		defer ts.watchers.Done()
+		defer ts.settled()
 		select {
 		case <-lt.task.Done():
 		case <-ts.closed.Done():
@@ -270,6 +281,16 @@ func (ts *agentTasks) watch(lt *liveTask) {
 		}
 		ts.end(lt)
 	}()
+}
+
+// settled is told the agent is done with one watched task: it ended and
+// its late result is settled, or nothing is delivered for it.
+func (ts *agentTasks) settled() {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.moving--; ts.moving == 0 {
+		close(ts.rest)
+	}
 }
 
 // forget drops lt from the live tasks, and its task from LocalTasks.
@@ -346,6 +367,15 @@ func (ts *agentTasks) end(lt *liveTask) {
 			}
 		}
 		ts.report(late, d, err)
+		if d != nil {
+			// The task is in motion until its late result is settled: a
+			// model call has seen it, the run started for it has ended,
+			// or it is left queued ([Agent.WaitForTasks]).
+			select {
+			case <-d.Done():
+			case <-ts.closed.Done():
+			}
+		}
 		return
 	}
 }
@@ -514,6 +544,54 @@ func (a *Agent) Tasks() map[string]agenttool.Task {
 		out[lt.callID] = lt.task
 	}
 	return out
+}
+
+// WaitForTasks blocks until the agent's tasks are at rest, or ctx is
+// done: for a host that answers one request with what the agent did and
+// keeps the request open while the work its calls handed back is in
+// motion (agenttool RFC 0002, The harness's part, step 7). The tasks
+// are at rest when none of the agent's calls' tasks is running, the
+// late result of each that ended is settled as [Agent.Accept] settles a
+// delivery (a model call has seen it, the run started for it has ended,
+// or it is left queued, as it is for a task an abort cancelled and
+// while calls are pending), and no run is in flight. A late result
+// starts a run of its own, whose calls may hand back more tasks, so
+// the wait covers those too; a host follows the runs by their run_end
+// events ([Agent.Subscribe]). [Agent.Tasks] alone does not say this: a
+// task leaves it before its late result starts a run.
+//
+// An agent with no tasks is at rest once it is idle, and so is one
+// whose tasks [Agent.CloseTasks] ended.
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) WaitForTasks(ctx context.Context) error {
+	ts := a.taskState()
+	for {
+		ts.mu.Lock()
+		rest := ts.rest
+		ts.mu.Unlock()
+		if rest != nil {
+			select {
+			case <-rest:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		// A late result that joined a run in flight is settled before
+		// that run ends, and the run may yet hand back a task.
+		if err := a.WaitForIdle(ctx); err != nil {
+			return err
+		}
+		ts.mu.Lock()
+		moving := ts.moving
+		ts.mu.Unlock()
+		a.mu.Lock()
+		running := a.running
+		a.mu.Unlock()
+		if moving == 0 && !running {
+			return nil
+		}
+	}
 }
 
 // CloseTasks ends the agent's tasks, for a host closing its session

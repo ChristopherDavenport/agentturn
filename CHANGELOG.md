@@ -5,6 +5,44 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: `Agent.WaitForTasks(ctx)`, which blocks until the agent's
+  tasks are at rest: none of its calls' tasks is running, the late
+  result of each that ended is settled as `Accept` settles a delivery,
+  and no run is in flight. It is for a host that answers one request
+  with what the agent did (agenttool RFC 0002, The harness's part, step
+  7). `Tasks()` alone could not say this, since a task leaves it before
+  its late result starts a run, so a host polling it had to look twice.
+- Fixed (front/a2a): an A2A task stays working while the tasks its
+  agent's calls handed back are in motion. The executor lets go of a
+  task's agent when the task ends, so a late result arriving after
+  that started a run nobody relayed, stored or recorded. Now each run a
+  late result starts is the task's, the last run's answer is the
+  task's, a cancel ends the wait and aborts a run in flight, and under
+  `WithDeliverWhileBusy` a steer delivered during the wait is taken at
+  once. When the task ends the agent's tasks are closed
+  (`Agent.CloseTasks`): one still running, after a cancel, a failure or
+  an input-required end, is cancelled with the reason "session closed"
+  and delivers nothing; an abort leaves them to that close
+  (`KeepTasksOnAbort` is set on the task's configuration), where it
+  used to queue each one's late result, through the host's
+  `RedeliverLate`, on an agent about to be dropped. Work that never
+  ends holds the task working until the caller cancels it.
+- Added (front/a2a): `MetaHeld`. A task held open for its agent's
+  tasks says so: a working status whose message carries it, with how
+  many tasks the task waits on, and text saying the same.
+- Added (tools/a2a): a call mirrors a held remote task. Where the
+  harness takes tasks, a call whose remote task says it is held
+  (`MetaHeld`) returns with the agent's answer so far and hands the A2A
+  task back as the call's task, under the A2A task's ID: its end, with
+  the agent's last answer, is the call's late result, cancelling it
+  sends tasks/cancel whatever the callee's relation, and the tool finds
+  it again after a restart (`agenttool.TaskResumer`), following it with
+  tasks/get. The call used to wait for the whole of the remote agent's
+  background work. Without tasks, and under `WithBlocking`, it still
+  does. A held status's message is not taken for the agent's answer.
+
 ## v0.0.49 - 2026-12-10
 
 - Added: a call's child as a fork of its caller. `agent.WithFork(fn)`

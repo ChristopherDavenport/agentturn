@@ -30,6 +30,14 @@ const (
 	// that response's incomplete_details as a JSON object, members the
 	// spec does not define included.
 	MetaIncomplete = "agentturn.incomplete"
+	// MetaHeld, on a working status message, says the agent has answered
+	// and the task is held open for work its calls left running, whose
+	// ends start further runs of the task: a JSON object with "tasks",
+	// how many are running. The answer so far is in the task's
+	// artifacts; the message's text says what the task waits on. A
+	// caller that takes tasks, tools/a2a among them, may stop waiting on
+	// its own call there and follow the task in the background.
+	MetaHeld = "agentturn.held"
 )
 
 // ItemsFromMessage converts a caller's A2A message into Open Responses

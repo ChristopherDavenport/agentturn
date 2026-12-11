@@ -15,6 +15,22 @@
 // background task: it returns once the task runs, and the task's end
 // goes to a host function that delivers it to the parent.
 //
+// Where the harness takes tasks (agentturn's Config.Tasks, agenttool
+// RFC 0002) the call mirrors a remote task that is held open. An agent
+// served by front/a2a that has answered while work its calls started
+// still runs keeps its task working and says so (front/a2a's MetaHeld);
+// the call then returns with the agent's answer so far and hands the
+// A2A task back as its own task, under the A2A task's ID. The harness
+// waits for it: the remote task's end, with the agent's last answer, is
+// the call's late result, and cancelling the call's task sends
+// tasks/cancel, whatever the callee's relation. The tool finds such a
+// task again by its ID after a restart (agenttool.TaskResumer),
+// following it with tasks/get. A question the task asks after the call
+// returned is nobody's to answer from there, and ends the call's task
+// as failed, saying what it waits on. Without tasks, and under
+// [WithBlocking], whose send cannot see the task's states, the call
+// waits for the task's end as it does for any.
+//
 // A completed task whose status message carries front/a2a's
 // MetaIncomplete, an answer cut at the remote model's output limit,
 // returns its text followed by a line saying so, as tools/agent marks a
@@ -436,6 +452,9 @@ func (r *remote) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 	if r.detach != nil {
 		return r.detached(ctx, call, msg, c)
 	}
+	if _, ok := agenttool.TasksFrom(ctx); ok && !r.blocking {
+		return r.tasked(ctx, call, msg, c)
+	}
 	var out outcome
 	return r.follow(context.WithValue(ctx, endpointKey{}, ep), call, msg, &out, c)
 }
@@ -447,10 +466,11 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 	for rounds := 0; ; rounds++ {
 		err := r.send(ctx, call, &a2a.MessageSendParams{Message: msg}, out, c)
 		if err != nil {
-			if c.detached && ctx.Err() != nil {
+			if (c.detached || c.handed) && ctx.Err() != nil {
 				// The parent's run was aborted: a detached call's task
 				// is cut with it, the peer though it is, and the abort
-				// is what ended it.
+				// is what ended it. So is a task the call handed back,
+				// when the harness cancels it.
 				c.stop(ctx, out)
 				return agenttool.Result{}, fmt.Errorf("a2a: %w", context.Cause(ctx))
 			}
@@ -462,6 +482,11 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 			return agenttool.Result{}, err
 		}
 		if out.state != a2a.TaskStateInputRequired || out.taskID == "" || rounds >= r.inputRounds {
+			break
+		}
+		if c.handed {
+			// The call has returned, and whoever would have answered was
+			// the call's to ask: the task's end says what it waits on.
 			break
 		}
 		// A detached call's task is followed on the run's context, where
@@ -642,6 +667,13 @@ type callState struct {
 	// call that returns before then, its answer final at once or a
 	// failure first, is an ordinary call, and its task the call's own.
 	detaching bool
+	// hand, set for a call that may hand its task back (tasked), is
+	// called once the remote agent says the task is held open for work
+	// it left running ([fronta2a.MetaHeld]); handed is whether it was,
+	// and the call has returned with the task. Both are the following
+	// goroutine's.
+	hand   func(*outcome)
+	handed bool
 	// mu guards returned, whether the call has returned on a running
 	// task, and cut, whether the call's context ended first.
 	mu       sync.Mutex
@@ -842,7 +874,10 @@ func (r *remote) send(ctx context.Context, call agenttool.Call, params *a2a.Mess
 			break
 		}
 		c.start(out)
-		if _, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok && !c.detached {
+		if out.held {
+			c.handOff(out)
+		}
+		if _, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok && !c.detached && !c.handed {
 			call.Update(agenttool.Text(out.progress()))
 		}
 	}
@@ -914,6 +949,11 @@ type outcome struct {
 	status    *a2a.Message
 	message   *a2a.Message
 	artifacts []*a2a.Artifact
+	// held is whether the task's last status said it is held open for
+	// work the agent left running ([fronta2a.MetaHeld]). That status's
+	// message says what the task waits on and is no answer, so it is
+	// not kept as status.
+	held bool
 	// streamed is the artifact text so far, grown chunk by chunk so
 	// progress updates do not re-join every artifact; a replaced
 	// artifact marks it for a rebuild.
@@ -946,14 +986,18 @@ func (o *outcome) absorb(ev a2a.Event) bool {
 		return true
 	case *a2a.Task:
 		o.state = e.Status.State
-		o.status = e.Status.Message
+		if o.held = isHeld(e.Status); o.held {
+			o.status = nil
+		} else {
+			o.status = e.Status.Message
+		}
 		o.artifacts = e.Artifacts
 		// A task waiting on input or credentials is as far as the call
 		// follows it: a poll that met either would ask again forever.
 		return e.Status.State.Terminal() || e.Status.State == a2a.TaskStateInputRequired || e.Status.State == a2a.TaskStateAuthRequired
 	case *a2a.TaskStatusUpdateEvent:
 		o.state = e.Status.State
-		if e.Status.Message != nil {
+		if o.held = isHeld(e.Status); !o.held && e.Status.Message != nil {
 			o.status = e.Status.Message
 		}
 		return e.Final
@@ -961,6 +1005,16 @@ func (o *outcome) absorb(ev a2a.Event) bool {
 		o.artifact(e)
 	}
 	return false
+}
+
+// isHeld reports whether status is a working task's that says the task
+// is held open for work its agent left running.
+func isHeld(status a2a.TaskStatus) bool {
+	if status.State != a2a.TaskStateWorking || status.Message == nil {
+		return false
+	}
+	_, ok := status.Message.Metadata[fronta2a.MetaHeld]
+	return ok
 }
 
 func (o *outcome) artifact(e *a2a.TaskArtifactUpdateEvent) {
