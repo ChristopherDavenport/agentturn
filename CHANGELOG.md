@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.50 - 2026-12-10
 
 - Added: `Agent.WaitForTasks(ctx)`, which blocks until the agent's
   tasks are at rest: none of its calls' tasks is running, the late
