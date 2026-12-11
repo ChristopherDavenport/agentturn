@@ -262,7 +262,11 @@
 // while the agent's tasks are in motion (agentturn's
 // Agent.WaitForTasks), each run a late result starts is the task's,
 // relayed, recorded and stored as the first, and the last run's answer
-// is the task's. A cancel of the task ends the wait and aborts a run in
+// is the task's. While it waits the task's status says so: a working
+// status whose message carries [MetaHeld], with how many tasks it waits
+// on, so a caller can wait, cancel, or, as tools/a2a does where its
+// harness takes tasks, return from its own call and follow the task in
+// the background. A cancel of the task ends the wait and aborts a run in
 // flight, and under [WithDeliverWhileBusy] a steer delivered meanwhile
 // is taken at once, by a run of the task, which then waits again. Work
 // that never ends, a server a tool started, holds the task working

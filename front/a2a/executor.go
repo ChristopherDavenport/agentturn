@@ -780,6 +780,14 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		return nil
 	})
 	defer unsubscribe()
+	// held tells the caller the task waits on n tasks of its agent.
+	held := func(n int) {
+		msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: heldText(n)})
+		msg.SetMeta(MetaHeld, map[string]any{"tasks": float64(n)})
+		if err := q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, msg)); err != nil {
+			fail(err)
+		}
+	}
 	end, err := run(runCtx)
 	limit := e.maxHandoffs
 	if limit <= 0 {
@@ -805,7 +813,7 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		}
 		if !ok {
 			var more bool
-			if end, err, more = e.settleTask(runCtx, agent, rt, ends, end, &out); !more {
+			if end, err, more = e.settleTask(runCtx, agent, rt, ends, end, &out, held); !more {
 				return out
 			}
 			continue
@@ -871,10 +879,10 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 // the task (#290). A late result that starts its run first takes what
 // was queued, so a continue refused because the agent is running goes
 // back to following that run.
-func (e *Executor) settleTask(runCtx context.Context, agent *agentturn.Agent, rt *running, ends *runEnds, end *agentturn.RunEnd, out *outcome) (next *agentturn.RunEnd, err error, more bool) {
+func (e *Executor) settleTask(runCtx context.Context, agent *agentturn.Agent, rt *running, ends *runEnds, end *agentturn.RunEnd, out *outcome, held func(int)) (next *agentturn.RunEnd, err error, more bool) {
 	for {
 		if end.Reason == agentturn.ReasonDone || end.Reason == agentturn.ReasonStopped {
-			late, canceled := e.hold(runCtx, agent, rt, ends)
+			late, canceled := e.hold(runCtx, agent, rt, ends, held)
 			if n := len(late); n > 0 {
 				for _, l := range late[:n-1] {
 					out.items = append(out.items, l.Items...)
@@ -960,8 +968,14 @@ func (r *runEnds) take() []*agentturn.RunEnd {
 // once the tasks are at rest (agentturn's Agent.WaitForTasks), or once
 // a steer delivered into the task waits to be taken; and canceled when
 // runCtx ended first, a cancel of the task or the host stopping, having
-// aborted a run in flight.
-func (e *Executor) hold(runCtx context.Context, agent *agentturn.Agent, rt *running, ends *runEnds) (late []*agentturn.RunEnd, canceled bool) {
+// aborted a run in flight. With tasks running when it starts it tells
+// the caller so through held.
+func (e *Executor) hold(runCtx context.Context, agent *agentturn.Agent, rt *running, ends *runEnds, held func(int)) (late []*agentturn.RunEnd, canceled bool) {
+	if n := len(agent.Tasks()); n > 0 && runCtx.Err() == nil {
+		// The caller is told why the task that answered is still
+		// working ([MetaHeld]), so it can wait, or cancel.
+		held(n)
+	}
 	for {
 		ctx, stop := context.WithCancel(runCtx)
 		rest := make(chan error, 1)
@@ -997,6 +1011,14 @@ func (e *Executor) hold(runCtx context.Context, agent *agentturn.Agent, rt *runn
 			}
 		}
 	}
+}
+
+// heldText is what a held task's status message says it waits on.
+func heldText(n int) string {
+	if n == 1 {
+		return "The agent has answered so far and is waiting on 1 task it started in the background; the task's answer follows when that work has ended. Cancel the task to stop it."
+	}
+	return fmt.Sprintf("The agent has answered so far and is waiting on %d tasks it started in the background; the task's answer follows when that work has ended. Cancel the task to stop them.", n)
 }
 
 // closeTasksWait is how long a task's end waits for its agent's tasks to

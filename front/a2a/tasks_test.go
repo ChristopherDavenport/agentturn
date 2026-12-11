@@ -87,8 +87,15 @@ func TestATaskStaysWorkingWhileItsAgentsTasksRun(t *testing.T) {
 	started := res.(*a2a.Task)
 	// The first run is over: the model called work and answered its
 	// immediate output.
-	if task := working(t, h, started.ID, model, 2); task.Status.State != a2a.TaskStateWorking {
-		t.Fatalf("with the agent's task running the A2A task is %s, want working", task.Status.State)
+	held := working(t, h, started.ID, model, 2)
+	if held.Status.State != a2a.TaskStateWorking {
+		t.Fatalf("with the agent's task running the A2A task is %s, want working", held.Status.State)
+	}
+	// The caller is told what the task waits on.
+	if m := held.Status.Message; m == nil || !strings.Contains(partsText(m.Parts), "waiting on 1 task") {
+		t.Errorf("the held task's status message = %+v, want it to say what it waits on", m)
+	} else if meta, _ := m.Metadata[MetaHeld].(map[string]any); meta["tasks"] != float64(1) {
+		t.Errorf("the held task's %s = %v, want 1 task", MetaHeld, m.Metadata[MetaHeld])
 	}
 	close(release)
 	task := finalTask(t, h, started.ID)

@@ -29,6 +29,19 @@ versions may break the API.
   used to queue each one's late result, through the host's
   `RedeliverLate`, on an agent about to be dropped. Work that never
   ends holds the task working until the caller cancels it.
+- Added (front/a2a): `MetaHeld`. A task held open for its agent's
+  tasks says so: a working status whose message carries it, with how
+  many tasks the task waits on, and text saying the same.
+- Added (tools/a2a): a call mirrors a held remote task. Where the
+  harness takes tasks, a call whose remote task says it is held
+  (`MetaHeld`) returns with the agent's answer so far and hands the A2A
+  task back as the call's task, under the A2A task's ID: its end, with
+  the agent's last answer, is the call's late result, cancelling it
+  sends tasks/cancel whatever the callee's relation, and the tool finds
+  it again after a restart (`agenttool.TaskResumer`), following it with
+  tasks/get. The call used to wait for the whole of the remote agent's
+  background work. Without tasks, and under `WithBlocking`, it still
+  does. A held status's message is not taken for the agent's answer.
 
 ## v0.0.49 - 2026-12-10
 
