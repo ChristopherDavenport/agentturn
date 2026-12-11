@@ -581,22 +581,28 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 	return r.result(out)
 }
 
-// result is out's result, an input-required error naming r's agent.
+// agentName is the name a text the model reads gives the remote agent:
+// its card's, or the tool's name for a tool made without a card. The
+// tool's name is not the agent's when a host names the tool itself
+// ([WithName]), or reaches several agents through tools of one name.
+func (r *remote) agentName() string {
+	if r.agent != "" {
+		return r.agent
+	}
+	return r.name
+}
+
+// result is out's result, with an error that names an agent naming
+// r's.
 func (r *remote) result(out *outcome) (agenttool.Result, error) {
 	res, err := out.result()
 	var ire *InputRequiredError
 	if errors.As(err, &ire) {
-		ire.Agent = r.agent
-		if ire.Agent == "" {
-			ire.Agent = r.name
-		}
+		ire.Agent = r.agentName()
 	}
 	var nae *NoAnswerError
 	if errors.As(err, &nae) {
-		nae.Agent = r.agent
-		if nae.Agent == "" {
-			nae.Agent = r.name
-		}
+		nae.Agent = r.agentName()
 	}
 	return res, err
 }
@@ -622,10 +628,7 @@ func (r *remote) askEscalated(ctx context.Context, status *a2a.Message) ([]a2a.P
 	if !ok {
 		return nil, false
 	}
-	callee := r.agent
-	if callee == "" {
-		callee = r.name
-	}
+	callee := r.agentName()
 	parts := make([]a2a.Part, 0, len(escalated))
 	for _, e := range escalated {
 		m, _ := e.(map[string]any)
@@ -708,7 +711,7 @@ func (r *remote) detached(ctx context.Context, call agenttool.Call, msg *a2a.Mes
 	select {
 	case info := <-started:
 		return agenttool.Result{
-			Output:  openresponses.FunctionCallOutputData{Text: fmt.Sprintf("agent %s is working on it in the background as task %s; its answer will follow", strconv.Quote(r.name), info.TaskID)},
+			Output:  openresponses.FunctionCallOutputData{Text: fmt.Sprintf("agent %s is working on it in the background as task %s; its answer will follow", strconv.Quote(r.agentName()), info.TaskID)},
 			Details: info,
 		}, nil
 	case e := <-done:

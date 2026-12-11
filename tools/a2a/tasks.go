@@ -136,7 +136,7 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 		if text != "" {
 			text += "\n\n"
 		}
-		text += fmt.Sprintf("[agent %s is still working: its task %s waits on work it started in the background. Its answer will follow as this call's late result; cancelling this call's task stops it.]", strconv.Quote(r.name), out.taskID)
+		text += fmt.Sprintf("[agent %s is still working: its task %s waits on work it started in the background. Its answer will follow as this call's late result; cancelling this call's task stops it.]", strconv.Quote(r.agentName()), out.taskID)
 		handed <- agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: text}, Details: out.info(), Task: t}
 	}
 	type ended struct {
@@ -178,7 +178,7 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 	}
 	first, err := r.client.GetTask(ctx, &a2a.TaskQueryParams{ID: id})
 	if err != nil {
-		return nil, fmt.Errorf("%w: agent %s could not be asked for task %s: %w", agenttool.ErrTaskLost, strconv.Quote(r.name), id, err)
+		return nil, fmt.Errorf("%w: agent %s could not be asked for task %s: %w", agenttool.ErrTaskLost, strconv.Quote(r.agentName()), id, err)
 	}
 	pctx, cut := context.WithCancelCause(context.WithoutCancel(ctx))
 	t := newRemoteTask(id, cut, "")
