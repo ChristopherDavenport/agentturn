@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.52 - 2026-12-11
 
 - Changed (tools/agent): a child that stops without a final answer, at
   its turn limit for one, tells its parent what it had got to. The
