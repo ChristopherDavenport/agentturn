@@ -73,6 +73,10 @@ type ChildInfo struct {
 	// content filter's refusal text.
 	Incomplete *openresponses.IncompleteDetails
 	Refusal    string
+	// prompts is how many of Items open them as the call's prompts,
+	// which are the caller's and not the child's work: the default
+	// WithNoAnswer leaves them out of [PartialWork].
+	prompts int
 }
 
 // InputRequiredError is returned when the child run stopped on calls
@@ -308,9 +312,10 @@ func WithToolName(name string) Option {
 // before a call being no answer, or one that finished with an empty
 // message. The default returns an error naming the agent and the
 // cause, so the model knows the child did not answer rather than
-// reading an empty output as one; a child stopped by a terminating
-// tool result is the exception, whose last output stands as the
-// answer, since the tool answered on the model's behalf. A child the
+// reading an empty output as one, followed by what the child had got
+// to, its last text and the calls it made after it ([PartialWork]);
+// a child stopped by a terminating tool result is the exception, whose
+// last output stands as the answer, since the tool answered on the model's behalf. A child the
 // model's provider refused with its content filter
 // (agentturn.StopContentFilter) is asked about here too, with
 // ChildInfo.Incomplete and ChildInfo.Refusal set; the default fails the
@@ -817,7 +822,7 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 		}
 	}
 	if restored != nil && restored.End != nil {
-		return a.result(restored.End, restored.End.Items)
+		return a.result(restored.End, restored.End.Items, 0)
 	}
 	var seed agentturn.Transcript
 	if a.opts.seed != nil && restored == nil && a.opts.fork == nil {
@@ -1034,7 +1039,11 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 		}
 		return agenttool.Result{}, fmt.Errorf("agent %s: %w", strconv.Quote(a.cfg.Name), err)
 	}
-	return a.result(end, items)
+	opening := 0
+	if restored == nil {
+		opening = len(prompts)
+	}
+	return a.result(end, items, opening)
 }
 
 // restoredAnswers returns the answers that continue a child from rec,
@@ -1067,10 +1076,11 @@ func restoredAnswers(rec *Record, ask bool) ([]agentturn.Answer, []agentturn.Pen
 }
 
 // result is the call's result for the child's run end, items being
-// what the call's runs appended.
-func (a *agentTool) result(end *agentturn.RunEnd, items agentturn.Transcript) (agenttool.Result, error) {
+// what the call's runs appended, the first prompts of them the call's
+// prompts.
+func (a *agentTool) result(end *agentturn.RunEnd, items agentturn.Transcript, prompts int) (agenttool.Result, error) {
 	info := ChildInfo{Agent: a.cfg.Name, RunID: end.RunID, Items: items, Reason: end.Reason, Cause: end.Cause, Pending: end.Pending,
-		Incomplete: end.Incomplete, Refusal: end.Refusal}
+		Incomplete: end.Incomplete, Refusal: end.Refusal, prompts: min(prompts, len(items))}
 	switch end.Reason {
 	case agentturn.ReasonInputRequired:
 		return agenttool.Result{Details: info}, &InputRequiredError{Agent: a.cfg.Name, RunID: end.RunID, Pending: end.Pending}
@@ -1175,7 +1185,7 @@ func (a *agentTool) detachedTask(ctx context.Context, tasks agenttool.Tasks, chi
 			return agenttool.Result{}, fmt.Errorf("agent %s: %w", strconv.Quote(a.cfg.Name), err)
 		}
 		ended <- nil
-		return a.result(end, end.Items)
+		return a.result(end, end.Items, len(prompts))
 	})
 	if err != nil {
 		finish()
@@ -1282,10 +1292,13 @@ func defaultNoAnswer(info ChildInfo) (agenttool.Result, error) {
 	if info.Reason == agentturn.ReasonStopped && info.Cause == agentturn.StopContentFilter {
 		return agenttool.Result{}, errors.New(refusedText(name, info))
 	}
+	// What the child had got to follows the line saying it did not
+	// answer, which stays the error's first line.
+	partial := PartialWork(info.Items[info.prompts:])
 	if info.Cause != "" {
-		return agenttool.Result{}, fmt.Errorf("%s stopped (%s) without a final answer", name, info.Cause)
+		return agenttool.Result{}, fmt.Errorf("%s stopped (%s) without a final answer\n\n%s", name, info.Cause, partial)
 	}
-	return agenttool.Result{}, errors.New(name + " finished without a final answer")
+	return agenttool.Result{}, errors.New(name + " finished without a final answer\n\n" + partial)
 }
 
 // cutNote is the line the parent's model reads after a child's answer

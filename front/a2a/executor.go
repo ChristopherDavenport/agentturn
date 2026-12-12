@@ -13,6 +13,7 @@ import (
 	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/agentturn"
 	"github.com/ChristopherDavenport/agentturn/front/responses"
+	childagent "github.com/ChristopherDavenport/agentturn/tools/agent"
 	"github.com/ChristopherDavenport/openresponses"
 	"github.com/a2aproject/a2a-go/a2a"
 	"github.com/a2aproject/a2a-go/a2asrv"
@@ -1150,7 +1151,15 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 			if msg == nil {
 				msg = a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx)
 			}
-			msg.SetMeta(MetaStopped, map[string]any{"cause": string(out.end.Cause)})
+			stopped := map[string]any{"cause": string(out.end.Cause)}
+			if _, ok := out.end.Answer(); !ok {
+				// The agent gave no answer: the caller is told what it
+				// had got to, as tools/agent tells a local child's
+				// parent, the text the message may hold being no
+				// answer.
+				stopped["partial"] = childagent.PartialWork(out.items)
+			}
+			msg.SetMeta(MetaStopped, stopped)
 		}
 		return e.finish(ctx, reqCtx, q, a2a.TaskStateCompleted, msg)
 	case agentturn.ReasonAborted:

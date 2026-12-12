@@ -33,10 +33,12 @@
 // over an answer it has. A run that stopped short for another cause of
 // its own, its turn limit (agentturn.StopMaxTurns) for one, completes
 // the task too, with the text the agent had written if any, and its
-// status message carries [MetaStopped] with the cause: a completed task
-// with no text is then an agent that gave no answer, not an empty
-// answer, and tools/a2a fails its call on one as tools/agent fails a
-// local child's.
+// status message carries [MetaStopped] with the cause and, when the
+// agent gave no answer, what it had got to ("partial"): a completed task
+// so marked is an agent that gave no answer, not an empty answer nor
+// the preamble it wrote before a call, and tools/a2a fails its call on
+// one as tools/agent fails a local child's, with the same account of
+// its partial work.
 //
 // A task keeps its artifacts, so under a configuration with an
 // OutputGuard the executor does not stream a message's text: it writes

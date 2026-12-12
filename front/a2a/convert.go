@@ -40,7 +40,13 @@ const (
 	MetaHeld = "agentturn.held"
 	// MetaStopped, on a completed status message, says the run ended
 	// stopped rather than done, at its turn limit for one: a JSON
-	// object with "cause", the agentturn.StopCause. It is not set for a
+	// object with "cause", the agentturn.StopCause, and, when the agent
+	// gave no answer (agentturn.RunEnd.Answer), "partial": what it had
+	// got to, tools/agent's PartialWork of the task's runs, its last
+	// text bounded and the calls it made after it, so a caller can tell
+	// its model as tools/agent tells a local child's parent. A message
+	// with "partial" is no answer, whatever text it holds; a server
+	// older than "partial" sends only the cause. It is not set for a
 	// stop that has a state or a member of its own (a guard's or the
 	// content filter's refusal, an answer cut at the output limit under
 	// [MetaIncomplete]), for a guard's stop after an answer, nor for a

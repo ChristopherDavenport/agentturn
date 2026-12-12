@@ -5,6 +5,33 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Changed (tools/agent): a child that stops without a final answer, at
+  its turn limit for one, tells its parent what it had got to. The
+  default `WithNoAnswer` error keeps its first line, `agent "x" stopped
+  (max_turns) without a final answer`, and follows it with a block
+  framed as the child's partial work, not an answer: the text of its
+  last assistant message that has any (its last 4 KiB, saying so when
+  cut), or that it wrote no text, and the function calls it made after
+  that text (the last 5, each as its name and the first 200 bytes of its
+  arguments, saying where a cut is made). The call's prompts, a parent
+  conversation `WithCallConfig` copies among them, are not read as the
+  child's work. A terminating result and a content-filter refusal read
+  as before.
+- Added (tools/agent): `PartialWork(items)`, that block, for a host's
+  own `WithNoAnswer`, and its bounds `PartialTextBytes`, `PartialCalls`
+  and `PartialArgsBytes`.
+- Added (front/a2a): a task whose run stopped without an answer carries
+  `PartialWork` of its runs as `"partial"` in its `MetaStopped` object;
+  the status message is as before.
+- Changed (tools/a2a): `NoAnswerError` has `Partial`, the remote's
+  `"partial"`, which its text follows after a blank line. A stopped
+  task that says what its agent had got to fails the call even when it
+  holds text: the preamble an agent wrote before its last call is
+  partial work, not an answer, as it is for a local child. A server
+  that sends only the cause reads as before (text is the answer).
+
 ## v0.0.51 - 2026-12-11
 
 - Added (tools/a2a): an agent served in this process, reached as a
