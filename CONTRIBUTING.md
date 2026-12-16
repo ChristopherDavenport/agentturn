@@ -67,6 +67,18 @@ publishes a GitHub release per tag, and the Go module proxy picks the
 versions up. Before v1.0.0 the API may change between minor versions;
 the changelog records every break.
 
+The same release can run on GitHub instead of here, from the Actions tab's
+*Cut release* or with
+
+```sh
+gh workflow run cut-release.yml -f version=v0.1.0 -f dry_run=true
+```
+
+`dry_run` does everything, `make check` included, but publish; leave it
+out to release. An optional `trailer` ends the release commit. The job runs
+`make release` on `main` and publishes the GitHub releases itself, since a
+push made by a workflow does not start the release workflow.
+
 
 `make release-guard TAG=<tag>` is what stands between a mistake and a
 permanent one, and `make release` runs it for every tag it writes. It
