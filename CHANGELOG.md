@@ -5,6 +5,118 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed (front/a2a): the processes and other tasks an agent had running
+  no longer die when its task stops input-required. The executor closed
+  the agent's tasks with the question and built a new agent for the
+  answer, so every process left running died at the next approved call.
+  While tasks are in motion the agent is now parked under the A2A task,
+  with its tasks and its record, and the message that answers resumes
+  it, without calling `RecorderFor` again, under the configuration and
+  the context values it was parked with. A cancel, a message of another
+  task of the conversation that is taken, the end of the run's context,
+  the bound or `Close` ends the park, and the result of work that
+  finished meanwhile is then lost; with nothing in motion nothing is
+  kept. A host that relies on the record being let go of when the
+  question is asked sees it held until the park ends.
+- Added (front/a2a): `WithParkedFor(d)` and `DefaultParkedFor` (1
+  hour), how long a parked agent waits for the answer. After it the
+  agent's tasks are ended and a later answer runs on a new agent from
+  the stored conversation; a negative `d` parks no agent.
+- Added (front/a2a): `WithMaxParked(n)` and `DefaultMaxParked` (64), how
+  many agents may be parked at once. Past it a task that stops for input
+  parks none, and its tasks end with the question; a negative `n` sets no
+  limit.
+- Added (front/a2a): `Executor.Close(ctx)` ends every parked agent and
+  parks none afterwards. Tasks with a run in flight are not its concern.
+- Added (tools/a2a): interim reports. A call that handed back a held
+  remote task emits each further answer of the agent as an event,
+  `agent.report` (`ReportEvent`), on the call's inbox
+  (`agenttool.EventsFrom`): at each new held status after the hand-off
+  (a resumed task's, the first it reads), the assistant text that arrived
+  since the previous report or the hand-off, with the agent's name and
+  the A2A task ID, the id the task's ID and a counter. A call that is
+  the work of a local task, with an inbox and a task ID, and so follows
+  the remote task to its end (dax's background message to a peer), has
+  every held status reported, the first included: it is the answer so
+  far, which nobody has read. The text is cut at `ReportTextBytes`
+  (16 KiB) with a line saying how many of how many bytes are shown and
+  that the rest was not delivered and can be asked of the agent; the
+  final result does not hold it. Text between two held statuses that is
+  empty emits nothing. A poll reports what its snapshots hold, so
+  answers between two reads are one report.
+- Changed (tools/a2a): the result of a call that handed its task back,
+  or reported, is all the assistant text since its last boundary (the
+  hand-off, or the last report that was delivered), not the final status
+  message alone: two jobs that end together leave no held status for the
+  first's answer, which was then in the artifacts and in neither a
+  report nor the result. The final message is not repeated when it is
+  the end of that text, and follows after a blank line when it is not;
+  with no unreported text the result is the final message, as before. A
+  failed, rejected, canceled or input-required result carries the
+  unreported answers before its own text. A call that never handed back
+  or reported keeps its result exactly; so does a report whose emit
+  failed, its text stays for the result. The progress text stops growing
+  once the call has returned.
+- Changed (agentturn): under `Config.Events`, a call that hands back a
+  task of another owner keeps its inbox open: it is bound to the task
+  (origin, the call's consent, the call's base context) in one step and
+  ended when the task is forgotten, so the remote agent's later events
+  may start a run as a local task's do; those emitted before the call
+  returned stay the call's, their trigger too, but those still queued
+  when the task is bound may start a run once the call's consent is not
+  empty (they were queued as a call's, which starts none, so a run that
+  ended at `MaxTurns` with one queued left an idle agent asleep on it),
+  unless an abort has come since. A call that hands back no such task is
+  as before. An inbox no task takes is ended with the batch, and a task
+  handed back after `CloseTasks` ends its inbox too.
+- Documented (front/a2a): the held status is written after every run a
+  late result starts that ends while other tasks remain.
+- Changed (front/a2a): under `WithEscalation`, a call the policy held
+  only beside an asked one is released whatever the caller answers: a
+  caller's refusal refuses the asked call alone and the calls held
+  beside it run, as in the primary's loop, where a plain refusal
+  refuses its own call and only an answer that ends the turn refuses
+  the held ones (agentpolicy's `Engine.Release`). They were refused
+  unrun, `not run: the caller <principal> refused the call this one was
+  held beside`, or the hold's `DeclineText`; the hold's `DeclineText`
+  now words only a refusal of the asked call. An approval is released
+  as before. The executor's own hold of a call the hook allowed or did
+  not decide, made after an asked one in the same response (so none runs
+  ahead of a call the model made before it), changed the same way: it is
+  for that order, and the answers release the call whether the caller
+  accepted or refused the asked one (a refusal refused it unrun before).
+  The docs (RFC 0001, front/a2a) say so.
+- Changed (tools/agent): under `WithAskParent`, a call the child's
+  policy held only beside asked ones is released once every call asked
+  about in its batch was answered, a plain decline included, as in the
+  primary's loop and front/a2a: a decline refuses its own call alone and
+  the held calls run. It was refused unrun once one asked call was
+  declined, `not run: the call this one was held beside was declined
+  when asked`. A held call is refused unrun, by the policy, only when
+  an answer ended the turn (a call, accepted or declined, whose decision
+  carries `Terminate`, as agentpolicy reads any answer that carries it;
+  an accept of a deferral that carried it counted as an accept before), now `not run: the turn was stopped by the answer to the
+  call this one was held beside` unless the hold gave a `DeclineText`;
+  a cancel, a failure to ask or no elicitor leaves them held with the
+  asked call as before. RFC 0001, Nested calls and Composition, state
+  the one rule, without a new draft number; the `ToolDecision.Held`
+  and `DeclineText` docs, `ChainBeforeToolCall` and the session
+  `DeclineTextMember` say where a hold's decline text is read.
+- Fixed (tools/a2a): the text built from a task's artifacts joins
+  separate assistant messages, separate artifacts, with a blank line, as
+  tools/agent does for a local child, not with nothing: a final or
+  so-far answer read `nowdone` for `now` and `done`. The progress updates
+  of a streaming call, the call's result when the answer is the
+  artifacts (no final message and no status text), the question an
+  input-required task asks, the text of a failure, the refusal a
+  rejected task carries, the output a held task's hand-off returns and
+  `Answer` all read the joined text; an artifact with no text adds no
+  gap, and the chunks of one artifact are joined as they were. The
+  final message and the status message still come first, and a
+  `NoAnswerError`'s partial text is the server's own.
+
 ## v0.0.52 - 2026-12-11
 
 - Changed (tools/agent): a child that stops without a final answer, at

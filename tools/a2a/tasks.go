@@ -102,6 +102,8 @@ func (c *callState) handOff(out *outcome) {
 	c.returned = true
 	c.mu.Unlock()
 	c.handed = true
+	// The answer so far goes with the call; the reports follow from here.
+	out.markReported()
 	c.hand(out)
 }
 
@@ -188,7 +190,10 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 		defer cut(nil)
 		var out outcome
 		var err error
-		if !out.absorb(first) {
+		final := out.absorb(first)
+		// What the task held when it was found again is not a report.
+		out.markReported()
+		if !final {
 			err = r.poll(pctx, &out, c)
 		}
 		switch {

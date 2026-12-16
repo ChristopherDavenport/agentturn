@@ -25,6 +25,12 @@ import (
 // canceled the task, so the record holds why, the stored conversation
 // holds no unanswered call, and the conversation's next message starts
 // clean. See the package documentation's section on cancel.
+//
+// A task its last run left input-required with its agent's tasks still
+// running has its agent parked (see [WithParkedFor]): the cancel ends the
+// agent's tasks first, so nothing wakes it, then lets go of the record
+// the agent holds, and only then settles the calls under a record of its
+// own, so two are never attached to the session.
 func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q eventqueue.Queue) error {
 	ctx, principal, err := e.authenticated(ctx)
 	if err != nil {
@@ -37,14 +43,35 @@ func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q 
 	// up still has the calls settled. The settlement calls no model, and
 	// the context keeps the caller's trigger.
 	ctx = context.WithoutCancel(ctx)
-	cancel, release := e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
+	cancel, release, park, wait := e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
+	for wait != nil {
+		// The task's park is still to be ended, or the conversation's is
+		// ending: the cancel waits, and claims again. The wait is not
+		// bound by the caller's context, since a cancel settles even if
+		// the caller hangs up, so a host's detach that never returns
+		// holds it.
+		select {
+		case <-wait.free:
+		case <-wait.ended:
+		}
+		cancel, release, park, wait = e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
+	}
 	if cancel != nil {
 		cancel()
 	}
-	// The steers the task kept for its answers go with it.
-	e.dropOwed(reqCtx.ContextID, reqCtx.TaskID)
 	if release != nil {
 		defer release()
+	}
+	// The steers the task kept for its answers go with it.
+	e.dropOwed(reqCtx.ContextID, reqCtx.TaskID)
+	if park != nil {
+		// Its tasks end first, so nothing wakes the agent, and then
+		// its record lets go of the session, which the settlement below
+		// attaches another to.
+		park.unwatch()
+		park.end()
+	}
+	if release != nil {
 		if err := e.settle(ctx, reqCtx, principal); err != nil {
 			return err
 		}
@@ -81,30 +108,51 @@ func (e *Executor) markCanceled(contextID string, task a2a.TaskID, now time.Time
 	e.canceled[contextID] = canceledMark{task: task, at: now}
 }
 
+// cancelWait is what a cancel waits on before it claims again: free is
+// closed when the conversation is let go of, and ended, nil without a
+// park of the task, when that park has ended.
+type cancelWait struct{ free, ended <-chan struct{} }
+
 // claimCancel returns the cancel of the task's run when one is active.
 // Otherwise it claims the task's conversation, as a message's task
-// does, and returns the function that frees it; or neither, when
-// another task is in flight on the conversation, which by its end
-// answers the calls this task left or lists them as its own. Looking
+// does, and returns the function that frees it, and the task's park,
+// which is then the cancel's to end.
+//
+// A conversation that is held is not claimed. With the task's agent
+// parked on it, or while its holder is ending a park, the caller is told
+// what to wait on, since a cancel ends its own task's park and ends it
+// only with the conversation held. With neither, another task is in
+// flight on the conversation, which by its end answers the calls this
+// task left or lists them as its own, and nothing is returned. Looking
 // for the run and claiming are one step, so no run starts between them.
-func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.CancelFunc, func()) {
+func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.CancelFunc, func(), *parked, *cancelWait) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if cancel := e.cancels[task]; cancel != nil {
-		return cancel, nil
+		return cancel, nil, nil, nil
 	}
-	if contextID == "" || e.busy[contextID] {
-		return nil, nil
+	if contextID == "" {
+		return nil, nil, nil, nil
 	}
-	if e.busy == nil {
-		e.busy = map[string]bool{}
+	if held := e.busy[contextID]; held != nil {
+		if p := e.parks[task]; p != nil {
+			return nil, nil, nil, &cancelWait{free: held.done, ended: p.ended}
+		}
+		if held.ending {
+			return nil, nil, nil, &cancelWait{free: held.done}
+		}
+		return nil, nil, nil, nil
 	}
-	e.busy[contextID] = true
+	e.take(contextID)
+	// The agent the task left parked is the cancel's to end, whose tasks
+	// no answer will wait for now.
+	park := e.parks[task]
+	delete(e.parks, task)
 	return nil, func() {
 		e.mu.Lock()
-		delete(e.busy, contextID)
-		e.mu.Unlock()
-	}
+		defer e.mu.Unlock()
+		e.letGo(contextID)
+	}, park, nil
 }
 
 // settle refuses the calls an input-required task left pending in its
@@ -179,12 +227,20 @@ func (e *Executor) settle(ctx context.Context, reqCtx *a2asrv.RequestContext, pr
 		text = "the caller " + principal + " canceled the task, so this call was not run"
 	}
 	answers := make([]agentturn.Answer, 0, len(pending))
+	refused := make(map[string]bool, len(pending))
 	for _, fc := range pending {
+		refused[fc.CallID] = true
 		answers = append(answers, agentturn.Refuse(&openresponses.FunctionCallOutput{CallID: fc.CallID, Output: openresponses.FunctionCallOutputData{Text: text}}).WithReason(text))
+	}
+	// A message that was refused leaves another task's agent parked,
+	// with its record on the session, and the calls it waits on are the
+	// ones settled here: it ends first.
+	for _, o := range e.takeOthers(reqCtx.ContextID, reqCtx.TaskID) {
+		o.end()
 	}
 	// The tools a message declared are not offered: the run makes no
 	// request, and an output answers a call whatever tool it named.
-	agent := agentturn.New(e.runConfig(e.startFor(ctx, transcript), e.callerTools), agentturn.WithTranscript(transcript))
+	agent := agentturn.New(e.runConfig(e.startFor(ctx, transcript), newOfferedTools(e.callerTools)), agentturn.WithTranscript(transcript))
 	runCtx := ctx
 	if e.recorderFor != nil {
 		rctx, detach, err := e.recorderFor(ctx, reqCtx.ContextID, agent)
@@ -221,9 +277,11 @@ func (e *Executor) settle(ctx context.Context, reqCtx *a2asrv.RequestContext, pr
 		if err != nil {
 			return fmt.Errorf("load escalated calls of %q: %w", reqCtx.ContextID, err)
 		}
+		// The calls just refused are nobody's to answer any more, those
+		// another task put to its caller included.
 		var rest []Escalated
 		for _, c := range all {
-			if c.Task != string(reqCtx.TaskID) {
+			if c.Task != string(reqCtx.TaskID) && (c.Call == nil || !refused[c.Call.CallID]) {
 				rest = append(rest, c)
 			}
 		}

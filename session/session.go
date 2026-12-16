@@ -800,7 +800,7 @@ const HeldMember = "agentturn:held"
 // host's text for a declined question about the call
 // ([agentturn.ToolDecision.DeclineText]), which the asking model reads
 // in place of the loop's own, and which a call held beside it reads
-// when its batch is refused. [Pending] reads it back onto the call's
+// when an answer that ended the turn refuses its batch. [Pending] reads it back onto the call's
 // Decision.
 const DeclineTextMember = "agentturn:decline_text"
 

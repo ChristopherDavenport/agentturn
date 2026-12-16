@@ -198,7 +198,7 @@ func TestAskCallerAnswersARemotesEscalation(t *testing.T) {
 		{name: "allowed, who decided sent", answer: &agenttool.Answer{Action: agenttool.ActionAccept}, opts: []Option{WithSendBy()}, chosen: true, ran: 1, want: "remote read: refunded 5", by: agenttool.ByHuman},
 		{name: "nobody to ask", input: true},
 		{name: "a held sibling runs with the accept", answer: &agenttool.Answer{Action: agenttool.ActionAccept}, sibling: true, ran: 1, siblingRan: 1, want: "remote read: refunded 5 | read_ledger ran"},
-		{name: "a held sibling is refused with the decline", answer: &agenttool.Answer{Action: agenttool.ActionDecline}, sibling: true, want: "remote read: the caller alice refused this call | not run: the caller alice refused the call this one was held beside"},
+		{name: "a held sibling runs beside the decline", answer: &agenttool.Answer{Action: agenttool.ActionDecline}, sibling: true, siblingRan: 1, want: "remote read: the caller alice refused this call | read_ledger ran"},
 		{name: "nobody to ask, the hook answers", hooked: true, want: "remote read: the caller alice refused this call; the caller said: the hook says no"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

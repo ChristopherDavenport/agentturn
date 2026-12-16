@@ -160,8 +160,8 @@ func ChainShouldStopAfterTurn(fns ...func(context.Context, TurnInfo) (bool, erro
 // about it wins, with its reason, subject and decline text. The decline
 // text comes only from a deferral of the kind that stands: for a call
 // asked about, the first among the deferrals that ask, never a hold's,
-// which is worded for a refusal beside a declined sibling; for a held
-// call, the first among the holds. The first note stands, and
+// which is worded for the refusal of a held call, by an answer that
+// ended the turn; for a held call, the first among the holds. The first note stands, and
 // Terminate is set when any decision sets it. Arguments a decision rewrites are passed to the
 // hooks after it, so each sees what the call will actually run with and
 // the last rewrite is what the tool receives. The first error stops the

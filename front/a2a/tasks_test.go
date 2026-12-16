@@ -162,7 +162,7 @@ func TestACancelEndsATaskHeldForItsAgentsTasks(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		exec.mu.Lock()
-		busy := exec.busy[started.ContextID]
+		busy := exec.busy[started.ContextID] != nil
 		exec.mu.Unlock()
 		if !busy {
 			break
@@ -304,7 +304,7 @@ func TestACancelMidRunQueuesNoLateResult(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		exec.mu.Lock()
-		busy := exec.busy[started.ContextID]
+		busy := exec.busy[started.ContextID] != nil
 		exec.mu.Unlock()
 		if !busy {
 			break
@@ -319,5 +319,156 @@ func TestACancelMidRunQueuesNoLateResult(t *testing.T) {
 	}
 	if !keeps.Load() {
 		t.Errorf("the task's agent cancels its tasks on an abort, which queues their late results; want them left to the task's end")
+	}
+}
+
+// threeJobs is a model that, on the user's "go", calls "work" for each
+// job it names, answers the outputs "started", and each late result it is
+// told of "late: " with the result's last line, the lines of the results
+// it takes in one run joined by " + ".
+type threeJobs []string
+
+func (m threeJobs) CreateStream(_ context.Context, req openresponses.Request, sink openresponses.EventSink) error {
+	em := openresponses.NewEmitter(sink, openresponses.NewResponse(req))
+	say := func(text string) error {
+		w, err := em.Message(openresponses.PhaseFinalAnswer)
+		if err != nil {
+			return err
+		}
+		if err := w.Text(text); err != nil {
+			return err
+		}
+		if err := w.Close(); err != nil {
+			return err
+		}
+		return em.Complete()
+	}
+	switch it := req.Input[len(req.Input)-1].(type) {
+	case *openresponses.FunctionCallOutput:
+		return say("started")
+	case *openresponses.Message:
+		if strings.Contains(it.Text(), "late result") {
+			var lines []string
+			for i := len(req.Input) - 1; i >= 0; i-- {
+				msg, ok := req.Input[i].(*openresponses.Message)
+				if !ok || !strings.Contains(msg.Text(), "late result") {
+					break
+				}
+				text := msg.Text()
+				lines = append([]string{text[strings.LastIndex(text, "\n")+1:]}, lines...)
+			}
+			return say("late: " + strings.Join(lines, " + "))
+		}
+		for _, job := range m {
+			w, err := em.FunctionCall("", "work")
+			if err != nil {
+				return err
+			}
+			if err := w.Arguments(`{"job":"` + job + `"}`); err != nil {
+				return err
+			}
+			if err := w.Close(); err != nil {
+				return err
+			}
+		}
+	}
+	return em.Complete()
+}
+
+// TestAHeldTaskIsHeldAgainAfterEveryAnswerWhileJobsRemain: each run a
+// late result starts that ends while other tasks of the agent remain is
+// followed by a held status, also when two jobs end together and the
+// executor takes several run ends at once, and every run's answer is in
+// the task's artifacts before it, so a caller that reads a report at each
+// held status misses none.
+func TestAHeldTaskIsHeldAgainAfterEveryAnswerWhileJobsRemain(t *testing.T) {
+	release := map[string]chan struct{}{"a": make(chan struct{}), "b": make(chan struct{})}
+	work := agenttool.NewFunc("work", "works in the background", nil, func(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
+		args, err := agenttool.Decode[struct {
+			Job string `json:"job"`
+		}](call.Args)
+		if err != nil {
+			return agenttool.Result{}, err
+		}
+		return agenttool.RunAsTask(ctx, agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "started"}}, func(ctx context.Context) (agenttool.Result, error) {
+			select {
+			case <-release[args.Job]:
+				return agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: args.Job + " done"}}, nil
+			case <-ctx.Done():
+				return agenttool.Result{}, ctx.Err()
+			}
+		})
+	})
+	exec := New(agentturn.Config{Model: threeJobs{"a", "b", "forever"}, Tools: []agenttool.Tool{work}, Tasks: true})
+	h := exec.RequestHandler()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	type seen struct {
+		held     bool
+		artifact string
+	}
+	events := make(chan seen, 64)
+	taskID := make(chan a2a.TaskID, 1)
+	go func() {
+		defer close(events)
+		named := false
+		for ev, err := range h.OnSendMessageStream(ctx, &a2a.MessageSendParams{Message: userMessage("go")}) {
+			if err != nil {
+				return
+			}
+			if info := ev.TaskInfo(); info.TaskID != "" && len(taskID) == 0 && !named {
+				named = true
+				taskID <- info.TaskID
+			}
+			switch e := ev.(type) {
+			case *a2a.TaskStatusUpdateEvent:
+				if e.Status.Message != nil {
+					if _, ok := e.Status.Message.Metadata[MetaHeld]; ok {
+						events <- seen{held: true}
+					}
+				}
+			case *a2a.TaskArtifactUpdateEvent:
+				if e.Artifact != nil {
+					events <- seen{artifact: partsText(e.Artifact.Parts)}
+				}
+			}
+		}
+	}()
+	id := <-taskID
+	// The first run's answer, and the task held for its three jobs.
+	var log []seen
+	next := func(what string) seen {
+		t.Helper()
+		select {
+		case s, ok := <-events:
+			if !ok {
+				t.Fatalf("the stream ended waiting for %s: %+v", what, log)
+			}
+			log = append(log, s)
+			return s
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s: %+v", what, log)
+		}
+		return seen{}
+	}
+	for s := next("the first held status"); !s.held; s = next("the first held status") {
+	}
+	close(release["a"])
+	close(release["b"])
+	// Every answer of the jobs that ended arrives in artifacts, and a held
+	// status follows the last of them.
+	text, lastArtifact := "", -1
+	for len(log) < 60 && !(strings.Contains(text, "a done") && strings.Contains(text, "b done")) {
+		if s := next("both answers"); s.artifact != "" {
+			text += s.artifact
+			lastArtifact = len(log) - 1
+		}
+	}
+	for len(log)-1 <= lastArtifact || !log[len(log)-1].held {
+		next("a held status after the last answer")
+	}
+	if _, err := h.OnCancelTask(ctx, &a2a.TaskIDParams{ID: id}); err != nil {
+		t.Fatal(err)
 	}
 }

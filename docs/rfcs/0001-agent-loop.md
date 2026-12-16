@@ -1773,9 +1773,10 @@ as if the model had asked for it under the call in flight:
   holds wherever a call is asked about through the loop's question: a
   child run's call, a front's own held call. A front that escalates a
   call to its caller instead MUST use the decline text when the caller
-  refuses it, the caller's note after it named for the caller, and a
-  call held beside it reads its own hold's decline text. Without an elicitor, or on a cancel or a
-  failure to ask, the hook's deferral refuses the call, and the error
+  refuses it, the caller's note after it named for the caller; a call
+  held beside it is not refused by that refusal, which refuses its
+  own call alone (see Composition). Without an elicitor, or on a
+  cancel or a failure to ask, the hook's deferral refuses the call, and the error
   reads `a nested call cannot be deferred to the caller: ` and the
   reason. The decision's note and terminate hint are ignored;
 - `tool_start` and `tool_end` are raised with **parent** naming the
@@ -1880,12 +1881,19 @@ An agent stands in four places inside another system:
   reads what the answerer said; a call held only beside an asked one
   is not asked about, and its fate is its batch's answers: it is
   released, as the policy decided it, once every call asked about in
-  its batch was accepted, and refused unrun, by the policy, once one
-  was declined, with its own hold's decline text when it has one; a
-  front that escalates held calls to its caller
-  settles them the same way, and holds beside an asked call each call
+  its batch was answered, a plain decline included, since a plain
+  refusal refuses its own call alone and the calls held beside it run,
+  as they do in a run whose person declines a call; only an answer
+  that ends the turn refuses them unrun, by the policy, with its own
+  hold's decline text when it has one, and when nobody answered, a
+  cancel or a failure to ask, they stay held with the call asked
+  about; a front that escalates held calls to its caller
+  settles them the same way, a caller's refusal not ending the turn,
+  and holds beside an asked call each call
   of its batch the hook let run after it, so that none runs ahead of a
-  call the model made before it or after the caller refused that one.
+  call the model made before it: the hold is for the order, not for the
+  caller's answer, which releases them, a refusal of the asked call
+  included.
   The call
   fails with input-required only when there is nobody to ask, no
   elicitor, a failure to ask or a cancel: an error that says so and
@@ -2349,7 +2357,8 @@ recorder SHOULD write a deferral's decline text as the hold
 `decision`'s `agentturn:decline_text` member, a string, and a reader
 that seeds pending calls SHOULD read it back onto the decision, so a
 call reopened from the record is refused in the host's words, a
-child's held call beside a declined sibling among them (#304).
+child's held call beside a sibling an answer that ended the turn
+refused among them (#304).
 
 ## Bindings
 

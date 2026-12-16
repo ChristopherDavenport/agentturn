@@ -138,9 +138,12 @@ func (e *InputRequiredError) PendingCalls() []agentturn.WaitingCall {
 // holds only beside an asked one (ToolDecision.Held) is not asked
 // about: its batch's answers decide it, and it is released, approved
 // as the policy decided it with a resume of the child, once every call
-// asked about in its batch was accepted, or refused unrun, by the
-// policy, once one was declined. Only when nobody answered does it stay
-// held.
+// asked about in its batch was answered, accepted or plainly declined:
+// a decline refuses its own call alone, as in the primary's loop
+// (agentpolicy's Engine.Release). Only an answer that ends the turn, one
+// whose decision carries Terminate, declined or accepted, refuses the
+// held calls unrun, by the policy. When nobody answered, a cancel, a failure to
+// ask or no elicitor, they stay held with the call asked about.
 // Only when there is nobody to ask, no elicitor on the call's context,
 // a failure to ask or a cancel, does the deferral stand, the child end
 // input-required and the call fail with an [*InputRequiredError]. The
@@ -150,19 +153,23 @@ func WithAskParent() Option { return func(o *options) { o.askParent = true } }
 
 // askLog wraps a child's BeforeToolCall for [WithAskParent] and keeps
 // what the asking decided, batch by batch, so a call the policy held
-// only beside asked ones is released when, and only when, every call
-// asked about in its batch was accepted, and refused when one was
-// declined.
+// only beside asked ones is released once every call asked about in its
+// batch was answered, whether accepted or plainly declined, and refused
+// unrun only when an answer ended the turn.
 type askLog struct {
 	mu sync.Mutex
-	// batches counts, by batch, the calls asked about and those
-	// accepted.
+	// batches counts, by batch, the calls asked about and how each was
+	// answered.
 	batches map[string]*askedBatch
 	// held maps a held call's ID to its batch.
 	held map[string]string
 }
 
-type askedBatch struct{ asked, accepted, declined int }
+// askedBatch counts a batch's asked calls and their answers: accepted,
+// declined plainly, and stopped, declined with a decision that ends the
+// turn. A cancel, a failure to ask or no elicitor is none of them: the
+// call stays asked.
+type askedBatch struct{ asked, accepted, declined, stopped int }
 
 // batchKey names the batch a call is decided in: its first call.
 func batchKey(info agentturn.ToolCallInfo) string {
@@ -216,9 +223,15 @@ func (l *askLog) wrap(hook func(context.Context, agentturn.ToolCallInfo) (*agent
 			return d, nil
 		}
 		l.mu.Lock()
-		if decided.Action == agentturn.Allow {
+		switch {
+		case decided.Terminate:
+			// Any answer that carries Terminate ends the turn, as
+			// agentpolicy reads it: an accepted call too, when the
+			// deferral it answered said so, for the decision keeps it.
+			b.stopped++
+		case decided.Action == agentturn.Allow:
 			b.accepted++
-		} else {
+		default:
 			b.declined++
 		}
 		l.mu.Unlock()
@@ -228,9 +241,11 @@ func (l *askLog) wrap(hook func(context.Context, agentturn.ToolCallInfo) (*agent
 
 // releases returns the answers that settle pending, when every call
 // pending is one the policy held and every call asked about in its
-// batch was answered: an approval as the policy decided when all were
-// accepted, and a refusal, unrun, by the policy, when one was declined.
-// false otherwise, nobody having answered, the run's end standing.
+// batch was answered: an approval as the policy decided, whether the
+// asked calls were accepted or plainly declined, and a refusal, unrun,
+// by the policy, only when an answer ended the turn. false otherwise,
+// nobody having answered (a cancel, a failure to ask), the run's end
+// standing.
 func (l *askLog) releases(pending []agentturn.PendingCall) ([]agentturn.Answer, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -244,15 +259,15 @@ func (l *askLog) releases(pending []agentturn.PendingCall) ([]agentturn.Answer, 
 		}
 		key, ok := l.held[p.Call.CallID]
 		b := l.batches[key]
-		if !ok || b == nil || b.asked == 0 || b.accepted+b.declined != b.asked {
+		if !ok || b == nil || b.asked == 0 || b.accepted+b.declined+b.stopped != b.asked {
 			return nil, false
 		}
-		if b.declined > 0 {
-			// The host's own words for a decline, where its hold gave
-			// them, stand for the loop's here too.
+		if b.stopped > 0 {
+			// The turn is over: the host's own words for the refusal,
+			// where its hold gave them, stand for the loop's here too.
 			text := p.Decision.DeclineText
 			if text == "" {
-				text = "not run: the call this one was held beside was declined when asked"
+				text = "not run: the turn was stopped by the answer to the call this one was held beside"
 			}
 			answers = append(answers, agentturn.Output(&openresponses.FunctionCallOutput{CallID: p.Call.CallID, Output: openresponses.FunctionCallOutputData{Text: text}}).WithBy(agenttool.ByPolicy).WithReason(text))
 			continue
@@ -1013,10 +1028,10 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 		items = end.Items
 	}
 	// Calls the child's policy held only beside asked ones are released
-	// once every call asked about in their batch was accepted, and
-	// refused once one was declined, as a front settles them with the
-	// answers; the resume continues the same call's work at the leaf,
-	// so it is not marked a retry.
+	// once every call asked about in their batch was answered, a plain
+	// decline included, and refused only once an answer ended the turn,
+	// as a front settles them with the answers; the resume continues
+	// the same call's work at the leaf, so it is not marked a retry.
 	for err == nil && asks != nil && end != nil && end.Reason == agentturn.ReasonInputRequired {
 		answers, ok := asks.releases(end.Pending)
 		if !ok {

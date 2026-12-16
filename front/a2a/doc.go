@@ -173,15 +173,20 @@
 // as the policy decided it, its rewrite of the arguments, which the
 // question shows, and its note included. A call the policy held only
 // beside an asked one is not put to the caller; the policy releases it
-// with the caller's answers when every approval accepts, and it is
-// refused unrun when the caller refused one. The executor holds a call
+// with the caller's answers, whatever they are: a refusal refuses the
+// call asked about alone and the calls held beside it run, as they do
+// when a person declines in the primary's loop (a plain refusal there
+// refuses its own call only; an answer that ends the turn refuses the
+// rest, and a caller's refusal does not). The executor holds a call
 // so itself when the policy does not: a hook that decides each call
 // alone lets a call run that the model made after one the caller is
 // asked about, in the same response, and that call would run ahead of
-// the one before it, and run even if the caller then refuses. Such a
-// call, which the hook allowed or did not decide, waits beside the
-// asked one with the decision the hook gave it, its rewrite and its
-// note kept. A call allowed before the asked one in the response runs
+// the one before it. The hold is for that order, not for the caller's
+// answer: the call is released with the answers whether the caller
+// accepted the asked call or refused it, and refused only when an
+// answer ends the turn. Such a call, which the hook allowed or did not
+// decide, waits beside the asked one with the decision the hook gave
+// it, its rewrite and its note kept. A call allowed before the asked one in the response runs
 // at once, a blocked call is blocked at once, and a nested call is
 // never held. The run the answer resumes is under the caller's principal,
 // and the caller's note reaches the model as the caller's words, in the
@@ -197,7 +202,8 @@
 //
 // tasks/cancel on a task with a run in flight aborts the run, and the
 // task ends canceled. A task its last run left input-required has no
-// run: its calls are pending in the conversation, the caller's own and
+// run (an agent kept parked for it, below, has its tasks ended and its
+// record let go of first): its calls are pending in the conversation, the caller's own and
 // those put to it under [WithEscalation], and a caller that gives the
 // task up no longer asks for them. The cancel settles them before the
 // task ends canceled, while the conversation waits on the task
@@ -274,8 +280,8 @@
 // agenttool RFC 0002) a call may answer at once and hand back work that
 // ends later, whose end the agent delivers as a late result, starting a
 // run of its own when it is idle. The executor makes an agent for each
-// A2A task and lets go of it when that task ends, so the A2A task is
-// what waits: after a run that ended with an answer it stays working
+// A2A task and lets go of it when that task ends (a task that stops for
+// input may keep it, below), so the A2A task is what waits: after a run that ended with an answer it stays working
 // while the agent's tasks are in motion (agentturn's
 // Agent.WaitForTasks), each run a late result starts is the task's,
 // relayed, recorded and stored as the first, and the last run's answer
@@ -283,23 +289,64 @@
 // status whose message carries [MetaHeld], with how many tasks it waits
 // on, so a caller can wait, cancel, or, as tools/a2a does where its
 // harness takes tasks, return from its own call and follow the task in
-// the background. A cancel of the task ends the wait and aborts a run in
+// the background. The status is written again after each run a late
+// result starts that ends while other tasks of the agent remain, the
+// run's answer already in the task's artifacts, also when several
+// results arrive together and their runs end at once: each such status
+// ends one answer of the agent, so a caller that follows the task reads
+// the answers as they come, as tools/a2a does, and not only the task's
+// last. A cancel of the task ends the wait and aborts a run in
 // flight, and under [WithDeliverWhileBusy] a steer delivered meanwhile
 // is taken at once, by a run of the task, which then waits again. Work
 // that never ends, a server a tool started, holds the task working
 // until the caller cancels it.
 //
-// When the task ends, however it ends, the agent's tasks are closed
-// (agentturn's Agent.CloseTasks): one still running is cancelled with
-// the reason "session closed", which its record says, and no late
-// result is delivered for it, since the agent goes with the task. An
-// abort leaves the agent's tasks to that close, whatever the
-// configuration's KeepTasksOnAbort says, so none of them queues a late
-// result for a run the agent never has. That
-// is every task of a run that was cancelled or failed, and of a run
-// that ended input-required: the caller's answer is another task, on
-// another agent, so the work a call started beside the one put to the
-// caller does not outlive the question.
+// When the task ends completed, canceled, failed or rejected, the
+// agent's tasks are closed (agentturn's Agent.CloseTasks): one still
+// running is cancelled with the reason "session closed", which its
+// record says, and no late result is delivered for it, since the agent
+// goes with the task. An abort leaves the agent's tasks to that close,
+// whatever the configuration's KeepTasksOnAbort says, so none of them
+// queues a late result for a run the agent never has.
+//
+// A task that stops input-required has not ended, and the work a call
+// started beside the one put to the caller goes on. While the agent has
+// tasks running, or late results still to deliver, it is parked under
+// the A2A task: kept with its tasks, its record and its run's context,
+// and no run starts, a late result waiting for the one that answers.
+// The message that answers the task resumes that agent, under its own
+// trigger and principal and with the tools it declares; [RecorderFor]
+// is not called again. The agent keeps its configuration, what
+// RecorderFor set on it included, and the run keeps the values of the
+// first request's context, and of the one RecorderFor returned: only
+// the trigger and the principal are the answering message's. A host
+// that needs fresh credentials reads them elsewhere, and a change of
+// model, or of what [WithStart] picks, made in between applies to the
+// next task. That context carries no deadline of a request.
+//
+// A message that does not answer the pending calls, or that is refused,
+// leaves the agent parked, whichever task it names. The park ends,
+// closing the tasks as above and then letting go of the record, at a
+// cancel of the task, when a message of another task of the
+// conversation is taken, or a cancel of one settles its calls, when the
+// context [RecorderFor] returned ends, after the bound [WithParkedFor]
+// sets ([DefaultParkedFor] when not given), counted from the question,
+// or at [Executor.Close]. A cancel of the task waits for a conversation
+// that another holds, so as to end its own park, and a message that
+// comes while the bound, the context or Close is ending a park waits
+// for it to finish. After it the conversation still waits on the answer,
+// which a new agent takes from the stored conversation, as after a
+// restart. A task whose work finishes while its agent is parked has its
+// result read by the answer's run; when the park ends any other way the
+// result is lost.
+//
+// The parked agent is held in memory and does not survive a restart, and
+// with several replicas the answer must reach the one that asked:
+// another answers it as after a restart, while the park runs to its
+// bound. No agent is kept with nothing in motion, with [WithParkedFor]
+// under 0, with as many parked as [WithMaxParked] allows, or once the
+// executor is closed: what the calls started is then closed with the
+// question.
 //
 // # Durability
 //

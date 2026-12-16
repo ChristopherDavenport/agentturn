@@ -562,15 +562,12 @@ func (m callsBoth) CreateStream(_ context.Context, req openresponses.Request, si
 // TestAHeldCallIsReleasedNotAsked pins held calls under escalation: a
 // call the policy allowed and held only beside an asked one is not put
 // to the caller; the caller's answer to the asked call releases it, by
-// the policy, whether that answer approved or refused.
+// the policy, whether that answer approved or refused: a refusal
+// refuses the asked call alone, as a plain refusal does in the primary's
+// loop (agentpolicy's Engine.Release), where only an answer that ends the
+// turn refuses the calls held beside it.
 func TestAHeldCallIsReleasedNotAsked(t *testing.T) {
-	for _, tc := range []struct {
-		approve bool
-		// declineText is the held call's own text for its refusal
-		// (#304).
-		declineText string
-	}{{approve: true}, {approve: false}, {approve: false, declineText: "read is not run without the deploy"}} {
-		approve := tc.approve
+	for _, approve := range []bool{true, false} {
 		// The batch runs its calls in parallel.
 		var mu sync.Mutex
 		ran := map[string]int{}
@@ -587,7 +584,7 @@ func TestAHeldCallIsReleasedNotAsked(t *testing.T) {
 			case "deploy":
 				return &agentturn.ToolDecision{Action: agentturn.Defer, Reason: "deploys are asked"}, nil
 			case "read":
-				return &agentturn.ToolDecision{Action: agentturn.Defer, Held: true, Reason: "allowed by read", DeclineText: tc.declineText}, nil
+				return &agentturn.ToolDecision{Action: agentturn.Defer, Held: true, Reason: "allowed by read"}, nil
 			}
 			return nil, nil
 		}
@@ -610,50 +607,25 @@ func TestAHeldCallIsReleasedNotAsked(t *testing.T) {
 		if err != nil || res.(*a2a.Task).Status.State != a2a.TaskStateCompleted {
 			t.Fatalf("approve=%v: %v %v", approve, res, err)
 		}
-		// The held call follows the answer to the call asked about: it
-		// runs when the caller approves and is refused, unrun, when the
-		// caller refuses.
-		want := 0
+		// The held call is released whatever the caller answered; the
+		// asked call runs only when approved.
+		wantDeploy := 0
 		if approve {
-			want = 1
+			wantDeploy = 1
 		}
 		mu.Lock()
-		if ran["read"] != want || ran["deploy"] != want {
-			t.Errorf("approve=%v: ran %v", approve, ran)
+		if ran["read"] != 1 || ran["deploy"] != wantDeploy {
+			t.Errorf("approve=%v: ran %v, want read once and deploy %d", approve, ran, wantDeploy)
 		}
 		mu.Unlock()
-		if approve {
-			var released *agentturn.ToolDecision
-			for _, d := range decisions {
-				if d != nil && d.By == "policy" {
-					released = d
-				}
-			}
-			if released == nil || released.Reason != "released: allowed by read" {
-				t.Errorf("the held call's release = %+v", released)
-			}
-			continue
-		}
-		tr, _ := store.Load(context.Background(), task.ContextID)
-		var readOut string
-		calls := map[string]string{}
-		for _, item := range tr {
-			switch it := item.(type) {
-			case *openresponses.FunctionCall:
-				calls[it.CallID] = it.Name
-			case *openresponses.FunctionCallOutput:
-				if calls[it.CallID] == "read" {
-					readOut = it.Output.Text
-				}
+		var released *agentturn.ToolDecision
+		for _, d := range decisions {
+			if d != nil && d.By == "policy" {
+				released = d
 			}
 		}
-		if tc.declineText != "" {
-			// The host worded the refusal of the call it held.
-			if readOut != tc.declineText {
-				t.Errorf("the held call's output = %q, want the hold's own text %q", readOut, tc.declineText)
-			}
-		} else if !strings.Contains(readOut, "not run") || !strings.Contains(readOut, "refused") {
-			t.Errorf("the held call's output = %q, want it refused unrun", readOut)
+		if released == nil || released.Reason != "released: allowed by read" {
+			t.Errorf("approve=%v: the held call's release = %+v", approve, released)
 		}
 	}
 }

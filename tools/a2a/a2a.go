@@ -27,7 +27,24 @@
 // task again by its ID after a restart (agenttool.TaskResumer),
 // following it with tasks/get. A question the task asks after the call
 // returned is nobody's to answer from there, and ends the call's task
-// as failed, saying what it waits on. Without tasks, and under
+// as failed, saying what it waits on. Each time the agent answers again
+// while work it started still runs, front/a2a writes another held
+// status, and the text that arrived since the last one, the hand-off
+// before it, is emitted as a [ReportEvent] on the call's inbox
+// (agenttool.EventsFrom), which agentturn keeps open for the task under
+// Config.Events: the calling agent reads each answer at once, and an
+// idle one is woken by it when the call's consent is not empty. The
+// event's data names the agent, the A2A task and the text, cut at
+// [ReportTextBytes] with a line saying how much is shown: what is cut
+// is delivered nowhere, and can be asked of the agent. The task's final
+// result is the answers since the last report, so none is in neither
+// (the final message is not repeated when it ends that text), and a
+// report the emit fails for stays in it. A call that is the work of a
+// local task, with an inbox, which follows the remote task to its end
+// (dax's background message), reports every held status, the first
+// included. Following with tasks/get sees snapshots, so answers that
+// arrived between two reads are one report, and a report may split an
+// answer the agent was still writing. Without tasks, and under
 // [WithBlocking], whose send cannot see the task's states, the call
 // waits for the task's end as it does for any.
 //
@@ -507,6 +524,14 @@ func (r *remote) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 	if _, ok := agenttool.TasksFrom(ctx); ok && !r.blocking {
 		return r.tasked(ctx, call, msg, c)
 	}
+	if _, ok := agenttool.EventsFrom(ctx); ok {
+		if id, ok := agenttool.TaskIDFrom(ctx); ok && id != "" {
+			// The call is the work of a local task, which follows the
+			// remote task to its end: its further answers are reports
+			// the same (report.go).
+			c.reporting = true
+		}
+	}
 	var out outcome
 	return r.follow(context.WithValue(ctx, endpointKey{}, ep), call, msg, &out, c)
 }
@@ -749,6 +774,14 @@ type callState struct {
 	// goroutine's.
 	hand   func(*outcome)
 	handed bool
+	// reporting is whether the call is the work of a local task that
+	// follows the remote task to its end, with an inbox for its events:
+	// every held status is then a report, the first included, as after a
+	// hand-off (report.go). It is the following goroutine's.
+	reporting bool
+	// reports counts the reports emitted after the hand-off, which number
+	// the events (report.go).
+	reports int
 	// mu guards returned, whether the call has returned on a running
 	// task, and cut, whether the call's context ended first.
 	mu       sync.Mutex
@@ -950,7 +983,11 @@ func (r *remote) send(ctx context.Context, call agenttool.Call, params *a2a.Mess
 		}
 		c.start(out)
 		if out.held {
-			c.handOff(out)
+			if c.handed || c.reporting {
+				c.reportHeld(ctx, out)
+			} else {
+				c.handOff(out)
+			}
 		}
 		if _, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok && !c.detached && !c.handed {
 			call.Update(agenttool.Text(out.progress()))
@@ -999,6 +1036,9 @@ func (r *remote) poll(ctx context.Context, out *outcome, c *callState) error {
 		if err := out.recorded(c.report(ctx, out), final); err != nil || final {
 			return err
 		}
+		if out.held {
+			c.reportHeld(ctx, out)
+		}
 	}
 }
 
@@ -1029,11 +1069,26 @@ type outcome struct {
 	// message says what the task waits on and is no answer, so it is
 	// not kept as status.
 	held bool
+	// heldID is the ID of the last held status's message, and heldNew
+	// says the event just absorbed was a held status with another one: a
+	// new report's end (report.go). reportedLen is how much of each
+	// artifact's text a report took.
+	heldID      string
+	heldNew     bool
+	reportedLen map[a2a.ArtifactID]int
+	// partial says the call has handed its task back or has reported: the
+	// answers up to the last boundary are with the reports or the call's
+	// first result, so the final result is what came since (result,
+	// answer), not the task's whole text. quiet says the call has
+	// returned and nobody reads the progress text any more.
+	partial bool
+	quiet   bool
 	// streamed is the artifact text so far, grown chunk by chunk so
 	// progress updates do not re-join every artifact; a replaced
 	// artifact marks it for a rebuild.
-	streamed strings.Builder
-	rebuild  bool
+	streamed    strings.Builder
+	streamedIDs map[a2a.ArtifactID]bool
+	rebuild     bool
 	// recordErr is a failure to write the Callee record after the task
 	// answered.
 	recordErr error
@@ -1048,6 +1103,7 @@ func (o *outcome) answered() {
 
 // absorb applies one event and reports whether it was final.
 func (o *outcome) absorb(ev a2a.Event) bool {
+	o.heldNew = false
 	info := ev.TaskInfo()
 	if info.TaskID != "" {
 		o.taskID = info.TaskID
@@ -1063,6 +1119,7 @@ func (o *outcome) absorb(ev a2a.Event) bool {
 		o.state = e.Status.State
 		if o.held = isHeld(e.Status); o.held {
 			o.status = nil
+			o.noteHeld(e.Status.Message)
 		} else {
 			o.status = e.Status.Message
 		}
@@ -1072,7 +1129,9 @@ func (o *outcome) absorb(ev a2a.Event) bool {
 		return e.Status.State.Terminal() || e.Status.State == a2a.TaskStateInputRequired || e.Status.State == a2a.TaskStateAuthRequired
 	case *a2a.TaskStatusUpdateEvent:
 		o.state = e.Status.State
-		if o.held = isHeld(e.Status); !o.held && e.Status.Message != nil {
+		if o.held = isHeld(e.Status); o.held {
+			o.noteHeld(e.Status.Message)
+		} else if e.Status.Message != nil {
 			o.status = e.Status.Message
 		}
 		return e.Final
@@ -1100,29 +1159,61 @@ func (o *outcome) artifact(e *a2a.TaskArtifactUpdateEvent) {
 	// and a later append must not write into its backing array.
 	cp := *e.Artifact
 	cp.Parts = append(a2a.ContentParts(nil), e.Artifact.Parts...)
-	for _, a := range o.artifacts {
+	for i, a := range o.artifacts {
 		if a.ID == e.Artifact.ID {
 			if e.Append {
 				a.Parts = append(a.Parts, cp.Parts...)
-				o.streamed.WriteString(partsText(cp.Parts))
+				// Once the call has returned nobody reads the progress text.
+				if !o.quiet {
+					if i == len(o.artifacts)-1 {
+						o.stream(a.ID, partsText(cp.Parts))
+					} else {
+						// Text for an earlier message goes before the later ones.
+						o.rebuild = true
+					}
+				}
 			} else {
 				*a = cp
-				o.rebuild = true
+				o.rebuild = !o.quiet
 			}
 			return
 		}
 	}
 	o.artifacts = append(o.artifacts, &cp)
-	o.streamed.WriteString(partsText(cp.Parts))
+	if !o.quiet {
+		o.stream(cp.ID, partsText(cp.Parts))
+	}
+}
+
+// stream adds text of the artifact id to the streamed progress text:
+// separate assistant messages, which are separate artifacts, are kept
+// apart by a blank line, as a local child agent's messages are
+// (tools/agent), and the chunks of one artifact are joined as they are.
+func (o *outcome) stream(id a2a.ArtifactID, text string) {
+	if text == "" {
+		return
+	}
+	if !o.streamedIDs[id] {
+		if o.streamed.Len() > 0 {
+			o.streamed.WriteString("\n\n")
+		}
+		if o.streamedIDs == nil {
+			o.streamedIDs = map[a2a.ArtifactID]bool{}
+		}
+		o.streamedIDs[id] = true
+	}
+	o.streamed.WriteString(text)
 }
 
 // progress returns the artifact text streamed so far, for updates
-// during a task.
+// during a task: the text of each artifact, a blank line between one
+// and the next.
 func (o *outcome) progress() string {
 	if o.rebuild {
 		o.streamed.Reset()
+		o.streamedIDs = nil
 		for _, a := range o.artifacts {
-			o.streamed.WriteString(partsText(a.Parts))
+			o.stream(a.ID, partsText(a.Parts))
 		}
 		o.rebuild = false
 	}
@@ -1130,7 +1221,8 @@ func (o *outcome) progress() string {
 }
 
 // text returns the agent's answer: the final message, else the status
-// message, else the artifacts.
+// message, else the artifacts, a blank line between one and the next
+// (see artifactText).
 func (o *outcome) text() string {
 	if o.message != nil {
 		if s := partsText(o.message.Parts); s != "" {
@@ -1142,18 +1234,25 @@ func (o *outcome) text() string {
 			return s
 		}
 	}
-	var b strings.Builder
-	for _, a := range o.artifacts {
-		b.WriteString(partsText(a.Parts))
-	}
-	return b.String()
+	return o.artifactText()
 }
 
-// artifactText is the text of the task's artifacts, joined.
+// artifactText is the text of the task's artifacts: each artifact is one
+// assistant message of the agent, so a blank line separates one that has
+// text from the next, as a local child agent's messages are separated
+// (tools/agent) and as progress reads; the chunks of one artifact are
+// joined as they are.
 func (o *outcome) artifactText() string {
 	var b strings.Builder
 	for _, a := range o.artifacts {
-		b.WriteString(partsText(a.Parts))
+		s := partsText(a.Parts)
+		if s == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(s)
 	}
 	return b.String()
 }
@@ -1247,6 +1346,46 @@ func (o *outcome) task() *a2a.Task {
 	return &a2a.Task{ID: o.taskID, ContextID: o.contextID, Status: a2a.TaskStatus{State: o.state, Message: status}, Artifacts: o.artifacts}
 }
 
+// finalText is the text of the final message or the status message, not
+// the artifacts' (text falls back to them).
+func (o *outcome) finalText() string {
+	if o.message != nil {
+		if s := partsText(o.message.Parts); s != "" {
+			return s
+		}
+	}
+	if o.status != nil {
+		return partsText(o.status.Parts)
+	}
+	return ""
+}
+
+// answerAfter joins the answers that came since the last boundary,
+// early, and the final message's text: the final message is normally the
+// last of those answers, so it is not repeated when early ends with it;
+// otherwise it follows after a blank line.
+func answerAfter(early, final string) string {
+	final = strings.TrimSpace(final)
+	switch {
+	case early == "":
+		return final
+	case final == "" || strings.HasSuffix(early, final):
+		return early
+	}
+	return early + "\n\n" + final
+}
+
+// answer is the text of the agent's answer: a call that handed its task
+// back or reported has given the answers up to its last boundary, and the
+// answer is what came since, with the final message (early is that text,
+// taken once by result); any other call's is text.
+func (o *outcome) answer(early string) string {
+	if !o.partial {
+		return o.text()
+	}
+	return answerAfter(early, o.finalText())
+}
+
 func (o *outcome) result() (agenttool.Result, error) {
 	res := agenttool.Result{Details: o.info()}
 	if o.message != nil && o.state == "" {
@@ -1254,9 +1393,13 @@ func (o *outcome) result() (agenttool.Result, error) {
 		res.Output = output(o.text(), o.fileParts())
 		return res, nil
 	}
+	early := ""
+	if o.partial {
+		early = o.sinceReport()
+	}
 	switch o.state {
 	case a2a.TaskStateCompleted:
-		text := o.text()
+		text := o.answer(early)
 		if reason, ok := o.cut(); ok {
 			// The remote agent's answer was cut at its model's output
 			// limit: the parent's model is told, as tools/agent tells
@@ -1271,12 +1414,16 @@ func (o *outcome) result() (agenttool.Result, error) {
 			// The remote agent's run stopped with no answer: the call
 			// fails in tools/agent's words for a local child's, with
 			// what the agent had got to when the server says.
+			if early != "" && !strings.Contains(partial, early) {
+				// What the call has not yet given is not lost.
+				partial = answerAfter(early, partial)
+			}
 			return res, &NoAnswerError{Cause: cause, Partial: partial}
 		}
 		res.Output = output(text, files)
 		return res, nil
 	case a2a.TaskStateInputRequired, a2a.TaskStateAuthRequired:
-		ire := &InputRequiredError{TaskID: o.taskID, ContextID: o.contextID, Message: o.text(), waiting: waitingOn(o.taskID, o.status)}
+		ire := &InputRequiredError{TaskID: o.taskID, ContextID: o.contextID, Message: o.answer(early), waiting: waitingOn(o.taskID, o.status)}
 		if o.status != nil {
 			escalated, _ := o.status.Metadata[fronta2a.MetaEscalatedCalls].([]any)
 			ire.escalated = len(escalated) > 0
@@ -1289,19 +1436,28 @@ func (o *outcome) result() (agenttool.Result, error) {
 		}
 		return res, ire
 	case a2a.TaskStateCanceled:
+		if early != "" {
+			// The answers not yet given come before the cancellation.
+			return res, fmt.Errorf("%s\n\nthe agent's task was canceled", early)
+		}
 		return res, errors.New("the agent's task was canceled")
 	case a2a.TaskStateRejected:
-		text := o.text()
-		if text == fronta2a.FilteredText {
+		text := o.answer(early)
+		if filtered := (!o.partial && text == fronta2a.FilteredText) || (o.partial && o.finalText() == fronta2a.FilteredText); filtered {
 			// The remote model's provider refused: its refusal is in the
 			// task's artifacts, and the parent's model reads why (#314).
-			if refusal := o.artifactText(); refusal != "" {
+			refusal := early
+			if !o.partial {
+				refusal = o.artifactText()
+			}
+			text = fronta2a.FilteredText
+			if refusal != "" {
 				text += ": " + refusal
 			}
 		}
 		return res, fmt.Errorf("the agent rejected the task: %s", text)
 	case a2a.TaskStateFailed:
-		return res, fmt.Errorf("the agent's task failed: %s", o.text())
+		return res, fmt.Errorf("the agent's task failed: %s", o.answer(early))
 	}
 	return res, fmt.Errorf("the agent's task ended in state %q", o.state)
 }

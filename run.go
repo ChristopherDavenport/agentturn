@@ -2963,6 +2963,13 @@ type callState struct {
 	// 0002), kept apart from result so an after-call hook that replaces
 	// the immediate result does not orphan the work.
 	task agenttool.Task
+	// inbox is the call's own event producer, kept open past the call
+	// because the call handed back a task of another owner: set on the
+	// call's goroutine by callTool, taken by [agentTasks.returned], which
+	// binds it to the task (inboxBase is the context its events' runs
+	// take), or ended by the batch when no task takes it.
+	inbox     *producer
+	inboxBase context.Context
 }
 
 // toolBatch runs the calls of a turn: preflight in order, execute,
@@ -3309,6 +3316,12 @@ func (r *runner) execute(ctx context.Context, batch []*callState) error {
 	for _, p := range batch {
 		if p.dispatched {
 			r.markDispatched(p)
+		}
+		if p.inbox != nil {
+			// No task took the inbox the call kept for the task it
+			// handed back: the call was cut, or its result refused.
+			r.agent.endProducer(p.inbox)
+			p.inbox = nil
 		}
 	}
 	if failed != nil {

@@ -1489,3 +1489,372 @@ func TestWatchingAgainTakesTheEarlierWatchsSeenIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// foreignEmitter is a tool that hands back a task of another owner and
+// keeps the inbox its call was given: the call's own events, emitted
+// before it returns when early is not empty, and the sink, sent on sinks,
+// that the owner's later answers go through.
+func foreignEmitter(owner *agenttool.LocalTasks, work agenttool.TaskFunc, sinks chan<- agenttool.EventSink, early string, waitDone bool) agenttool.Tool {
+	return agenttool.NewFunc("remote", "", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+		sink, ok := agenttool.EventsFrom(ctx)
+		if !ok {
+			return agenttool.Result{}, errors.New("no inbox")
+		}
+		if early != "" {
+			if err := sink.Emit(ctx, occurrence(early)); err != nil {
+				return agenttool.Result{}, err
+			}
+		}
+		sinks <- sink
+		tk, err := owner.Start(context.Background(), work)
+		if err != nil {
+			return agenttool.Result{}, err
+		}
+		if waitDone {
+			<-tk.Done()
+		}
+		r := taskText("started remotely")
+		r.Task = tk
+		return r, nil
+	})
+}
+
+// producerCount is how many event producers the agent keeps.
+func producerCount(a *Agent) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.inbox == nil {
+		return 0
+	}
+	return len(a.inbox.producers)
+}
+
+func foreignAgent(t *testing.T, consent string, tool agenttool.Tool) (*Agent, *runWatcher) {
+	t.Helper()
+	a := New(Config{
+		Model:        &taskModel{calls: []string{"remote"}},
+		Tools:        []agenttool.Tool{tool},
+		Tasks:        true,
+		Events:       true,
+		Consent:      func(context.Context, ConsentCall) string { return consent },
+		ToolRecorder: noRecord,
+	})
+	t.Cleanup(func() { _, _ = a.CloseTasks(context.Background()) })
+	return a, watchRuns(t, a)
+}
+
+// TestAForeignTasksCallInboxGoesOnAsTheTasks: where a call hands back a
+// task of another owner, the call's inbox does not end with the call. It
+// is the task's from then on: its events name the task, they start a run
+// of the idle agent when the call's consent is not empty and none when it
+// is, and the inbox ends with the task.
+func TestAForeignTasksCallInboxGoesOnAsTheTasks(t *testing.T) {
+	for _, tc := range []struct {
+		name, consent string
+		starts        bool
+	}{
+		{"with consent", agenttool.ConsentPerson, true},
+		{"with none", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			sinks := make(chan agenttool.EventSink, 1)
+			owner := &agenttool.LocalTasks{}
+			tool := foreignEmitter(owner, func(ctx context.Context) (agenttool.Result, error) {
+				select {
+				case <-release:
+					return taskText("done"), nil
+				case <-ctx.Done():
+					return agenttool.Result{}, ctx.Err()
+				}
+			}, sinks, "e0", false)
+			a, w := foreignAgent(t, tc.consent, tool)
+			results := lateResults(a)
+			end, err := a.Prompt(context.Background(), openresponses.UserText("go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.end(t)
+			sink := next(t, sinks, "the call's inbox")
+			tasks := a.Tasks()
+			if len(tasks) != 1 {
+				t.Fatalf("tasks = %v, want the handed-back one", tasks)
+			}
+			var taskID string
+			for _, tk := range tasks {
+				taskID = tk.ID()
+			}
+			// An event emitted before the call returned stays the call's.
+			early := eventTexts(end.Items)
+			if len(early) != 1 || !strings.Contains(early[0], "id e0") || strings.Contains(early[0], "task "+taskID) {
+				t.Fatalf("early events = %q, want e0 of the call, not of the task", early)
+			}
+			if got := producerCount(a); got != 1 {
+				t.Fatalf("producers = %d, want the call's inbox kept as the task's", got)
+			}
+
+			if err := sink.Emit(context.Background(), occurrence("e1")); err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			if tc.starts {
+				got = eventTexts(w.end(t).Items)
+			} else {
+				w.noRun(t)
+				e, err := a.Prompt(context.Background(), openresponses.UserText("hello"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				w.end(t)
+				got = eventTexts(e.Items)
+			}
+			if len(got) != 1 || !strings.Contains(got[0], "id e1") || !strings.Contains(got[0], "task "+taskID) {
+				t.Fatalf("events after the call = %q, want e1 of the task %s", got, taskID)
+			}
+
+			// The task ends: the inbox is gone and takes no more.
+			close(release)
+			l := next(t, results, "the late result")
+			if _, _, err := l.settled(t); err != nil {
+				t.Fatal(err)
+			}
+			eventually(t, "the task's inbox to end", func() bool { return producerCount(a) == 0 })
+			if err := sink.Emit(context.Background(), occurrence("e2")); !errors.Is(err, errProducerEnded) {
+				t.Errorf("an event after the task ended: err %v, want errProducerEnded", err)
+			}
+		})
+	}
+}
+
+// TestAForeignTasksInboxEndsWithItsCancel: cancelling the task ends the
+// inbox and leaves no producer behind.
+func TestAForeignTasksInboxEndsWithItsCancel(t *testing.T) {
+	sinks := make(chan agenttool.EventSink, 1)
+	owner := &agenttool.LocalTasks{}
+	tool := foreignEmitter(owner, func(ctx context.Context) (agenttool.Result, error) {
+		<-ctx.Done()
+		return agenttool.Result{}, ctx.Err()
+	}, sinks, "", false)
+	a, w := foreignAgent(t, agenttool.ConsentPerson, tool)
+	results := lateResults(a)
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	sink := next(t, sinks, "the call's inbox")
+	for _, tk := range a.Tasks() {
+		if err := tk.Cancel(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l := next(t, results, "the late result")
+	if _, _, err := l.settled(t); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the task's inbox to end", func() bool { return producerCount(a) == 0 })
+	if err := sink.Emit(context.Background(), occurrence("e1")); !errors.Is(err, errProducerEnded) {
+		t.Errorf("an event after the cancel: err %v, want errProducerEnded", err)
+	}
+}
+
+// TestACallInboxEndsWithTheCallUnlessAForeignTaskCameBack: a call that
+// hands back no task, or a task the agent's own tasks run, ends its inbox
+// with the call, as it always did, and one that handed back a task at its
+// end, one that was done already, or one the agent no longer takes
+// because its tasks are closed, leaves no producer behind.
+func TestACallInboxEndsWithTheCallUnlessAForeignTaskCameBack(t *testing.T) {
+	t.Run("no task", func(t *testing.T) {
+		sinks := make(chan agenttool.EventSink, 1)
+		tool := agenttool.NewFunc("remote", "", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+			sink, _ := agenttool.EventsFrom(ctx)
+			sinks <- sink
+			return taskText("plain"), nil
+		})
+		a, w := foreignAgent(t, agenttool.ConsentPerson, tool)
+		if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+			t.Fatal(err)
+		}
+		w.end(t)
+		sink := next(t, sinks, "the call's inbox")
+		if err := sink.Emit(context.Background(), occurrence("e1")); !errors.Is(err, errProducerEnded) {
+			t.Errorf("an event after the call: err %v, want errProducerEnded", err)
+		}
+		if got := producerCount(a); got != 0 {
+			t.Errorf("producers = %d, want none", got)
+		}
+	})
+	t.Run("a task of the agent's own", func(t *testing.T) {
+		sinks := make(chan agenttool.EventSink, 1)
+		release := make(chan struct{})
+		tool := agenttool.NewFunc("remote", "", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+			sink, _ := agenttool.EventsFrom(ctx)
+			sinks <- sink
+			return agenttool.RunAsTask(ctx, taskText("started"), func(ctx context.Context) (agenttool.Result, error) {
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return taskText("done"), nil
+			})
+		})
+		a, w := foreignAgent(t, agenttool.ConsentPerson, tool)
+		results := lateResults(a)
+		if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+			t.Fatal(err)
+		}
+		w.end(t)
+		sink := next(t, sinks, "the call's inbox")
+		if err := sink.Emit(context.Background(), occurrence("e1")); !errors.Is(err, errProducerEnded) {
+			t.Errorf("an event of the call after it returned: err %v, want errProducerEnded", err)
+		}
+		close(release)
+		l := next(t, results, "the late result")
+		if _, _, err := l.settled(t); err != nil {
+			t.Fatal(err)
+		}
+		eventually(t, "no producers", func() bool { return producerCount(a) == 0 })
+	})
+	t.Run("a task that is done already", func(t *testing.T) {
+		sinks := make(chan agenttool.EventSink, 1)
+		tool := foreignEmitter(&agenttool.LocalTasks{}, func(context.Context) (agenttool.Result, error) {
+			return taskText("done"), nil
+		}, sinks, "", true)
+		a, w := foreignAgent(t, agenttool.ConsentPerson, tool)
+		results := lateResults(a)
+		if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+			t.Fatal(err)
+		}
+		next(t, sinks, "the call's inbox")
+		l := next(t, results, "the late result")
+		if _, _, err := l.settled(t); err != nil {
+			t.Fatal(err)
+		}
+		w.end(t)
+		eventually(t, "no producers", func() bool { return producerCount(a) == 0 })
+	})
+	t.Run("tasks closed", func(t *testing.T) {
+		sinks := make(chan agenttool.EventSink, 1)
+		owner := &agenttool.LocalTasks{}
+		release := make(chan struct{})
+		defer close(release)
+		tool := foreignEmitter(owner, func(ctx context.Context) (agenttool.Result, error) {
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return taskText("done"), nil
+		}, sinks, "", false)
+		a, w := foreignAgent(t, agenttool.ConsentPerson, tool)
+		ts := a.taskState()
+		ts.mu.Lock()
+		ts.isClosed = true
+		ts.mu.Unlock()
+		if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+			t.Fatal(err)
+		}
+		w.end(t)
+		sink := next(t, sinks, "the call's inbox")
+		if err := sink.Emit(context.Background(), occurrence("e1")); !errors.Is(err, errProducerEnded) {
+			t.Errorf("an event of a task nobody waits on: err %v, want errProducerEnded", err)
+		}
+		if got := producerCount(a); got != 0 {
+			t.Errorf("producers = %d, want none", got)
+		}
+	})
+}
+
+// TestAnEventTheCallQueuedBeforeTheHandOffMayStartTheRunOnceBound: an
+// event a call emitted before it returned waits as a follow-up with no
+// right to start a run, a call's inbox starting none. If the run ends
+// with no turn left to take it (MaxTurns), the agent was left idle
+// asleep on it though the task the call handed back is consented. Bound to
+// the task, the inbox's queued events may start the run, and the event's
+// trigger stays the call's.
+func TestAnEventTheCallQueuedBeforeTheHandOffMayStartTheRunOnceBound(t *testing.T) {
+	for _, tc := range []struct {
+		name, consent string
+		starts        bool
+	}{
+		{"with consent", agenttool.ConsentPerson, true},
+		{"with none", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sinks := make(chan agenttool.EventSink, 1)
+			tool := foreignEmitter(&agenttool.LocalTasks{}, func(ctx context.Context) (agenttool.Result, error) {
+				<-ctx.Done()
+				return agenttool.Result{}, ctx.Err()
+			}, sinks, "e0", false)
+			a := New(Config{
+				Model:        &taskModel{calls: []string{"remote"}},
+				Tools:        []agenttool.Tool{tool},
+				Tasks:        true,
+				Events:       true,
+				MaxTurns:     1,
+				Consent:      func(context.Context, ConsentCall) string { return tc.consent },
+				ToolRecorder: noRecord,
+			})
+			t.Cleanup(func() { _, _ = a.CloseTasks(context.Background()) })
+			w := watchRuns(t, a)
+			end, err := a.Prompt(context.Background(), openresponses.UserText("go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if end.Cause != StopMaxTurns {
+				t.Fatalf("the run ended %s %s, want it stopped at the turn limit with the event queued", end.Reason, end.Cause)
+			}
+			w.end(t)
+			if !tc.starts {
+				w.noRun(t)
+				return
+			}
+			second := w.end(t)
+			got := eventTexts(second.Items)
+			if len(got) != 1 || !strings.Contains(got[0], "id e0") || strings.Contains(got[0], "task ") {
+				t.Fatalf("the run the event started took %q, want e0, the call's", got)
+			}
+			evs := w.events(TriggerToolEvent)
+			if len(evs) != 1 || evs[0].Trigger.Source != "tool:remote" {
+				t.Fatalf("event inputs = %+v, want one of the call's trigger", evs)
+			}
+			if _, has := evs[0].Trigger.Extra["task_id"]; has {
+				t.Errorf("the trigger %+v names the task, want the call's", evs[0].Trigger)
+			}
+		})
+	}
+}
+
+// TestAnEventFramedAcrossTheBindingIsTheCallsAndMayStart: an event whose
+// framing a binding of its inbox overlaps is read at one point for its
+// origin, so it is the call's, and as any queued before the binding may
+// start a run now that the producer may.
+func TestAnEventFramedAcrossTheBindingIsTheCallsAndMayStart(t *testing.T) {
+	framing, proceed := make(chan DeliveredEvent, 1), make(chan struct{})
+	a := New(Config{
+		Model:        &taskModel{},
+		Events:       true,
+		Consent:      func(context.Context, ConsentCall) string { return agenttool.ConsentPerson },
+		ToolRecorder: noRecord,
+		FrameEvent: func(de DeliveredEvent) (openresponses.Item, error) {
+			framing <- de
+			<-proceed
+			return EventItem(de)
+		},
+	})
+	w := watchRuns(t, a)
+	p := a.openProducer(toolOrigin("remote", "c1", ""), "", nil, nil)
+	emitted := make(chan error, 1)
+	go func() { emitted <- p.sink().Emit(context.Background(), occurrence("e1")) }()
+	de := next(t, framing, "the event's framing")
+	a.bindProducer(p, "task1", agenttool.ConsentPerson, context.Background())
+	close(proceed)
+	if err := next(t, emitted, "the emit"); err != nil {
+		t.Fatal(err)
+	}
+	if de.Origin.TaskID != "" || de.Trigger.Extra["task_id"] != nil {
+		t.Errorf("the event was framed from %+v, want the call's origin", de.Origin)
+	}
+	end := w.end(t)
+	if got := eventTexts(end.Items); len(got) != 1 || !strings.Contains(got[0], "id e1") {
+		t.Errorf("the run took %q, want e1", got)
+	}
+}

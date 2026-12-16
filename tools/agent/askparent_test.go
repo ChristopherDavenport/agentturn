@@ -190,23 +190,31 @@ func (m twoCalls) CreateStream(_ context.Context, req openresponses.Request, sin
 }
 
 // TestAHeldSiblingFollowsTheAnswer pins that a call the child's policy
-// holds only beside an asked one runs when the asked call is accepted,
-// in either order, and is refused unrun when it is declined, the child
-// going on; only when nobody answered does it stay held, the call
-// failing input-required naming it.
+// holds only beside an asked one runs when the asked call is accepted
+// or plainly declined, in either order, a decline refusing its own call
+// alone as in the primary's loop; it is refused unrun only when the
+// answer ends the turn (a decision carrying Terminate, whether the asked
+// call was accepted or declined); and when nobody
+// answered, a cancel, it stays held, the call failing input-required
+// naming it.
 func TestAHeldSiblingFollowsTheAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		heldFirst  bool
 		action     agenttool.Action
+		terminate  bool
 		wantRan    int
 		wantFailed bool
 	}{
-		{"accepted, held second", false, agenttool.ActionAccept, 1, false},
-		{"accepted, held first", true, agenttool.ActionAccept, 1, false},
-		{"declined, held second", false, agenttool.ActionDecline, 0, false},
-		{"declined, held first", true, agenttool.ActionDecline, 0, false},
-		{"nobody answered, held second", false, agenttool.ActionCancel, 0, true},
+		{"accepted, held second", false, agenttool.ActionAccept, false, 1, false},
+		{"accepted, held first", true, agenttool.ActionAccept, false, 1, false},
+		{"declined, held second", false, agenttool.ActionDecline, false, 1, false},
+		{"declined, held first", true, agenttool.ActionDecline, false, 1, false},
+		{"declined and ended the turn, held second", false, agenttool.ActionDecline, true, 0, false},
+		{"declined and ended the turn, held first", true, agenttool.ActionDecline, true, 0, false},
+		{"accepted and ended the turn, held second", false, agenttool.ActionAccept, true, 0, false},
+		{"accepted and ended the turn, held first", true, agenttool.ActionAccept, true, 0, false},
+		{"nobody answered, held second", false, agenttool.ActionCancel, false, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ran := 0
@@ -224,7 +232,7 @@ func TestAHeldSiblingFollowsTheAnswer(t *testing.T) {
 			childCfg := agentturn.Config{Name: "child", Model: model, Tools: []agenttool.Tool{lookup, note},
 				BeforeToolCall: func(_ context.Context, info agentturn.ToolCallInfo) (*agentturn.ToolDecision, error) {
 					if info.Call.Name == "lookup" {
-						return &agentturn.ToolDecision{Action: agentturn.Defer, Reason: "a person approves lookups", By: "policy"}, nil
+						return &agentturn.ToolDecision{Action: agentturn.Defer, Reason: "a person approves lookups", By: "policy", Terminate: tc.terminate}, nil
 					}
 					return &agentturn.ToolDecision{Action: agentturn.Defer, Reason: "held beside lookup", By: "policy", Held: true}, nil
 				}}

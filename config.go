@@ -298,6 +298,13 @@ type Config struct {
 	// steers: it joins a run in flight as a follow-up, and with no run
 	// going it waits for the next run's first turn, or starts that run
 	// itself when the producer's consent is not empty ([Config.Consent]).
+	// A call's inbox ends with the call, unless the call hands back a
+	// task of another owner (a remote server's, which emits further
+	// results after the call returned): the inbox then goes on as the
+	// task's, bound to its ID, with the consent the call's records
+	// carry, so such an event may start a run as a local task's does, and
+	// ends when the task is forgotten. Events emitted before the call
+	// returned stay the call's.
 	// A nested call ([Invoke]) and the low-level [Run] get no inbox.
 	// [Agent.Watch] runs watched sources whether or not it is set.
 	//
@@ -631,6 +638,9 @@ type ToolDecision struct {
 	// the calls it would allow beside one it asks about sets it, so a
 	// front that has only the run's end ([PendingCall.Decision]) asks
 	// about the other call alone. The loop does nothing else with it.
+	// Whoever answers the batch releases a held call, whether the asked
+	// call was accepted or plainly declined, and refuses it only when
+	// an answer ends the turn.
 	Held bool
 	// Subject is the part of the call the decision is about, when the
 	// hook decided on a part rather than the whole: one command of a
