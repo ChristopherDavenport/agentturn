@@ -638,6 +638,9 @@ type ToolDecision struct {
 	// the calls it would allow beside one it asks about sets it, so a
 	// front that has only the run's end ([PendingCall.Decision]) asks
 	// about the other call alone. The loop does nothing else with it.
+	// Whoever answers the batch releases a held call, whether the asked
+	// call was accepted or plainly declined, and refuses it only when
+	// an answer ends the turn.
 	Held bool
 	// Subject is the part of the call the decision is about, when the
 	// hook decided on a part rather than the whole: one command of a

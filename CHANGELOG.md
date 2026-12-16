@@ -38,6 +38,21 @@ versions may break the API.
   held beside`, or the hold's `DeclineText`; the hold's `DeclineText`
   now words only a refusal of the asked call. An approval is released
   as before.
+- Changed (tools/agent): under `WithAskParent`, a call the child's
+  policy held only beside asked ones is released once every call asked
+  about in its batch was answered, a plain decline included, as in the
+  primary's loop and front/a2a: a decline refuses its own call alone and
+  the held calls run. It was refused unrun once one asked call was
+  declined, `not run: the call this one was held beside was declined
+  when asked`. A held call is refused unrun, by the policy, only when
+  an answer ended the turn (a declined call whose decision carries
+  `Terminate`), now `not run: the turn was stopped by the answer to the
+  call this one was held beside` unless the hold gave a `DeclineText`;
+  a cancel, a failure to ask or no elicitor leaves them held with the
+  asked call as before. RFC 0001, Nested calls and Composition, state
+  the one rule, without a new draft number; the `ToolDecision.Held`
+  and `DeclineText` docs, `ChainBeforeToolCall` and the session
+  `DeclineTextMember` say where a hold's decline text is read.
 
 - Fixed (tools/a2a): the progress updates of a streaming call join the
   text of separate assistant messages, separate artifacts, with a blank
