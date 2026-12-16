@@ -8,8 +8,11 @@ versions may break the API.
 ## Unreleased
 
 - Fixed (tools/a2a): a task found again after a restart that had ended
-  meanwhile gives its answer again. Since v0.0.53 its result was empty,
-  as what it held was taken as reported.
+  meanwhile gives the text its artifacts hold again: the answer of an
+  agent that puts it only there, and the refusal of a filtered
+  rejection. v0.0.53 took what the task held as reported and left it
+  out. An answer in the final status message, as front/a2a writes it,
+  was not affected.
 
 ## v0.0.53 - 2026-12-16
 
