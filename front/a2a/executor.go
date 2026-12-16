@@ -64,6 +64,9 @@ type Executor struct {
 	// [WithParkedFor].
 	parks     map[a2a.TaskID]*parked
 	parkedFor time.Duration
+	// ending holds, by context ID, what a message waits on while the
+	// bound or the end of a context is ending that conversation's park.
+	ending map[string]chan struct{}
 }
 
 // ErrConversationBusy is the cause of the error a message gets when its
@@ -429,6 +432,17 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	}
 	defer stopTies()
 	cl, pk, others, err := e.claim(reqCtx.ContextID, reqCtx.TaskID, cancel)
+	for ending := (*parkEnding)(nil); errors.As(err, &ending); cl, pk, others, err = e.claim(reqCtx.ContextID, reqCtx.TaskID, cancel) {
+		// The bound is ending the conversation's park: the answer waits
+		// for the record to be let go of, and goes the way an answer
+		// does after a restart.
+		select {
+		case <-ending.done:
+		case <-ctx.Done():
+			cancel()
+			return context.Cause(ctx)
+		}
+	}
 	if errors.Is(err, errCanceled) {
 		// A cancel ended the task after the SDK let this message through
 		// and settled the conversation: the task stays canceled.
@@ -540,13 +554,15 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		// The parked agent waits on other calls than these answers
 		// answer: the conversation is answered as after a restart, by a
 		// new agent, and the parked one's work ends with it.
+		// Registered first, so a cancel from here on finds this run and
+		// one before it shows on the park's context.
+		cl.register(cancel)
 		if pk.ctx.Err() != nil {
 			cancel()
 		}
 		kept = nil
 		pk.end()
 		pk = nil
-		cl.register(cancel)
 	}
 	var agent *agentturn.Agent
 	var detach func()
@@ -860,6 +876,9 @@ func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.Cance
 	}
 	if e.cancels == nil {
 		e.cancels = map[a2a.TaskID]context.CancelFunc{}
+	}
+	if done := e.ending[contextID]; done != nil {
+		return nil, nil, nil, &parkEnding{done}
 	}
 	if e.busy[contextID] {
 		return nil, nil, nil, a2a.NewError(fmt.Errorf("%w: %w", a2a.ErrInvalidRequest, ErrConversationBusy),

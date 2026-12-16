@@ -43,9 +43,18 @@ func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q 
 	// up still has the calls settled. The settlement calls no model, and
 	// the context keeps the caller's trigger.
 	ctx = context.WithoutCancel(ctx)
-	cancel, release, park := e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
+	cancel, release, park, ending := e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
+	for ending != nil {
+		// The bound is ending the conversation's park: the cancel waits
+		// for the record to be let go of, and settles under its own.
+		<-ending
+		cancel, release, park, ending = e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
+	}
 	if cancel != nil {
 		cancel()
+	}
+	if release != nil {
+		defer release()
 	}
 	// The steers the task kept for its answers go with it.
 	e.dropOwed(reqCtx.ContextID, reqCtx.TaskID)
@@ -57,7 +66,6 @@ func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q 
 		park.end()
 	}
 	if release != nil {
-		defer release()
 		if err := e.settle(ctx, reqCtx, principal); err != nil {
 			return err
 		}
@@ -100,14 +108,17 @@ func (e *Executor) markCanceled(contextID string, task a2a.TaskID, now time.Time
 // another task is in flight on the conversation, which by its end
 // answers the calls this task left or lists them as its own. Looking
 // for the run and claiming are one step, so no run starts between them.
-func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.CancelFunc, func(), *parked) {
+func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.CancelFunc, func(), *parked, <-chan struct{}) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if cancel := e.cancels[task]; cancel != nil {
-		return cancel, nil, nil
+		return cancel, nil, nil, nil
+	}
+	if done := e.ending[contextID]; done != nil {
+		return nil, nil, nil, done
 	}
 	if contextID == "" || e.busy[contextID] {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	if e.busy == nil {
 		e.busy = map[string]bool{}
@@ -121,7 +132,7 @@ func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.Cance
 		e.mu.Lock()
 		delete(e.busy, contextID)
 		e.mu.Unlock()
-	}, park
+	}, park, nil
 }
 
 // settle refuses the calls an input-required task left pending in its

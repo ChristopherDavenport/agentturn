@@ -93,12 +93,30 @@ func (p *parked) unwatch() {
 	}
 }
 
-// expire ends the park when it is still the executor's: the bound
-// passed, or the context ended.
-func (p *parked) expire() {
-	if p.e.dropPark(p) {
-		p.end()
+// parkRetry is how soon the bound tries again to end a park whose
+// conversation a cancel of another task holds.
+const parkRetry = 50 * time.Millisecond
+
+// again sets the bound to pass after d.
+func (p *parked) again(d time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.timer != nil {
+		p.timer.Reset(d)
 	}
+}
+
+// expire ends the park when it is still the executor's: the bound
+// passed, or the context ended. The conversation is held while it ends,
+// and a message that comes meanwhile waits for it to be free, so a record
+// is never attached beside the one being let go of and the answer is not
+// refused for it.
+func (p *parked) expire() {
+	if !p.e.holdPark(p) {
+		return
+	}
+	defer p.e.releasePark(p)
+	p.end()
 }
 
 // end closes the agent's tasks, and then lets go of the record, once:
@@ -115,17 +133,48 @@ func (p *parked) end() {
 	})
 }
 
-// dropPark removes p from the registry and reports whether it was
-// there, which makes the caller its owner.
-func (e *Executor) dropPark(p *parked) bool {
+// holdPark removes p from the registry and holds its conversation in the
+// same step, and reports whether p was there, which makes the caller its
+// owner, to end it and then releasePark. A park still registered on a
+// conversation that is held, by a cancel of another of its tasks, which
+// takes no park but its own, is left there, to be tried again.
+func (e *Executor) holdPark(p *parked) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.parks[p.task] != p {
 		return false
 	}
+	if e.busy[p.contextID] {
+		p.again(parkRetry)
+		return false
+	}
 	delete(e.parks, p.task)
+	e.busy[p.contextID] = true
+	if e.ending == nil {
+		e.ending = map[string]chan struct{}{}
+	}
+	e.ending[p.contextID] = make(chan struct{})
 	return true
 }
+
+// releasePark frees the conversation holdPark held, and wakes the
+// messages that waited for it.
+func (e *Executor) releasePark(p *parked) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.busy, p.contextID)
+	if done := e.ending[p.contextID]; done != nil {
+		close(done)
+		delete(e.ending, p.contextID)
+	}
+}
+
+// parkEnding is what claim and claimCancel return, in place of the busy
+// error, for a conversation held while the bound ends its park: the
+// message waits for done and claims again.
+type parkEnding struct{ done <-chan struct{} }
+
+func (*parkEnding) Error() string { return "the conversation's parked agent is ending" }
 
 // inMotion reports whether the agent has work its calls handed back that
 // is not settled, which a run that stopped for input must not end: a task

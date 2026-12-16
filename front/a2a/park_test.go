@@ -704,3 +704,174 @@ func TestTheEndOfAParksContextEndsIt(t *testing.T) {
 		t.Errorf("records attached %d, let go of %d, at most %d at once; want the park's and the answer's, never together", attached, detached, most)
 	}
 }
+
+// TestTheBoundEndsAParkAndTheAnswerStillWorks: after WithParkedFor the
+// agent's work is ended and the record let go of, and the conversation
+// waits on the answer as it does after a restart: the answer, when it
+// comes, resumes a new agent from the stored conversation.
+func TestTheBoundEndsAParkAndTheAnswerStillWorks(t *testing.T) {
+	var log attachLog
+	rig := asksForARefund(t, WithRecorderFor(log.attach), WithParkedFor(100*time.Millisecond))
+	task, call := rig.ask(t, userMessage("refund me"))
+	rig.ended(t, "past the bound")
+	rig.noParks(t)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, detached, _ := log.counts(); detached == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the record was not let go of")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	rig.send(t, approval(task, call, true))
+	done := rig.final(t, task.ID)
+	if done.Status.State != a2a.TaskStateCompleted || rig.refunded() != 1 {
+		t.Fatalf("task ended %s %q, the refund ran %d times", done.Status.State, taskText(done), rig.refunded())
+	}
+	rig.noParks(t)
+	if attached, detached, most := log.counts(); attached != 2 || detached != 2 || most != 1 {
+		t.Errorf("records attached %d, let go of %d, at most %d at once; want the park's and the answer's, never together", attached, detached, most)
+	}
+}
+
+// TestTheBoundWaitsForACancelOfAnotherTask: a cancel of another task
+// holds the conversation and takes no park but its own, so a bound that
+// passes meanwhile ends the park once the conversation is free, rather
+// than never.
+func TestTheBoundWaitsForACancelOfAnotherTask(t *testing.T) {
+	var log attachLog
+	rig := asksForARefund(t, WithRecorderFor(log.attach), WithParkedFor(200*time.Millisecond))
+	task, _ := rig.ask(t, userMessage("refund me"))
+	_, release, _, _ := rig.exec.claimCancel(task.ContextID, "another-task")
+	if release == nil {
+		t.Fatal("the conversation of a parked agent was not free")
+	}
+	time.Sleep(400 * time.Millisecond)
+	if _, detached, _ := log.counts(); detached != 0 {
+		t.Errorf("the park was ended while the conversation was held")
+	}
+	release()
+	rig.ended(t, "past the bound")
+	rig.noParks(t)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, detached, _ := log.counts(); detached == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the record was not let go of")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestAParkedForOfLessThanNothingKeepsNoAgent: a negative bound turns
+// the park off, and the work ends with the question as it did before
+// agents were parked.
+func TestAParkedForOfLessThanNothingKeepsNoAgent(t *testing.T) {
+	var log attachLog
+	rig := asksForARefund(t, WithRecorderFor(log.attach), WithParkedFor(-1))
+	task, call := rig.ask(t, userMessage("refund me"))
+	rig.ended(t, "with no park to keep it")
+	rig.noParks(t)
+	if attached, detached, _ := log.counts(); attached != 1 || detached != 1 {
+		t.Errorf("records attached %d, let go of %d, want the question's let go of", attached, detached)
+	}
+	rig.send(t, approval(task, call, true))
+	if done := rig.final(t, task.ID); done.Status.State != a2a.TaskStateCompleted || rig.refunded() != 1 {
+		t.Fatalf("task ended %s %q, the refund ran %d times", done.Status.State, taskText(done), rig.refunded())
+	}
+}
+
+// TestNoParkWhenNothingIsInMotion: a question with no work running
+// parks nothing, and costs nothing: the agent goes with the task.
+func TestNoParkWhenNothingIsInMotion(t *testing.T) {
+	var log attachLog
+	rig := newParkRig(t, []string{"issue_refund"}, WithRecorderFor(log.attach))
+	task, call := rig.ask(t, userMessage("refund me"))
+	rig.exec.mu.Lock()
+	parks := len(rig.exec.parks)
+	rig.exec.mu.Unlock()
+	if parks != 0 {
+		t.Errorf("%d agents are parked for a task with no work in motion", parks)
+	}
+	if attached, detached, _ := log.counts(); attached != 1 || detached != 1 {
+		t.Errorf("records attached %d, let go of %d, want the question's let go of at once", attached, detached)
+	}
+	rig.send(t, approval(task, call, true))
+	if done := rig.final(t, task.ID); done.Status.State != a2a.TaskStateCompleted {
+		t.Fatalf("task ended %s %q", done.Status.State, taskText(done))
+	}
+}
+
+// TestAnAnswerAndACancelAtOnce: whichever wins, the work ends or the task
+// finishes, no agent stays parked, and no two records are on the session
+// at once.
+func TestAnAnswerAndACancelAtOnce(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		var log attachLog
+		rig := asksForARefund(t, WithRecorderFor(log.attach))
+		task, call := rig.ask(t, userMessage("refund me"))
+		var wg sync.WaitGroup
+		wg.Add(2)
+		start := make(chan struct{})
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = rig.h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: approval(task, call, true), Config: nonBlocking})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = rig.h.OnCancelTask(as("a-token"), &a2a.TaskIDParams{ID: task.ID})
+		}()
+		close(start)
+		wg.Wait()
+		close(rig.release)
+		rig.settled(t, task.ID)
+		rig.noParks(t)
+		if attached, detached, most := log.counts(); attached != detached || most != 1 {
+			t.Fatalf("round %d: records attached %d, let go of %d, at most %d at once", i, attached, detached, most)
+		}
+	}
+}
+
+// TestAnAnswerAndTheBoundAtOnce: the bound passes as the answer arrives;
+// the answer is served either by the parked agent or, past the bound, by
+// a new one, the refund runs once, and nothing stays parked.
+func TestAnAnswerAndTheBoundAtOnce(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		var log attachLog
+		rig := asksForARefund(t, WithRecorderFor(log.attach), WithParkedFor(20*time.Millisecond))
+		task, call := rig.ask(t, userMessage("refund me"))
+		time.Sleep(time.Duration(i) * time.Millisecond)
+		rig.send(t, approval(task, call, true))
+		close(rig.release)
+		done := rig.final(t, task.ID)
+		if done.Status.State != a2a.TaskStateCompleted || rig.refunded() != 1 {
+			t.Fatalf("round %d: task ended %s %q, the refund ran %d times", i, done.Status.State, taskText(done), rig.refunded())
+		}
+		rig.noParks(t)
+		if attached, detached, most := log.counts(); attached != detached || most != 1 {
+			t.Fatalf("round %d: records attached %d, let go of %d, at most %d at once", i, attached, detached, most)
+		}
+	}
+}
+
+// settled polls until the task is final or the executor has let go of
+// everything and the task has no more to do, which a cancel that raced an
+// answer may leave as working or canceled.
+func (r *parkRig) settled(t *testing.T, id a2a.TaskID) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		task, err := r.h.OnGetTask(as("a-token"), &a2a.TaskQueryParams{ID: id})
+		if err == nil && (task.Status.State.Terminal() || task.Status.State == a2a.TaskStateInputRequired) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("task %s never settled", id)
+}
