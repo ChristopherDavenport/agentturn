@@ -688,7 +688,7 @@ func TestFailedEventWriteIsReturnedNotCanceled(t *testing.T) {
 	}
 	// The zero Executor is usable: claim initialises the registries.
 	var zero Executor
-	held, _, _, err := zero.claim("c", "x", func() {})
+	held, _, err := zero.claim("c", "x", func() {})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1002,3 +1002,106 @@ func TestACancelWaitsForTheConversationToEndItsPark(t *testing.T) {
 		t.Errorf("records attached %d, let go of %d, at most %d at once; want the park's and the settlement's, never together", attached, detached, most)
 	}
 }
+
+// TestARefusedMessageLeavesAnotherTasksPark: an approval sent without its
+// task ID is another task's, and is refused; the parked agent and its work
+// are left, and the right answer resumes it.
+func TestARefusedMessageLeavesAnotherTasksPark(t *testing.T) {
+	var log attachLog
+	rig := asksForARefund(t, WithRecorderFor(log.attach))
+	task, call := rig.ask(t, userMessage("refund me"))
+	stray := a2a.NewMessage(a2a.MessageRoleUser, ApprovalPart(Approval{CallID: call, Approve: true}))
+	stray.ContextID = task.ContextID
+	res, err := rig.h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: stray})
+	if err == nil {
+		if other := res.(*a2a.Task); other.ID == task.ID || !strings.Contains(taskText(other), "answers no pending call") {
+			t.Fatalf("the stray approval was taken: task %s %s %q", other.ID, other.Status.State, taskText(other))
+		}
+	}
+	rig.stillRunning(t, "by a refused message")
+	rig.send(t, approval(task, call, true))
+	rig.state(t, task.ID, a2a.TaskStateWorking)
+	rig.stillRunning(t, "by the right answer")
+	close(rig.release)
+	if done := rig.final(t, task.ID); done.Status.State != a2a.TaskStateCompleted || rig.refunded() != 1 {
+		t.Fatalf("task ended %s %q, the refund ran %d times", done.Status.State, taskText(done), rig.refunded())
+	}
+	rig.noParks(t)
+	if attached, detached, most := log.counts(); attached != 1 || detached != 1 || most != 1 {
+		t.Errorf("records attached %d, let go of %d, at most %d at once; want one of each", attached, detached, most)
+	}
+}
+
+// TestTwoTasksOfAConversationCanceledTogether: one task's agent is parked
+// and another, whose message was refused, waits on the same call; the
+// parked one's cancel arrives while the other's holds the conversation.
+// Both answer canceled, the parked work ends, its record is let go of
+// before the settlement attaches its own, and the calls are settled.
+func TestTwoTasksOfAConversationCanceledTogether(t *testing.T) {
+	var log attachLog
+	var mu sync.Mutex
+	attaches := 0
+	settling, release := make(chan struct{}), make(chan struct{})
+	record := func(ctx context.Context, id string, a *agentturn.Agent) (context.Context, func(), error) {
+		mu.Lock()
+		attaches++
+		n := attaches
+		mu.Unlock()
+		ctx, detach, err := log.attach(ctx, id, a)
+		if n == 2 {
+			// The other task's settlement, which holds the conversation.
+			close(settling)
+			<-release
+		}
+		return ctx, detach, err
+	}
+	rig := newParkRig(t, []string{"work", "remote"}, WithRecorderFor(record))
+	task, _ := rig.ask(t, declaring("remote", "go"))
+	next := userMessage("never mind")
+	next.ContextID = task.ContextID
+	res, err := rig.h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := res.(*a2a.Task)
+	if other.ID == task.ID || other.Status.State != a2a.TaskStateInputRequired {
+		t.Fatalf("the other task = %s %s, want a new task waiting on the call", other.ID, other.Status.State)
+	}
+	rig.stillRunning(t, "by a message that answered nothing")
+	var wg sync.WaitGroup
+	cancel := func(id a2a.TaskID) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := rig.h.OnCancelTask(as("a-token"), &a2a.TaskIDParams{ID: id}); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	cancel(other.ID)
+	select {
+	case <-settling:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the other task's cancel never settled")
+	}
+	// The settlement attaches its record only once the park's is let go
+	// of.
+	rig.ended(t, "by the settlement of its calls")
+	cancel(task.ID)
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	for _, id := range []a2a.TaskID{task.ID, other.ID} {
+		if got := rig.final(t, id); got.Status.State != a2a.TaskStateCanceled {
+			t.Errorf("task %s ended %s, want canceled", id, got.Status.State)
+		}
+	}
+	rig.noParks(t)
+	stored, _ := rig.store.Load(context.Background(), task.ContextID)
+	if n := len(unanswered(stored)); n != 0 {
+		t.Errorf("the stored conversation holds %d unanswered call(s) after the cancels", n)
+	}
+	if attached, detached, most := log.counts(); attached != detached || most != 1 {
+		t.Errorf("records attached %d, let go of %d, at most %d at once", attached, detached, most)
+	}
+}

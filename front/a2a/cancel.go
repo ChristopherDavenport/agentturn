@@ -230,6 +230,12 @@ func (e *Executor) settle(ctx context.Context, reqCtx *a2asrv.RequestContext, pr
 	for _, fc := range pending {
 		answers = append(answers, agentturn.Refuse(&openresponses.FunctionCallOutput{CallID: fc.CallID, Output: openresponses.FunctionCallOutputData{Text: text}}).WithReason(text))
 	}
+	// A message that was refused leaves another task's agent parked,
+	// with its record on the session, and the calls it waits on are the
+	// ones settled here: it ends first.
+	for _, o := range e.takeOthers(reqCtx.ContextID, reqCtx.TaskID) {
+		o.end()
+	}
 	// The tools a message declared are not offered: the run makes no
 	// request, and an output answers a call whatever tool it named.
 	agent := agentturn.New(e.runConfig(e.startFor(ctx, transcript), newOfferedTools(e.callerTools)), agentturn.WithTranscript(transcript))

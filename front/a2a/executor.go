@@ -431,8 +431,8 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		}
 	}
 	defer stopTies()
-	cl, pk, others, err := e.claim(reqCtx.ContextID, reqCtx.TaskID, cancel)
-	for ending := (*parkEnding)(nil); errors.As(err, &ending); cl, pk, others, err = e.claim(reqCtx.ContextID, reqCtx.TaskID, cancel) {
+	cl, pk, err := e.claim(reqCtx.ContextID, reqCtx.TaskID, cancel)
+	for ending := (*parkEnding)(nil); errors.As(err, &ending); cl, pk, err = e.claim(reqCtx.ContextID, reqCtx.TaskID, cancel) {
 		// The bound is ending the conversation's park: the answer waits
 		// for the record to be let go of, and goes the way an answer
 		// does after a restart.
@@ -475,12 +475,6 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		cancel()
 	})
 	defer leave()
-	for _, o := range others {
-		// The conversation has moved on to this task: the agent another
-		// task left waiting is not answered any more.
-		o.unwatch()
-		o.end()
-	}
 	transcript, err := e.store.Load(ctx, reqCtx.ContextID)
 	if err != nil {
 		return fmt.Errorf("load conversation %q: %w", reqCtx.ContextID, err)
@@ -546,6 +540,12 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	}
 	if err := e.checkDeclared(runCtx, declared, start); err != nil {
 		return fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
+	}
+	// The message is taken: the conversation has moved on to this task,
+	// and the agent another task left waiting is not answered any more.
+	// One refused above leaves it waiting.
+	for _, o := range e.takeOthers(reqCtx.ContextID, reqCtx.TaskID) {
+		o.end()
 	}
 	// The answers this message makes to the calls the conversation waits
 	// on, which resume the agent a task left parked.
@@ -850,6 +850,21 @@ func (c *claimed) free(park *parked) bool {
 	return kept
 }
 
+// takeOthers takes out of the registry the parks of the conversation's
+// other tasks, for the caller, which holds the conversation, to end.
+func (e *Executor) takeOthers(contextID string, task a2a.TaskID) []*parked {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var others []*parked
+	for id, p := range e.parks {
+		if p.contextID == contextID && id != task {
+			delete(e.parks, id)
+			others = append(others, p)
+		}
+	}
+	return others
+}
+
 // register makes cancel the cancel of the task's run.
 func (c *claimed) register(cancel context.CancelFunc) {
 	c.e.mu.Lock()
@@ -867,10 +882,9 @@ func (c *claimed) register(cancel context.CancelFunc) {
 // A park of the task, the agent a question left waiting with its
 // background work, is taken in the same step, and with it the run's
 // cancel in place of cancel, since the agent's run is under the park's
-// context; the parks of the conversation's other tasks are returned, for
-// the caller to end, since a task that takes the conversation is the
-// one its caller answers now.
-func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.CancelFunc) (c *claimed, taken *parked, others []*parked, err error) {
+// context. The parks of the conversation's other tasks are left until the
+// message is taken ([Executor.takeOthers]).
+func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.CancelFunc) (c *claimed, taken *parked, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.cancels == nil {
@@ -878,9 +892,9 @@ func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.Cance
 	}
 	if held := e.busy[contextID]; held != nil {
 		if held.ending {
-			return nil, nil, nil, &parkEnding{held.done}
+			return nil, nil, &parkEnding{held.done}
 		}
-		return nil, nil, nil, a2a.NewError(fmt.Errorf("%w: %w", a2a.ErrInvalidRequest, ErrConversationBusy),
+		return nil, nil, a2a.NewError(fmt.Errorf("%w: %w", a2a.ErrInvalidRequest, ErrConversationBusy),
 			fmt.Sprintf("context %q has a task in flight; send again once it has ended", contextID))
 	}
 	if mark, ok := e.canceled[contextID]; ok {
@@ -888,27 +902,18 @@ func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.Cance
 		// conversation has moved on to another task.
 		delete(e.canceled, contextID)
 		if mark.task == task {
-			return nil, nil, nil, errCanceled
+			return nil, nil, errCanceled
 		}
 	}
-	for id, p := range e.parks {
-		if p.contextID != contextID {
-			continue
-		}
-		delete(e.parks, id)
-		if id == task {
-			taken = p
-		} else {
-			others = append(others, p)
-		}
-	}
-	if taken != nil {
+	if p := e.parks[task]; p != nil && p.contextID == contextID {
+		delete(e.parks, task)
+		taken = p
 		taken.unwatch()
 		cancel = taken.cancel
 	}
 	e.take(contextID)
 	e.cancels[task] = cancel
-	return &claimed{e: e, contextID: contextID, task: task}, taken, others, nil
+	return &claimed{e: e, contextID: contextID, task: task}, taken, nil
 }
 
 // outcome is what relay reports about a run.
