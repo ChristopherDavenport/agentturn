@@ -28,6 +28,16 @@ versions may break the API.
   handed back after `CloseTasks` ends its inbox too.
 - Documented (front/a2a): the held status is written after every run a
   late result starts that ends while other tasks remain.
+- Changed (front/a2a): under `WithEscalation`, a call the policy held
+  only beside an asked one is released whatever the caller answers: a
+  caller's refusal refuses the asked call alone and the calls held
+  beside it run, as in the primary's loop, where a plain refusal
+  refuses its own call and only an answer that ends the turn refuses
+  the held ones (agentpolicy's `Engine.Release`). They were refused
+  unrun, `not run: the caller <principal> refused the call this one was
+  held beside`, or the hold's `DeclineText`; the hold's `DeclineText`
+  now words only a refusal of the asked call. An approval is released
+  as before.
 
 ## v0.0.52 - 2026-12-11
 

@@ -66,11 +66,11 @@ func batch(names []string, ran *[]string) agentturn.Config {
 // of WithEscalation: a call the policy lets run, made after a call of
 // the same response the caller is asked about, does not run ahead of
 // it. It is held beside the asked call and not put to the caller; an
-// approval runs both in the model's order, and a refusal leaves it
-// unrun, with an output that says why. A call allowed before the asked
-// one runs at once.
+// approval runs both in the model's order, and a refusal refuses the
+// asked call alone: the call held beside it runs, as the siblings of a
+// call a person declines run in the primary's loop. A call allowed
+// before the asked one runs at once.
 func TestACallAllowedAfterAnAskedOneWaitsForTheAnswer(t *testing.T) {
-	const heldRefused = "not run: the caller alice refused the call this one was held beside"
 	for _, tc := range []struct {
 		name    string
 		calls   []string
@@ -84,7 +84,8 @@ func TestACallAllowedAfterAnAskedOneWaitsForTheAnswer(t *testing.T) {
 			after:   []string{"issue_refund", "lookup"},
 			outputs: map[string]string{"issue_refund": "issue_refund ran", "lookup": "lookup ran"}},
 		{name: "refused", calls: []string{"issue_refund", "lookup"},
-			outputs: map[string]string{"issue_refund": "the caller alice refused this call", "lookup": heldRefused}},
+			after:   []string{"lookup"},
+			outputs: map[string]string{"issue_refund": "the caller alice refused this call", "lookup": "lookup ran"}},
 		{name: "a call before the asked one runs at once", calls: []string{"lookup", "issue_refund"}, approve: true,
 			before: []string{"lookup"}, after: []string{"lookup", "issue_refund"},
 			outputs: map[string]string{"lookup": "lookup ran", "issue_refund": "issue_refund ran"}},
@@ -92,8 +93,8 @@ func TestACallAllowedAfterAnAskedOneWaitsForTheAnswer(t *testing.T) {
 			before: []string{"lookup"}, after: []string{"lookup", "issue_refund", "audit"},
 			outputs: map[string]string{"audit": "audit ran"}},
 		{name: "calls on both sides, refused", calls: []string{"lookup", "issue_refund", "audit"},
-			before: []string{"lookup"}, after: []string{"lookup"},
-			outputs: map[string]string{"lookup": "lookup ran", "audit": heldRefused}},
+			before: []string{"lookup"}, after: []string{"lookup", "audit"},
+			outputs: map[string]string{"lookup": "lookup ran", "issue_refund": "the caller alice refused this call", "audit": "audit ran"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var ran []string

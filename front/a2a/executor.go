@@ -542,21 +542,15 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		for _, a := range approvals {
 			answers = append(answers, a.answer(asked[a.CallID], principal))
 		}
-		// A held call follows the answer to the calls it was held
-		// beside: released when every approval accepts, refused unrun
-		// when the caller refused one.
-		accepted := true
-		for _, a := range approvals {
-			accepted = accepted && a.Approve
-		}
+		// A held call is released by the policy whatever the caller
+		// answered the call it was held beside: a refusal refuses that
+		// call alone, as a plain refusal does in the primary's loop
+		// (agentpolicy's Engine.Release), where only an answer that ends
+		// the turn refuses the calls held beside it. The caller's
+		// refusal here does not end the run.
 		for _, c := range escalated {
-			if c.asked() {
-				continue
-			}
-			if accepted {
+			if !c.asked() {
 				answers = append(answers, c.release())
-			} else {
-				answers = append(answers, c.refuse(principal))
 			}
 		}
 		run = func(ctx context.Context) (*agentturn.RunEnd, error) { return agent.Resume(ctx, answers...) }

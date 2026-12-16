@@ -173,12 +173,15 @@
 // as the policy decided it, its rewrite of the arguments, which the
 // question shows, and its note included. A call the policy held only
 // beside an asked one is not put to the caller; the policy releases it
-// with the caller's answers when every approval accepts, and it is
-// refused unrun when the caller refused one. The executor holds a call
+// with the caller's answers, whatever they are: a refusal refuses the
+// call asked about alone and the calls held beside it run, as they do
+// when a person declines in the primary's loop (a plain refusal there
+// refuses its own call only; an answer that ends the turn refuses the
+// rest, and a caller's refusal does not). The executor holds a call
 // so itself when the policy does not: a hook that decides each call
 // alone lets a call run that the model made after one the caller is
 // asked about, in the same response, and that call would run ahead of
-// the one before it, and run even if the caller then refuses. Such a
+// the one before it, and run even if the caller then refuses it. Such a
 // call, which the hook allowed or did not decide, waits beside the
 // asked one with the decision the hook gave it, its rewrite and its
 // note kept. A call allowed before the asked one in the response runs
