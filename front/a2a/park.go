@@ -59,12 +59,9 @@ type parked struct {
 	// detach lets go of the record, once; nil without a recorder.
 	detach      func()
 	quarantined *agentturn.QuarantineSet
-	// base is the configuration the agent runs under, before the
-	// executor's own wrapping of it (a handoff may have changed it from
-	// the one the task started under), and caller the caller-owned tools
-	// that wrapping offered.
-	base   agentturn.Config
-	caller []*openresponses.FunctionTool
+	// caller is the list of caller-owned tools the agent's configuration
+	// reads, which the answering message may change.
+	caller *offeredTools
 
 	mu      sync.Mutex
 	timer   *time.Timer

@@ -212,7 +212,7 @@ func (e *Executor) settle(ctx context.Context, reqCtx *a2asrv.RequestContext, pr
 	}
 	// The tools a message declared are not offered: the run makes no
 	// request, and an output answers a call whatever tool it named.
-	agent := agentturn.New(e.runConfig(e.startFor(ctx, transcript), e.callerTools), agentturn.WithTranscript(transcript))
+	agent := agentturn.New(e.runConfig(e.startFor(ctx, transcript), newOfferedTools(e.callerTools)), agentturn.WithTranscript(transcript))
 	runCtx := ctx
 	if e.recorderFor != nil {
 		rctx, detach, err := e.recorderFor(ctx, reqCtx.ContextID, agent)

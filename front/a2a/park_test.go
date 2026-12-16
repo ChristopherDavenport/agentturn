@@ -3,6 +3,7 @@ package a2a
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,6 +25,9 @@ type worksThenAsks struct {
 	calls    []string
 	mu       sync.Mutex
 	requests [][]string
+	// models and offered are each request's model and tool names.
+	models  []string
+	offered [][]string
 }
 
 func (m *worksThenAsks) CreateStream(_ context.Context, req openresponses.Request, sink openresponses.EventSink) error {
@@ -42,8 +46,16 @@ func (m *worksThenAsks) CreateStream(_ context.Context, req openresponses.Reques
 			done[names[v.CallID]] = true
 		}
 	}
+	var tools []string
+	for _, tool := range req.Tools {
+		if ft, ok := tool.(*openresponses.FunctionTool); ok {
+			tools = append(tools, ft.Name)
+		}
+	}
 	m.mu.Lock()
 	m.requests = append(m.requests, users)
+	m.models = append(m.models, req.Model)
+	m.offered = append(m.offered, tools)
 	m.mu.Unlock()
 	em := openresponses.NewEmitter(sink, openresponses.NewResponse(req))
 	call := ""
@@ -874,4 +886,76 @@ func (r *parkRig) settled(t *testing.T, id a2a.TaskID) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("task %s never settled", id)
+}
+
+// TestAnAnswerKeepsTheHostsConfiguration: what RecorderFor set on the
+// agent, a blocking hook and another model name, holds for the answered
+// run whatever tools the answering message declares, and the tools it
+// declares are the ones offered.
+func TestAnAnswerKeepsTheHostsConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		first, answer bool
+	}{
+		{name: "the answer declares no tool the task did", first: true},
+		{name: "the answer declares a tool the task did not", answer: true},
+		{name: "both declare the tool", first: true, answer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := func(ctx context.Context, _ string, a *agentturn.Agent) (context.Context, func(), error) {
+				cfg := a.Config()
+				cfg.ModelName = "host-model"
+				prev := cfg.BeforeToolCall
+				cfg.BeforeToolCall = func(ctx context.Context, info agentturn.ToolCallInfo) (*agentturn.ToolDecision, error) {
+					if info.Call.Name == "issue_credit" {
+						return &agentturn.ToolDecision{Action: agentturn.Block, Reason: "the host blocks credit"}, nil
+					}
+					if prev != nil {
+						return prev(ctx, info)
+					}
+					return nil, nil
+				}
+				return ctx, func() {}, a.SetConfig(cfg)
+			}
+			rig := newParkRig(t, []string{"work", "issue_refund", "issue_credit", "extra"}, WithRecorderFor(record))
+			defer close(rig.release)
+			first := userMessage("refund me")
+			if tc.first {
+				first = declaring("extra", "refund me")
+			}
+			task, call := rig.ask(t, first)
+			msg := approval(task, call, true)
+			if tc.answer {
+				msg.SetMeta(MetaCallerTools, []any{map[string]any{"type": "function", "name": "extra", "parameters": map[string]any{"type": "object"}}})
+			}
+			rig.send(t, msg)
+			// The refund's run goes on to the blocked call and then to
+			// "extra", which is the caller's only when it is declared.
+			rig.requests(t, 4)
+			if tc.answer {
+				got := rig.state(t, task.ID, a2a.TaskStateInputRequired)
+				for deadline := time.Now().Add(5 * time.Second); got.Status.Message.Metadata[MetaPendingCalls] == nil || waitingOn(t, got) == call; got = rig.state(t, task.ID, a2a.TaskStateInputRequired) {
+					if time.Now().After(deadline) {
+						t.Fatalf("the task never waited on the caller's tool: %v", got.Status.Message.Metadata)
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			} else {
+				rig.requests(t, 5)
+			}
+			if n := rig.refunded(); n != 1 {
+				t.Errorf("%d calls of the agent's ran, want the refund and not the blocked credit", n)
+			}
+			rig.model.mu.Lock()
+			defer rig.model.mu.Unlock()
+			for i := 2; i < 4; i++ {
+				if rig.model.models[i] != "host-model" {
+					t.Errorf("request %d was sent to %q, want the host's model", i, rig.model.models[i])
+				}
+				if got := slices.Contains(rig.model.offered[i], "extra"); got != tc.answer {
+					t.Errorf("request %d offered %v, want the caller's tool offered = %v", i, rig.model.offered[i], tc.answer)
+				}
+			}
+		})
+	}
 }

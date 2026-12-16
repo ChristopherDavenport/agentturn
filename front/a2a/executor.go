@@ -494,6 +494,9 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	start := inherit(e.startFor(runCtx, slices.Concat(transcript, prompts)), e.cfg)
 	caller := slices.Concat(e.callerTools, declared)
 	callers := callerNames(caller)
+	// offered is what the task's configuration reads the caller-owned
+	// tools from: the parked agent's own, or one for the agent built here.
+	var offered *offeredTools
 	// The calls this task put to its caller, which an approval may run
 	// as the policy decided; any other pending call of the agent's own
 	// is dropped below, as one the caller cannot answer.
@@ -570,9 +573,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	var detach func()
 	var quarantined *agentturn.QuarantineSet
 	var rt *running
-	// base is the configuration the agent runs under, before the
-	// executor wraps it, and parkCtx the context its record lives in.
-	base := start
+	// parkCtx is the context the agent's record lives in.
 	var parkCtx context.Context
 	// closing says the agent's tasks are owed an end when this message
 	// leaves without handing them to a park.
@@ -591,7 +592,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		// this message's trigger and principal, and the request's end is
 		// its end for as long as this message runs.
 		kept = nil
-		agent, detach, quarantined, base, parkCtx = pk.agent, pk.detach, pk.quarantined, pk.base, pk.ctx
+		agent, detach, quarantined, offered, parkCtx = pk.agent, pk.detach, pk.quarantined, pk.caller, pk.ctx
 		cancel = pk.cancel
 		untiePk = context.AfterFunc(ctx, func() { pk.cancelCause(context.Cause(ctx)) })
 		untie()
@@ -604,14 +605,17 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 			runCtx = ContextWithPrincipal(runCtx, principal)
 		}
 		closing = true
-		if !sameTools(pk.caller, caller) {
+		if !sameTools(offered.list(), caller) {
 			// This message declares other tools than the task did: they
-			// are what the answered run offers.
-			cur := agent.Config()
-			cfg := base
-			cfg.ToolRecorder, cfg.ToolElicitor = cur.ToolRecorder, cur.ToolElicitor
-			if err := agent.SetConfig(e.runConfig(cfg, caller)); err != nil {
-				return fmt.Errorf("set the configuration of task %q: %w", reqCtx.TaskID, err)
+			// are what the answered run offers. A configuration that
+			// reads the list already sees them; one built with no list is
+			// wrapped as it stands, so what the host set on the agent
+			// stays.
+			offered.set(caller)
+			if !offered.isWrapped() {
+				if err := agent.SetConfig(e.runConfig(agent.Config(), offered)); err != nil {
+					return fmt.Errorf("set the configuration of task %q: %w", reqCtx.TaskID, err)
+				}
 			}
 		}
 		if e.deliverBusy {
@@ -645,7 +649,8 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 			}
 			opts = append(opts, agentturn.WithPending(seeded))
 		}
-		agent = agentturn.New(e.runConfig(start, caller), opts...)
+		offered = newOfferedTools(caller)
+		agent = agentturn.New(e.runConfig(start, offered), opts...)
 		if e.recorderFor != nil {
 			rctx, d, err := e.recorderFor(runCtx, reqCtx.ContextID, agent)
 			if d != nil {
@@ -674,10 +679,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	if len(approvals) > 0 || pk != nil {
 		run = func(ctx context.Context) (*agentturn.RunEnd, error) { return agent.Resume(ctx, answers...) }
 	}
-	out := e.relay(ctx, runCtx, cancel, reqCtx, q, agent, run, caller, rt)
-	if out.base != nil {
-		base = *out.base
-	}
+	out := e.relay(ctx, runCtx, cancel, reqCtx, q, agent, run, offered, rt)
 	// A run that stopped for the caller's answer while the agent's tasks
 	// are in motion leaves the agent parked, tasks and record with it;
 	// any other end closes the tasks with the task.
@@ -734,9 +736,8 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		if runCtx.Err() == nil {
 			if pk == nil {
 				pk = &parked{e: e, task: reqCtx.TaskID, contextID: reqCtx.ContextID, agent: agent, ctx: parkCtx, cancel: cancel,
-					cancelCause: cancelRun, detach: detach, quarantined: quarantined}
+					cancelCause: cancelRun, detach: detach, quarantined: quarantined, caller: offered}
 			}
-			pk.base, pk.caller = base, caller
 			kept, handedOff, closing = pk, true, false
 		} else {
 			closing = false
@@ -929,9 +930,6 @@ type outcome struct {
 	// bounded says the task stopped at WithMaxHandoffs' bound, with a
 	// handoff left untaken.
 	bounded error
-	// base is the configuration the agent was last switched to by a
-	// handoff, before the executor wrapped it, nil when none was.
-	base *agentturn.Config
 }
 
 // relay prompts the agent and streams assistant text into artifacts
@@ -947,7 +945,7 @@ type outcome struct {
 // withheld never enters the task's artifacts. A failed write aborts
 // the run through cancel and is reported on the outcome; the run's
 // own end and error are reported alongside.
-func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc, reqCtx *a2asrv.RequestContext, q eventqueue.Queue, agent *agentturn.Agent, run func(context.Context) (*agentturn.RunEnd, error), caller []*openresponses.FunctionTool, rt *running) outcome {
+func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc, reqCtx *a2asrv.RequestContext, q eventqueue.Queue, agent *agentturn.Agent, run func(context.Context) (*agentturn.RunEnd, error), offered *offeredTools, rt *running) outcome {
 	var out outcome
 	var writer *artifactWriter
 	// guarded says the configuration running has an OutputGuard, whose
@@ -1077,10 +1075,8 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		// The receiver inherits what the sender's configuration holds
 		// before the run's hook is built, so the hook's fallback
 		// elicitor is the inherited one.
-		received := inherit(next, prev)
-		cfg := e.runConfig(received, caller)
+		cfg := e.runConfig(inherit(next, prev), offered)
 		if err = agent.SetConfig(cfg); err == nil {
-			out.base = &received
 			guarded = cfg.OutputGuard != nil
 			handed := agentturn.ContextWithTrigger(runCtx, agentturn.Trigger{Kind: "handoff", Ref: prev.Name})
 			if agentturn.CanContinue(agent.State().Transcript) {
@@ -1543,6 +1539,60 @@ func (e *Executor) startFor(ctx context.Context, t agentturn.Transcript) agenttu
 	return e.cfg
 }
 
+// offeredTools are the caller-owned tools a task's configuration offers.
+// The list is the task's, read at each request, so a message that answers
+// the task may declare other tools without the agent's configuration,
+// which the host may have changed, being built again.
+type offeredTools struct {
+	mu    sync.Mutex
+	tools []*openresponses.FunctionTool
+	stubs []agenttool.Tool
+	// wrapped says the configuration [Executor.runConfig] last built with
+	// the list reads it.
+	wrapped bool
+}
+
+func newOfferedTools(tools []*openresponses.FunctionTool) *offeredTools {
+	o := &offeredTools{}
+	o.set(tools)
+	return o
+}
+
+// set makes tools the list.
+func (o *offeredTools) set(tools []*openresponses.FunctionTool) {
+	stubs := make([]agenttool.Tool, 0, len(tools))
+	for _, ft := range tools {
+		stubs = append(stubs, &callerTool{ft: ft})
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.tools, o.stubs = tools, stubs
+}
+
+func (o *offeredTools) list() []*openresponses.FunctionTool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.tools
+}
+
+func (o *offeredTools) current() []agenttool.Tool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.stubs
+}
+
+func (o *offeredTools) setWrapped(wrapped bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.wrapped = wrapped
+}
+
+func (o *offeredTools) isWrapped() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.wrapped
+}
+
 // runConfig returns the config for one run: cfg's tools plus the
 // caller-owned ones, offered to the model but never executed here, and
 // a BeforeToolCall that defers every call to a caller-owned tool. The
@@ -1553,7 +1603,11 @@ func (e *Executor) startFor(ctx context.Context, t agentturn.Transcript) agenttu
 // which is then neither offered nor deferred: a receiver of a handoff
 // may hold a name a message declared. A nested call to a caller-owned
 // tool, one a tool made with agentturn.Invoke, is blocked, since the
-// caller can answer only the calls the model made.
+// caller can answer only the calls the model made. With a list that is
+// empty cfg's tools are left as they are; otherwise the ToolProvider
+// reads offered at each call. A configuration runConfig returned may be
+// given to it again, to add the list to one built without it: the inner
+// hook decides and the outer one keeps its decision.
 //
 // The configuration keeps its tasks through an abort
 // (agentturn.Config.KeepTasksOnAbort), whatever cfg says: the executor
@@ -1577,22 +1631,20 @@ func (e *Executor) startFor(ctx context.Context, t agentturn.Transcript) agenttu
 // asked from inside the hook, before any call of the batch runs, so the
 // batch waits on the answer as it would on any hook; the deferral this
 // replaces ended the run.
-func (e *Executor) runConfig(cfg agentturn.Config, caller []*openresponses.FunctionTool) agentturn.Config {
+func (e *Executor) runConfig(cfg agentturn.Config, offered *offeredTools) agentturn.Config {
 	// An aborted run is the task's end, and the agent goes with the
 	// task: its tasks are ended when the task is (closeTasks), which
 	// delivers nothing, and not by the abort, which would queue each
 	// one's late result for a next run this agent never has.
 	cfg.KeepTasksOnAbort = true
+	caller := offered.list()
+	offered.setWrapped(len(caller) > 0)
 	if len(caller) == 0 && cfg.BeforeToolCall == nil {
 		// No caller-owned tool to defer to, and no hook to hold a
 		// call of the agent's own.
 		return cfg
 	}
 	if len(caller) > 0 {
-		stubs := make([]agenttool.Tool, 0, len(caller))
-		for _, ft := range caller {
-			stubs = append(stubs, &callerTool{ft: ft})
-		}
 		local, provider := cfg.Tools, cfg.ToolProvider
 		cfg.Tools = nil
 		cfg.ToolProvider = func(ctx context.Context) []agenttool.Tool {
@@ -1601,7 +1653,7 @@ func (e *Executor) runConfig(cfg agentturn.Config, caller []*openresponses.Funct
 				base = provider(ctx)
 			}
 			out := slices.Clip(base)
-			for _, t := range stubs {
+			for _, t := range offered.current() {
 				if _, ok := agenttool.Set(base).Lookup(t.Name()); !ok {
 					out = append(out, t)
 				}
