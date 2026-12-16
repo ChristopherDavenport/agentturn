@@ -41,8 +41,12 @@ versions may break the API.
   (origin, the call's consent, the call's base context) in one step and
   ended when the task is forgotten, so the remote agent's later events
   may start a run as a local task's do; those emitted before the call
-  returned stay the call's. A call that hands back no such task is as
-  before. An inbox no task takes is ended with the batch, and a task
+  returned stay the call's, their trigger too, but those still queued
+  when the task is bound may start a run once the call's consent is not
+  empty (they were queued as a call's, which starts none, so a run that
+  ended at `MaxTurns` with one queued left an idle agent asleep on it),
+  unless an abort has come since. A call that hands back no such task is
+  as before. An inbox no task takes is ended with the batch, and a task
   handed back after `CloseTasks` ends its inbox too.
 - Documented (front/a2a): the held status is written after every run a
   late result starts that ends while other tasks remain.

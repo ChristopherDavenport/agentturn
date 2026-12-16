@@ -459,19 +459,39 @@ func (a *Agent) openProducer(o EventOrigin, consent string, refuse error, base c
 // call handed back: its origin gains the task, its consent is the call's
 // and its events' runs take base, in one step, so an event is the call's
 // or the task's, never half of each. Events emitted before stay the
-// call's. A producer that has ended is left as it is.
+// call's, their trigger too, but those of them still queued, handed over
+// when the producer could start no run, may start one now that it may,
+// unless an abort since stopped them, as an event handed over after
+// would: the run that takes them may be over with no turn left to, and
+// an idle agent would sleep on them. A producer that has ended is left as
+// it is.
 func (a *Agent) bindProducer(p *producer, taskID, consent string, base context.Context) {
 	if base != nil {
 		base = context.WithoutCancel(base)
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if p.ended {
+		a.mu.Unlock()
 		return
 	}
 	p.origin.TaskID = taskID
 	p.consent = consent
 	p.base = base
+	after := func() {}
+	if p.mayStart() {
+		released := false
+		for _, e := range a.followUp {
+			if m := e.event; m != nil && m.p == p && m.counted && !m.start && m.aborts == a.aborts {
+				m.start = true
+				released = true
+			}
+		}
+		if released && !a.running {
+			after = a.startQueued(p)
+		}
+	}
+	a.mu.Unlock()
+	after()
 }
 
 // endProducer is p's call, task or watch ending: it takes no more
@@ -662,9 +682,11 @@ func (a *Agent) emitEvent(p *producer, ev agenttool.EventOccurrence) error {
 	}
 	p.inflight++
 	hook := a.cfg.FrameEvent
-	// The origin is read under the lock: a call's inbox is rebound to
-	// the task the call handed back (bindProducer).
-	origin := p.origin
+	// The origin and whether the producer may start a run are read at
+	// one point: a call's inbox is rebound to the task the call handed
+	// back (bindProducer), so the origin that names the event and the
+	// consent that lets it start a run are of one binding.
+	origin, start := p.origin, p.mayStart()
 	a.mu.Unlock()
 
 	de := DeliveredEvent{Origin: origin, Event: ev, Note: note, Trigger: origin.trigger(ev)}
@@ -677,7 +699,13 @@ func (a *Agent) emitEvent(p *producer, ev agenttool.EventOccurrence) error {
 		a.mu.Unlock()
 		return nil
 	}
-	after := a.handOver(p, item, de.Trigger, true, p.mayStart(), ev.Cursor)
+	if !start && p.origin.TaskID != origin.TaskID && p.mayStart() {
+		// The inbox was bound while the event was framed: the event stays
+		// the call's, and as any the call queued before the binding it may
+		// start a run now (bindProducer).
+		start = true
+	}
+	after := a.handOver(p, item, de.Trigger, true, start, ev.Cursor)
 	a.mu.Unlock()
 	after()
 	return nil
@@ -739,6 +767,13 @@ func (a *Agent) handOver(p *producer, item openresponses.Item, trig Trigger, cou
 		// It waits for the next run something else starts.
 		return func() {}
 	}
+	return a.startQueued(p)
+}
+
+// startQueued starts the run that takes the events queued that may start
+// one, with no run going, or says what to do once a.mu is released to
+// start it when a hold keeps it; a.mu held.
+func (a *Agent) startQueued(p *producer) func() {
 	if p.abortHeld {
 		// It waits for a run a person starts.
 		return func() {}

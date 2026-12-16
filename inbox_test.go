@@ -1762,3 +1762,99 @@ func TestACallInboxEndsWithTheCallUnlessAForeignTaskCameBack(t *testing.T) {
 		}
 	})
 }
+
+// TestAnEventTheCallQueuedBeforeTheHandOffMayStartTheRunOnceBound: an
+// event a call emitted before it returned waits as a follow-up with no
+// right to start a run, a call's inbox starting none. If the run ends
+// with no turn left to take it (MaxTurns), the agent was left idle
+// asleep on it though the task the call handed back is consented. Bound to
+// the task, the inbox's queued events may start the run, and the event's
+// trigger stays the call's.
+func TestAnEventTheCallQueuedBeforeTheHandOffMayStartTheRunOnceBound(t *testing.T) {
+	for _, tc := range []struct {
+		name, consent string
+		starts        bool
+	}{
+		{"with consent", agenttool.ConsentPerson, true},
+		{"with none", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sinks := make(chan agenttool.EventSink, 1)
+			tool := foreignEmitter(&agenttool.LocalTasks{}, func(ctx context.Context) (agenttool.Result, error) {
+				<-ctx.Done()
+				return agenttool.Result{}, ctx.Err()
+			}, sinks, "e0", false)
+			a := New(Config{
+				Model:        &taskModel{calls: []string{"remote"}},
+				Tools:        []agenttool.Tool{tool},
+				Tasks:        true,
+				Events:       true,
+				MaxTurns:     1,
+				Consent:      func(context.Context, ConsentCall) string { return tc.consent },
+				ToolRecorder: noRecord,
+			})
+			t.Cleanup(func() { _, _ = a.CloseTasks(context.Background()) })
+			w := watchRuns(t, a)
+			end, err := a.Prompt(context.Background(), openresponses.UserText("go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if end.Cause != StopMaxTurns {
+				t.Fatalf("the run ended %s %s, want it stopped at the turn limit with the event queued", end.Reason, end.Cause)
+			}
+			w.end(t)
+			if !tc.starts {
+				w.noRun(t)
+				return
+			}
+			second := w.end(t)
+			got := eventTexts(second.Items)
+			if len(got) != 1 || !strings.Contains(got[0], "id e0") || strings.Contains(got[0], "task ") {
+				t.Fatalf("the run the event started took %q, want e0, the call's", got)
+			}
+			evs := w.events(TriggerToolEvent)
+			if len(evs) != 1 || evs[0].Trigger.Source != "tool:remote" {
+				t.Fatalf("event inputs = %+v, want one of the call's trigger", evs)
+			}
+			if _, has := evs[0].Trigger.Extra["task_id"]; has {
+				t.Errorf("the trigger %+v names the task, want the call's", evs[0].Trigger)
+			}
+		})
+	}
+}
+
+// TestAnEventFramedAcrossTheBindingIsTheCallsAndMayStart: an event whose
+// framing a binding of its inbox overlaps is read at one point for its
+// origin, so it is the call's, and as any queued before the binding may
+// start a run now that the producer may.
+func TestAnEventFramedAcrossTheBindingIsTheCallsAndMayStart(t *testing.T) {
+	framing, proceed := make(chan DeliveredEvent, 1), make(chan struct{})
+	a := New(Config{
+		Model:        &taskModel{},
+		Events:       true,
+		Consent:      func(context.Context, ConsentCall) string { return agenttool.ConsentPerson },
+		ToolRecorder: noRecord,
+		FrameEvent: func(de DeliveredEvent) (openresponses.Item, error) {
+			framing <- de
+			<-proceed
+			return EventItem(de)
+		},
+	})
+	w := watchRuns(t, a)
+	p := a.openProducer(toolOrigin("remote", "c1", ""), "", nil, nil)
+	emitted := make(chan error, 1)
+	go func() { emitted <- p.sink().Emit(context.Background(), occurrence("e1")) }()
+	de := next(t, framing, "the event's framing")
+	a.bindProducer(p, "task1", agenttool.ConsentPerson, context.Background())
+	close(proceed)
+	if err := next(t, emitted, "the emit"); err != nil {
+		t.Fatal(err)
+	}
+	if de.Origin.TaskID != "" || de.Trigger.Extra["task_id"] != nil {
+		t.Errorf("the event was framed from %+v, want the call's origin", de.Origin)
+	}
+	end := w.end(t)
+	if got := eventTexts(end.Items); len(got) != 1 || !strings.Contains(got[0], "id e1") {
+		t.Errorf("the run took %q, want e1", got)
+	}
+}
