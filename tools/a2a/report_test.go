@@ -135,6 +135,14 @@ type reportRig struct {
 // from an agent whose calls have consent.
 func newReportRig(t *testing.T, consent string, jobs ...string) *reportRig {
 	t.Helper()
+	return newReportRigWith(t, consent, false, jobs...)
+}
+
+// newReportRigWith is newReportRig; with asWork the call is made as the
+// work of a local task that follows the remote task to its end, as dax
+// runs a message to a peer in the background: it takes no tasks of its own.
+func newReportRigWith(t *testing.T, consent string, asWork bool, jobs ...string) *reportRig {
+	t.Helper()
 	rig := &reportRig{release: map[string]chan struct{}{}, stopped: make(chan string, 8), framed: make(chan agentturn.DeliveredEvent, 16)}
 	for _, j := range jobs {
 		rig.release[j] = make(chan struct{})
@@ -167,6 +175,16 @@ func newReportRig(t *testing.T, consent string, jobs ...string) *reportRig {
 		}
 		return rig.remote.Execute(ctx, call)
 	})
+	if asWork {
+		tool = agenttool.Wrap(rig.remote, func(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
+			return agenttool.RunAsTaskFunc(ctx, func(tctx context.Context) (agenttool.Result, error) {
+				return rig.remote.Execute(agenttool.ContextWithTasks(tctx, nil), call)
+			}, func(agenttool.Task) agenttool.Result {
+				return agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "started"}}
+			})
+		})
+		sinks <- nil
+	}
 	rig.a = agentturn.New(agentturn.Config{
 		Model:   callerModel{},
 		Tools:   []agenttool.Tool{tool},
@@ -189,7 +207,7 @@ func newReportRig(t *testing.T, consent string, jobs ...string) *reportRig {
 		t.Fatal(err)
 	}
 	callID, out := outputOf(end.Items)
-	if !strings.HasPrefix(out, "first: started") {
+	if first := map[bool]string{false: "first: started", true: "started"}[asWork]; !strings.HasPrefix(out, first) {
 		t.Fatalf("the call's output = %q, want the agent's answer so far", out)
 	}
 	if rig.task = rig.a.Tasks()[callID]; rig.task == nil {
@@ -782,4 +800,92 @@ func TestALongReportIsCutAtTheLimitAndTheDefaultFrameCutsItAgain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestACallThatIsATasksWorkReportsEveryHeldStatus: a call that is the work
+// of a local task, which follows the remote task to its end, reports its
+// answers as the call that handed its task back does, the first one
+// included: it is the answer so far, which nobody has read. The task's
+// result is then the answers since, and an idle caller with consent is
+// woken as a local task's event wakes it.
+func TestACallThatIsATasksWorkReportsEveryHeldStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, consent string
+		starts        bool
+	}{
+		{"with consent", agenttool.ConsentPerson, true},
+		{"with none", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newReportRigWith(t, tc.consent, true, "a", "b", "forever")
+			de, data := rig.report(t)
+			id := rig.task.ID()
+			if de.Event.Name != ReportEvent || !strings.HasSuffix(de.Event.ID, "/report/1") || de.Origin.TaskID != id {
+				t.Errorf("event %s %s from %+v, want a report of the call's task %s", de.Event.Name, de.Event.ID, de.Origin, id)
+			}
+			if data["text"] != "first: started" {
+				t.Fatalf("first report = %v, want the answer so far", data)
+			}
+			close(rig.release["a"])
+			if _, data = rig.report(t); data["text"] != "late: a done" {
+				t.Fatalf("second report = %v, want the next answer only", data)
+			}
+			if tc.starts {
+				waitFor(t, "the run a report started", func() bool { return rig.has("event: seen") })
+			}
+			if err := rig.task.Cancel(rig.ctx); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case job := <-rig.stopped:
+				if job != "forever" && job != "b" {
+					t.Errorf("the remote job %q was stopped", job)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the remote job was left running")
+			}
+		})
+	}
+	t.Run("the result is the answers since", func(t *testing.T) {
+		rig := newReportRigWith(t, "", true, "a", "b")
+		_, data := rig.report(t)
+		if data["text"] != "first: started" {
+			t.Fatalf("first report = %v", data)
+		}
+		close(rig.release["a"])
+		close(rig.release["b"])
+		if err := rig.a.WaitForTasks(rig.ctx); err != nil {
+			t.Fatal(err)
+		}
+		st, _ := rig.task.State(rig.ctx)
+		if st.Status != agenttool.TaskCompleted || st.Result == nil {
+			t.Fatalf("the task ended %+v, want completed", st)
+		}
+		all := st.Result.Output.Text
+		for len(rig.framed) > 0 {
+			_, data = rig.report(t)
+			all += "\n" + data["text"]
+		}
+		for _, job := range []string{"a done", "b done"} {
+			if n := strings.Count(all, job); n != 1 {
+				t.Errorf("%q is in the reports and the result %d times, want once: %q", job, n, all)
+			}
+		}
+		if strings.Contains(st.Result.Output.Text, "first: started") {
+			t.Errorf("the result %q repeats the report", st.Result.Output.Text)
+		}
+	})
+	t.Run("a plain call with no task reports nothing", func(t *testing.T) {
+		var out outcome
+		sink := &fakeSink{}
+		ctx := agenttool.ContextWithEvents(context.Background(), sink)
+		held := a2a.NewMessageForTask(a2a.MessageRoleAgent, a2a.TaskInfo{TaskID: "t1"}, a2a.TextPart{Text: "held"})
+		held.ID = "h1"
+		held.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+		out.absorb(a2a.NewStatusUpdateEvent(a2a.TaskInfo{TaskID: "t1"}, a2a.TaskStateWorking, held))
+		(&callState{remote: &remote{name: "w"}}).reportHeld(ctx, &out)
+		if len(sink.events()) != 0 || out.partial {
+			t.Errorf("a call that is no task's reported: %+v", sink.events())
+		}
+	})
 }
