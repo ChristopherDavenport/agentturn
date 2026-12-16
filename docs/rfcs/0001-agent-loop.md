@@ -1891,7 +1891,9 @@ An agent stands in four places inside another system:
   settles them the same way, a caller's refusal not ending the turn,
   and holds beside an asked call each call
   of its batch the hook let run after it, so that none runs ahead of a
-  call the model made before it or after the caller refused that one.
+  call the model made before it: the hold is for the order, not for the
+  caller's answer, which releases them, a refusal of the asked call
+  included.
   The call
   fails with input-required only when there is nobody to ask, no
   elicitor, a failure to ask or a cancel: an error that says so and

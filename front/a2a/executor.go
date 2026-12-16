@@ -1401,10 +1401,12 @@ func (e *Executor) runConfig(cfg agentturn.Config, caller []*openresponses.Funct
 				if beside && (decision == nil || decision.Action == agentturn.Allow) {
 					// A call the hook lets run, after one of its batch
 					// the caller is asked about: it is held beside
-					// that one, and released or refused with the
-					// answers, so it does not run ahead of a call the
+					// that one, so it does not run ahead of a call the
 					// model made before it (a hook that decides each
-					// call alone holds nothing itself).
+					// call alone holds nothing itself). The hold is for
+					// that order: the answers release it whether the
+					// asked call was accepted or refused, and refuse it
+					// only when an answer ends the turn.
 					held := agentturn.ToolDecision{}
 					if decision != nil {
 						held = *decision

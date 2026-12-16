@@ -59,7 +59,12 @@ versions may break the API.
   unrun, `not run: the caller <principal> refused the call this one was
   held beside`, or the hold's `DeclineText`; the hold's `DeclineText`
   now words only a refusal of the asked call. An approval is released
-  as before.
+  as before. The executor's own hold of a call the hook allowed or did
+  not decide, made after an asked one in the same response (so none runs
+  ahead of a call the model made before it), changed the same way: it is
+  for that order, and the answers release the call whether the caller
+  accepted or refused the asked one (a refusal refused it unrun before).
+  The docs (RFC 0001, front/a2a) say so.
 - Changed (tools/agent): under `WithAskParent`, a call the child's
   policy held only beside asked ones is released once every call asked
   about in its batch was answered, a plain decline included, as in the

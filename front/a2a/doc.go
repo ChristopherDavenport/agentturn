@@ -181,10 +181,12 @@
 // so itself when the policy does not: a hook that decides each call
 // alone lets a call run that the model made after one the caller is
 // asked about, in the same response, and that call would run ahead of
-// the one before it, and run even if the caller then refuses it. Such a
-// call, which the hook allowed or did not decide, waits beside the
-// asked one with the decision the hook gave it, its rewrite and its
-// note kept. A call allowed before the asked one in the response runs
+// the one before it. The hold is for that order, not for the caller's
+// answer: the call is released with the answers whether the caller
+// accepted the asked call or refused it, and refused only when an
+// answer ends the turn. Such a call, which the hook allowed or did not
+// decide, waits beside the asked one with the decision the hook gave
+// it, its rewrite and its note kept. A call allowed before the asked one in the response runs
 // at once, a blocked call is blocked at once, and a nested call is
 // never held. The run the answer resumes is under the caller's principal,
 // and the caller's note reaches the model as the caller's words, in the
