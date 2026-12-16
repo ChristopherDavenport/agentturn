@@ -754,7 +754,7 @@ func TestALongReportIsCutAtTheLimitAndTheDefaultFrameCutsItAgain(t *testing.T) {
 				return
 			}
 			body, note, ok := strings.Cut(text, "\n[cut: ")
-			if !ok || !strings.HasSuffix(note, "bytes; the task's final result holds the whole answer]") {
+			if !ok || !strings.HasSuffix(note, "bytes shown; the rest was not delivered and can be asked of the agent]") {
 				t.Fatalf("the report carries no cut line: ...%q", text[len(text)-80:])
 			}
 			if len(body) > ReportTextBytes || len(body) < ReportTextBytes-3 || !strings.HasPrefix(long, body) {

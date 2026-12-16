@@ -28,8 +28,10 @@ import (
 // ReportEvent is the name of the event that carries one of a held remote
 // task's further answers. Its data is a JSON object with the members
 // "agent" (the remote agent's name), "task" (the A2A task's ID) and
-// "text" (the answer), cut at ReportTextBytes with a line saying so; the
-// call's final result holds the whole text of every answer.
+// "text" (the answer), cut at ReportTextBytes with a line saying how much
+// of it is shown. The cut text is delivered nowhere else: the call's final
+// result holds the answers that came after the last report, not this one's
+// rest, which the agent can be asked for.
 //
 // A report is a sub-agent's working answer, so the cut is generous. The
 // agent's default frame for an event, agentturn.EventItem, shows only
@@ -94,7 +96,8 @@ func (o *outcome) sinceReport() string {
 // handed back. A held status that is a new one ends a report: the text
 // since the last is emitted on the call's inbox, when the context has
 // one and the text is not empty. A failure to emit never fails the
-// following: the answer is in the task's final result all the same.
+// following, and the text it did not deliver is not taken as reported: it
+// is in the task's final result.
 //
 // A poll sees snapshots, so it can only tell a new held status by its
 // message's ID, and it cannot see a status written and followed by another
@@ -124,7 +127,7 @@ func (c *callState) reportHeld(ctx context.Context, out *outcome) {
 		for cut > 0 && !utf8.RuneStart(text[cut]) {
 			cut--
 		}
-		text = fmt.Sprintf("%s\n[cut: %d of %d bytes; the task's final result holds the whole answer]", text[:cut], cut, full)
+		text = fmt.Sprintf("%s\n[cut: %d of %d bytes shown; the rest was not delivered and can be asked of the agent]", text[:cut], cut, full)
 	}
 	data, err := json.Marshal(struct {
 		Agent string `json:"agent"`

@@ -13,11 +13,29 @@ versions may break the API.
   (`agenttool.EventsFrom`): at each new held status after the hand-off
   (a resumed task's, the first it reads), the assistant text that arrived
   since the previous report or the hand-off, with the agent's name and
-  the A2A task ID, the id the task's ID and a counter, the text cut at
-  `ReportTextBytes` (16 KiB). Text between two held statuses that is empty emits
-  nothing; a failed emit never fails the follow; the call's result is as
-  before. A poll reports what its snapshots hold, so answers between two
-  reads are one report.
+  the A2A task ID, the id the task's ID and a counter. A call that is
+  the work of a local task, with an inbox and a task ID, and so follows
+  the remote task to its end (dax's background message to a peer), has
+  every held status reported, the first included: it is the answer so
+  far, which nobody has read. The text is cut at `ReportTextBytes`
+  (16 KiB) with a line saying how many of how many bytes are shown and
+  that the rest was not delivered and can be asked of the agent; the
+  final result does not hold it. Text between two held statuses that is
+  empty emits nothing. A poll reports what its snapshots hold, so
+  answers between two reads are one report.
+- Changed (tools/a2a): the result of a call that handed its task back,
+  or reported, is all the assistant text since its last boundary (the
+  hand-off, or the last report that was delivered), not the final status
+  message alone: two jobs that end together leave no held status for the
+  first's answer, which was then in the artifacts and in neither a
+  report nor the result. The final message is not repeated when it is
+  the end of that text, and follows after a blank line when it is not;
+  with no unreported text the result is the final message, as before. A
+  failed, rejected, canceled or input-required result carries the
+  unreported answers before its own text. A call that never handed back
+  or reported keeps its result exactly; so does a report whose emit
+  failed, its text stays for the result. The progress text stops growing
+  once the call has returned.
 - Changed (agentturn): under `Config.Events`, a call that hands back a
   task of another owner keeps its inbox open: it is bound to the task
   (origin, the call's consent, the call's base context) in one step and

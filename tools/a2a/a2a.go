@@ -34,9 +34,15 @@
 // (agenttool.EventsFrom), which agentturn keeps open for the task under
 // Config.Events: the calling agent reads each answer at once, and an
 // idle one is woken by it when the call's consent is not empty. The
-// event's data names the agent, the A2A task and the text, and a report
-// the emit fails for is lost to the event only: the task's final result
-// is as before. Following with tasks/get sees snapshots, so answers that
+// event's data names the agent, the A2A task and the text, cut at
+// [ReportTextBytes] with a line saying how much is shown: what is cut
+// is delivered nowhere, and can be asked of the agent. The task's final
+// result is the answers since the last report, so none is in neither
+// (the final message is not repeated when it ends that text), and a
+// report the emit fails for stays in it. A call that is the work of a
+// local task, with an inbox, which follows the remote task to its end
+// (dax's background message), reports every held status, the first
+// included. Following with tasks/get sees snapshots, so answers that
 // arrived between two reads are one report, and a report may split an
 // answer the agent was still writing. Without tasks, and under
 // [WithBlocking], whose send cannot see the task's states, the call
@@ -1073,7 +1079,7 @@ type outcome struct {
 	// partial says the call has handed its task back or has reported: the
 	// answers up to the last boundary are with the reports or the call's
 	// first result, so the final result is what came since (result,
-	// answerSince), not the task's whole text. quiet says the call has
+	// answer), not the task's whole text. quiet says the call has
 	// returned and nobody reads the progress text any more.
 	partial bool
 	quiet   bool
