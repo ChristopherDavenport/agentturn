@@ -7,6 +7,21 @@ versions may break the API.
 
 ## Unreleased
 
+- Fixed (front/a2a): the processes and other tasks an agent had running
+  no longer die when its task stops input-required. The executor closed
+  the agent's tasks with the question and built a new agent for the
+  answer, so every process left running died at the next approved call.
+  While tasks are in motion the agent is now parked under the A2A task,
+  with its tasks and its record, and the message that answers resumes
+  it, without calling `RecorderFor` again. A cancel, another task of the
+  conversation, the end of the run's context or the bound ends the park;
+  with nothing in motion nothing is kept. A host that relies on the
+  record being let go of when the question is asked sees it held until
+  the park ends.
+- Added (front/a2a): `WithParkedFor(d)` and `DefaultParkedFor` (1
+  hour), how long a parked agent waits for the answer. After it the
+  agent's tasks are ended and a later answer runs on a new agent from
+  the stored conversation; a negative `d` parks no agent.
 - Added (tools/a2a): interim reports. A call that handed back a held
   remote task emits each further answer of the agent as an event,
   `agent.report` (`ReportEvent`), on the call's inbox

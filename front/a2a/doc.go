@@ -202,7 +202,8 @@
 //
 // tasks/cancel on a task with a run in flight aborts the run, and the
 // task ends canceled. A task its last run left input-required has no
-// run: its calls are pending in the conversation, the caller's own and
+// run (an agent kept parked for it, below, has its tasks ended and its
+// record let go of first): its calls are pending in the conversation, the caller's own and
 // those put to it under [WithEscalation], and a caller that gives the
 // task up no longer asks for them. The cancel settles them before the
 // task ends canceled, while the conversation waits on the task
@@ -279,8 +280,8 @@
 // agenttool RFC 0002) a call may answer at once and hand back work that
 // ends later, whose end the agent delivers as a late result, starting a
 // run of its own when it is idle. The executor makes an agent for each
-// A2A task and lets go of it when that task ends, so the A2A task is
-// what waits: after a run that ended with an answer it stays working
+// A2A task and lets go of it when that task ends (a task that stops for
+// input may keep it, below), so the A2A task is what waits: after a run that ended with an answer it stays working
 // while the agent's tasks are in motion (agentturn's
 // Agent.WaitForTasks), each run a late result starts is the task's,
 // relayed, recorded and stored as the first, and the last run's answer
@@ -300,17 +301,34 @@
 // that never ends, a server a tool started, holds the task working
 // until the caller cancels it.
 //
-// When the task ends, however it ends, the agent's tasks are closed
-// (agentturn's Agent.CloseTasks): one still running is cancelled with
-// the reason "session closed", which its record says, and no late
-// result is delivered for it, since the agent goes with the task. An
-// abort leaves the agent's tasks to that close, whatever the
-// configuration's KeepTasksOnAbort says, so none of them queues a late
-// result for a run the agent never has. That
-// is every task of a run that was cancelled or failed, and of a run
-// that ended input-required: the caller's answer is another task, on
-// another agent, so the work a call started beside the one put to the
-// caller does not outlive the question.
+// When the task ends completed, canceled, failed or rejected, the
+// agent's tasks are closed (agentturn's Agent.CloseTasks): one still
+// running is cancelled with the reason "session closed", which its
+// record says, and no late result is delivered for it, since the agent
+// goes with the task. An abort leaves the agent's tasks to that close,
+// whatever the configuration's KeepTasksOnAbort says, so none of them
+// queues a late result for a run the agent never has.
+//
+// A task that stops input-required has not ended, and the work a call
+// started beside the one put to the caller goes on. While the agent has
+// tasks running, or late results still to deliver, it is parked under
+// the A2A task: kept with its tasks, its record and its run's context,
+// and no run starts, a late result waiting for the one that answers.
+// The message that answers the task resumes that agent, under its own
+// trigger and principal and with the tools it declares; [RecorderFor]
+// is not called again, and the run's context is the one it returned for
+// the parked agent. A message that does not answer the pending calls
+// leaves the agent parked. The park ends, closing the tasks as above and
+// then letting go of the record, at a cancel of the task, when another
+// task takes the conversation, when the context [RecorderFor] returned
+// ends, or after the bound [WithParkedFor] sets ([DefaultParkedFor]
+// when not given). A message or a cancel that comes while the bound or
+// the context is ending a park waits for it to finish. After it the
+// conversation still waits on the answer, which a new agent takes from
+// the stored conversation, as after a restart; the parked agent is held
+// in memory and does not survive one. With nothing in motion, or with
+// [WithParkedFor] under 0, no agent is kept, and what the calls started
+// is closed with the question.
 //
 // # Durability
 //

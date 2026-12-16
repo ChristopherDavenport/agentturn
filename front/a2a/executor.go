@@ -129,7 +129,9 @@ func WithCallerTools(tools ...*openresponses.FunctionTool) Option {
 // context the run is prompted with, derived from ctx, which carries
 // whatever the tools and child runs read to attribute their writes,
 // and a detach function the executor calls when the task's run is
-// over; detach may be nil. An error, or a nil context, makes the send
+// over, or, for an agent kept parked for the caller's answer
+// ([WithParkedFor]), when the executor is done with that agent; detach
+// may be nil. An error, or a nil context, makes the send
 // fail before any task exists: the caller gets the error and nothing
 // was run or stored.
 //
