@@ -1183,3 +1183,45 @@ func TestAParkThatCannotBeKeptEndsWithTheConversationHeld(t *testing.T) {
 		})
 	}
 }
+
+// TestALateResultOnItsWayParksTheAgent: the background task has ended and
+// left the agent's tasks, and its late result is not queued yet, when the
+// run stops for the caller: the agent is parked, and the answer's run
+// reads the result.
+func TestALateResultOnItsWayParksTheAgent(t *testing.T) {
+	rig := asksForARefund(t)
+	framing, frame := make(chan struct{}), make(chan struct{})
+	rig.exec.cfg.FrameLateResult = func(agentturn.LateResult) (openresponses.Item, error) {
+		close(framing)
+		<-frame
+		return nil, nil
+	}
+	asks := rig.exec.cfg.BeforeToolCall
+	var once sync.Once
+	rig.exec.cfg.BeforeToolCall = func(ctx context.Context, info agentturn.ToolCallInfo) (*agentturn.ToolDecision, error) {
+		if info.Call.Name == "issue_refund" {
+			once.Do(func() {
+				close(rig.release)
+				<-framing
+			})
+		}
+		return asks(ctx, info)
+	}
+	// The framing is let go of well after the question's run has ended,
+	// and well before closing the agent's tasks would give up on it.
+	time.AfterFunc(time.Second, func() { close(frame) })
+	task, call := rig.ask(t, userMessage("refund me"))
+	rig.exec.mu.Lock()
+	parks := len(rig.exec.parks)
+	rig.exec.mu.Unlock()
+	if parks != 1 {
+		t.Fatalf("%d agents are parked with a late result on its way, want 1", parks)
+	}
+	<-frame
+	rig.send(t, approval(task, call, true))
+	done := rig.final(t, task.ID)
+	if done.Status.State != a2a.TaskStateCompleted || !strings.Contains(taskText(done), "the answer is 42") {
+		t.Fatalf("task ended %s %q, want the late result read", done.Status.State, taskText(done))
+	}
+	rig.noParks(t)
+}

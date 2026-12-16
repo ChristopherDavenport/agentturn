@@ -684,7 +684,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	// A run that stopped for the caller's answer while the agent's tasks
 	// are in motion leaves the agent parked, tasks and record with it;
 	// any other end closes the tasks with the task.
-	keep := out.end.Reason == agentturn.ReasonInputRequired && out.writeErr == nil && e.parkBound() > 0 && e.inMotion(agent, reqCtx.ContextID)
+	keep := out.end.Reason == agentturn.ReasonInputRequired && out.writeErr == nil && e.parkBound() > 0 && e.inMotion(runCtx, agent, reqCtx.ContextID)
 	closing = true
 	if !keep {
 		closing = false

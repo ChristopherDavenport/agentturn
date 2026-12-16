@@ -194,13 +194,25 @@ type parkEnding struct{ done <-chan struct{} }
 
 func (*parkEnding) Error() string { return "the conversation's parked agent is ending" }
 
+// restWait is how long inMotion waits for an agent with no task running
+// to come to rest.
+const restWait = 250 * time.Millisecond
+
 // inMotion reports whether the agent has work its calls handed back that
 // is not settled, which a run that stopped for input must not end: a task
 // still running, or a late result that came after the calls were pending
 // and is queued for the run that answers them. The steers a task left
 // owed are queued too, and are not counted.
-func (e *Executor) inMotion(agent *agentturn.Agent, contextID string) bool {
+func (e *Executor) inMotion(ctx context.Context, agent *agentturn.Agent, contextID string) bool {
 	if len(agent.Tasks()) > 0 {
+		return true
+	}
+	// A task that ended leaves Tasks before its late result is queued:
+	// the agent counts it until then, so one not at rest in time is in
+	// motion. An agent at rest, its calls pending or not, answers at once.
+	ctx, stop := context.WithTimeout(context.WithoutCancel(ctx), restWait)
+	defer stop()
+	if agent.WaitForTasks(ctx) != nil {
 		return true
 	}
 	st := agent.State()
