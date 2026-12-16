@@ -1,0 +1,112 @@
+name: Cut release
+
+# Runs make release on a GitHub runner, started by hand:
+#
+#   gh workflow run cut-release.yml -f version=v0.1.0
+#   gh workflow run cut-release.yml -f version=v0.1.0 -f dry_run=true
+#
+# make release is what a release from a laptop runs: it dates the
+# changelog, points the nested modules at the version, runs make check,
+# commits, guards, tags and pushes. A dry run does all of it and pushes to
+# a repository on the runner that goes away with it.
+#
+# GitHub starts no workflow for a push made with the job's own token, so
+# the tags pushed here do not start release.yml: this one publishes the
+# GitHub releases itself. release.yml stays for tags pushed from a laptop.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version to release, vX.Y.Z"
+        required: true
+        type: string
+      trailer:
+        description: "A trailer for the release commit, such as Co-Authored-By: Name <email>"
+        required: false
+        type: string
+      dry_run:
+        description: "Do everything but publish"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# One release at a time: two would tag from the same commit.
+concurrency:
+  group: cut-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release ${{ inputs.version }}${{ inputs.dry_run && ' (dry run)' || '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # The inputs reach the steps as variables, never pasted into a script.
+      VERSION: ${{ inputs.version }}
+      TRAILER: ${{ inputs.trailer }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Check the inputs
+        run: |
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "version is not vX.Y.Z"; exit 1; }
+          # make and its shell expand what they are given, so a trailer is
+          # held to the characters of a name and an address.
+          want='^[A-Za-z-]+: [A-Za-z0-9 .+-]+ <[A-Za-z0-9.+@_-]+>$'
+          [[ -z "$TRAILER" || "$TRAILER" =~ $want ]] \
+            || { echo "trailer is not 'Key: Name <email>'"; exit 1; }
+          [[ "$DRY_RUN" == true || "$GITHUB_REF" == refs/heads/main ]] \
+            || { echo "a release is cut from main, not $GITHUB_REF"; exit 1; }
+      - uses: actions/checkout@v7
+        with:
+          # The whole history and the tags: the guard reads them, and a dry
+          # run pushes to an empty repository, which a shallow clone cannot.
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          # As CI's lint job: staticcheck 2026.2.1 cannot read go1.27.2's
+          # export data, and govulncheck reports a runner's older 1.26.
+          go-version: "1.26.x"
+          check-latest: true
+          cache-dependency-path: |
+            go.sum
+            **/go.sum
+      - name: Set the release commit's author
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Send a dry run's pushes to a repository on the runner
+        if: inputs.dry_run
+        run: |
+          git init -q --bare "$RUNNER_TEMP/dry-run.git"
+          git remote set-url --push origin "$RUNNER_TEMP/dry-run.git"
+      - name: make release
+        run: make release VERSION="$VERSION" TRAILER="$TRAILER"
+      - name: Say what was released
+        run: |
+          {
+            if [ "$DRY_RUN" = true ]; then echo "## Dry run of $VERSION: nothing was published"; else echo "## $VERSION"; fi
+            echo
+            echo "Tags:"
+            git tag --points-at HEAD | sed 's/^/- /'
+            echo
+            echo '```'
+            git show --stat --format=fuller HEAD
+            echo '```'
+            echo
+            git tag -l --format='%(contents)' "$VERSION"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the GitHub releases
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The root's tag first, as make release pushes them.
+          for tag in "$VERSION" $(git tag --points-at HEAD | grep "/$VERSION\$" || true); do
+            gh release create "$tag" --verify-tag --title "$tag" \
+              --notes "$(git tag -l --format='%(contents)' "$tag")"
+          done
