@@ -245,6 +245,19 @@ func TestAHandedBackTaskIsFoundAgain(t *testing.T) {
 	if st, _ := again.State(ctx); st.Status != agenttool.TaskCompleted || st.Result == nil || st.Result.Output.Text != "late: the answer is 42" {
 		t.Errorf("the task found again ended %+v, want completed with the remote agent's last answer", st)
 	}
+	// A process that comes back after the task has ended reads its answer too.
+	ended, err := agenttool.ResumeTaskOf(ctx, remote, agenttool.Background{ID: task.ID()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ended.Done():
+	case <-ctx.Done():
+		t.Fatal("the task found ended never ended")
+	}
+	if st, _ := ended.State(ctx); st.Status != agenttool.TaskCompleted || st.Result == nil || st.Result.Output.Text != "late: the answer is 42" {
+		t.Errorf("the task found ended is %+v, want completed with the remote agent's last answer", st)
+	}
 	if _, err := agenttool.ResumeTaskOf(ctx, remote, agenttool.Background{ID: string(a2a.NewTaskID())}); !errors.Is(err, agenttool.ErrTaskLost) {
 		t.Errorf("a task the remote agent does not have: err %v, want it lost", err)
 	}

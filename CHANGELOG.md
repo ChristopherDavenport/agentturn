@@ -5,6 +5,12 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed (tools/a2a): a task found again after a restart that had ended
+  meanwhile gives its answer again. Since v0.0.53 its result was empty,
+  as what it held was taken as reported.
+
 ## v0.0.53 - 2026-12-16
 
 - Fixed (front/a2a): the processes and other tasks an agent had running
