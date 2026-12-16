@@ -67,8 +67,9 @@ versions may break the API.
   the held calls run. It was refused unrun once one asked call was
   declined, `not run: the call this one was held beside was declined
   when asked`. A held call is refused unrun, by the policy, only when
-  an answer ended the turn (a declined call whose decision carries
-  `Terminate`), now `not run: the turn was stopped by the answer to the
+  an answer ended the turn (a call, accepted or declined, whose decision
+  carries `Terminate`, as agentpolicy reads any answer that carries it;
+  an accept of a deferral that carried it counted as an accept before), now `not run: the turn was stopped by the answer to the
   call this one was held beside` unless the hold gave a `DeclineText`;
   a cancel, a failure to ask or no elicitor leaves them held with the
   asked call as before. RFC 0001, Nested calls and Composition, state

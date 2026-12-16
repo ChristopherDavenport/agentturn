@@ -140,9 +140,9 @@ func (e *InputRequiredError) PendingCalls() []agentturn.WaitingCall {
 // as the policy decided it with a resume of the child, once every call
 // asked about in its batch was answered, accepted or plainly declined:
 // a decline refuses its own call alone, as in the primary's loop
-// (agentpolicy's Engine.Release). Only an answer that ends the turn, a
-// decline whose decision carries Terminate, refuses the held calls
-// unrun, by the policy. When nobody answered, a cancel, a failure to
+// (agentpolicy's Engine.Release). Only an answer that ends the turn, one
+// whose decision carries Terminate, declined or accepted, refuses the
+// held calls unrun, by the policy. When nobody answered, a cancel, a failure to
 // ask or no elicitor, they stay held with the call asked about.
 // Only when there is nobody to ask, no elicitor on the call's context,
 // a failure to ask or a cancel, does the deferral stand, the child end
@@ -224,10 +224,13 @@ func (l *askLog) wrap(hook func(context.Context, agentturn.ToolCallInfo) (*agent
 		}
 		l.mu.Lock()
 		switch {
+		case decided.Terminate:
+			// Any answer that carries Terminate ends the turn, as
+			// agentpolicy reads it: an accepted call too, when the
+			// deferral it answered said so, for the decision keeps it.
+			b.stopped++
 		case decided.Action == agentturn.Allow:
 			b.accepted++
-		case decided.Terminate:
-			b.stopped++
 		default:
 			b.declined++
 		}
