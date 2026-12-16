@@ -37,12 +37,19 @@ func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q 
 	// up still has the calls settled. The settlement calls no model, and
 	// the context keeps the caller's trigger.
 	ctx = context.WithoutCancel(ctx)
-	cancel, release := e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
+	cancel, release, park := e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
 	if cancel != nil {
 		cancel()
 	}
 	// The steers the task kept for its answers go with it.
 	e.dropOwed(reqCtx.ContextID, reqCtx.TaskID)
+	if park != nil {
+		// Its tasks end first, so nothing wakes the agent, and then
+		// its record lets go of the session, which the settlement below
+		// attaches another to.
+		park.unwatch()
+		park.end()
+	}
 	if release != nil {
 		defer release()
 		if err := e.settle(ctx, reqCtx, principal); err != nil {
@@ -87,24 +94,28 @@ func (e *Executor) markCanceled(contextID string, task a2a.TaskID, now time.Time
 // another task is in flight on the conversation, which by its end
 // answers the calls this task left or lists them as its own. Looking
 // for the run and claiming are one step, so no run starts between them.
-func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.CancelFunc, func()) {
+func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.CancelFunc, func(), *parked) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if cancel := e.cancels[task]; cancel != nil {
-		return cancel, nil
+		return cancel, nil, nil
 	}
 	if contextID == "" || e.busy[contextID] {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if e.busy == nil {
 		e.busy = map[string]bool{}
 	}
 	e.busy[contextID] = true
+	// The agent the task left parked is the cancel's to end, whose tasks
+	// no answer will wait for now.
+	park := e.parks[task]
+	delete(e.parks, task)
 	return nil, func() {
 		e.mu.Lock()
 		delete(e.busy, contextID)
 		e.mu.Unlock()
-	}
+	}, park
 }
 
 // settle refuses the calls an input-required task left pending in its

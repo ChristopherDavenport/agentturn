@@ -1,0 +1,168 @@
+package a2a
+
+import (
+	"context"
+	"reflect"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/ChristopherDavenport/agentturn"
+	"github.com/ChristopherDavenport/openresponses"
+	"github.com/a2aproject/a2a-go/a2a"
+)
+
+// DefaultParkedFor is how long [WithParkedFor] keeps a parked agent when
+// it is not given one.
+const DefaultParkedFor = time.Hour
+
+// WithParkedFor sets how long a task that stopped for its caller's answer
+// keeps its agent and the background work that agent's calls handed back
+// (agenttool RFC 0002), waiting for the answer: after d the work is ended
+// and the record let go of, and the conversation waits on the answer as
+// it does after a restart, which a later answer resumes from the stored
+// conversation under a new agent. d of 0 is [DefaultParkedFor]; a d under
+// 0 keeps no agent, so the work ends with each question, as it did
+// before agents were parked. See the package documentation's section on
+// the agent's tasks.
+func WithParkedFor(d time.Duration) Option { return func(e *Executor) { e.parkedFor = d } }
+
+// parkBound is how long a parked agent waits, or 0 when none is kept.
+func (e *Executor) parkBound() time.Duration {
+	switch {
+	case e.parkedFor == 0:
+		return DefaultParkedFor
+	case e.parkedFor < 0:
+		return 0
+	}
+	return e.parkedFor
+}
+
+// parked is the agent of a task that stopped input-required while the
+// tasks its calls handed back were in motion: kept, with the record
+// attached to it and the run's context, so the message that answers the
+// task resumes the same agent and the work it started goes on. It
+// belongs to whoever removed it from the executor's registry: the
+// message that answers, a cancel, another task of the conversation, or
+// the bound and the end of its context, which end it.
+type parked struct {
+	e         *Executor
+	task      a2a.TaskID
+	contextID string
+	agent     *agentturn.Agent
+	// ctx is the context the agent's runs are under, the one RecorderFor
+	// returned, and cancel ends it. Neither is the request's: the
+	// request that parked the agent is over.
+	ctx         context.Context
+	cancel      context.CancelFunc
+	cancelCause context.CancelCauseFunc
+	// detach lets go of the record, once; nil without a recorder.
+	detach      func()
+	quarantined *agentturn.QuarantineSet
+	// base is the configuration the agent runs under, before the
+	// executor's own wrapping of it (a handoff may have changed it from
+	// the one the task started under), and caller the caller-owned tools
+	// that wrapping offered.
+	base   agentturn.Config
+	caller []*openresponses.FunctionTool
+
+	mu      sync.Mutex
+	timer   *time.Timer
+	stopCtx func() bool
+	once    sync.Once
+}
+
+// watch starts the bound and the watch on the context's end, each of
+// which ends the park when it still holds it.
+func (p *parked) watch() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.timer = time.AfterFunc(p.e.parkBound(), p.expire)
+	p.stopCtx = context.AfterFunc(p.ctx, p.expire)
+}
+
+// unwatch stops what watch started.
+func (p *parked) unwatch() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.timer != nil {
+		p.timer.Stop()
+	}
+	if p.stopCtx != nil {
+		p.stopCtx()
+	}
+}
+
+// expire ends the park when it is still the executor's: the bound
+// passed, or the context ended.
+func (p *parked) expire() {
+	if p.e.dropPark(p) {
+		p.end()
+	}
+}
+
+// end closes the agent's tasks, and then lets go of the record, once:
+// nothing wakes between the two, and no second record is attached to the
+// session while this one is. The caller owns the park.
+func (p *parked) end() {
+	p.once.Do(func() {
+		p.unwatch()
+		closeTasks(p.ctx, p.agent)
+		if p.detach != nil {
+			p.detach()
+		}
+		p.cancel()
+	})
+}
+
+// dropPark removes p from the registry and reports whether it was
+// there, which makes the caller its owner.
+func (e *Executor) dropPark(p *parked) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.parks[p.task] != p {
+		return false
+	}
+	delete(e.parks, p.task)
+	return true
+}
+
+// inMotion reports whether the agent has work its calls handed back that
+// is not settled, which a run that stopped for input must not end: a task
+// still running, or a late result that came after the calls were pending
+// and is queued for the run that answers them. The steers a task left
+// owed are queued too, and are not counted.
+func (e *Executor) inMotion(agent *agentturn.Agent, contextID string) bool {
+	if len(agent.Tasks()) > 0 {
+		return true
+	}
+	st := agent.State()
+	e.mu.Lock()
+	owed := len(e.owed[contextID].steers)
+	e.mu.Unlock()
+	return len(st.Steered)+len(st.Queued) > owed
+}
+
+// samePending reports whether answers answer exactly the calls the agent
+// has pending.
+func samePending(pending []agentturn.PendingCall, answers []agentturn.Answer) bool {
+	if len(pending) != len(answers) {
+		return false
+	}
+	want := make(map[string]bool, len(pending))
+	for _, p := range pending {
+		want[p.Call.CallID] = true
+	}
+	for _, a := range answers {
+		if !want[a.CallID] {
+			return false
+		}
+		delete(want, a.CallID)
+	}
+	return len(want) == 0
+}
+
+// sameTools reports whether two lists of caller-owned tools are the same.
+func sameTools(a, b []*openresponses.FunctionTool) bool {
+	return slices.EqualFunc(a, b, func(x, y *openresponses.FunctionTool) bool { return reflect.DeepEqual(x, y) })
+}

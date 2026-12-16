@@ -1,0 +1,597 @@
+package a2a
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ChristopherDavenport/agenttool"
+	"github.com/ChristopherDavenport/agentturn"
+	"github.com/ChristopherDavenport/openresponses"
+	"github.com/a2aproject/a2a-go/a2a"
+	"github.com/a2aproject/a2a-go/a2asrv"
+)
+
+// worksThenAsks calls the tools of calls in order, one a response, each
+// once the one before has its output (work starts background work, and
+// the calls after it are the ones the caller is asked about), then
+// answers with what it read: the user messages it was sent, a late
+// result among them. It keeps every request's user texts.
+type worksThenAsks struct {
+	calls    []string
+	mu       sync.Mutex
+	requests [][]string
+}
+
+func (m *worksThenAsks) CreateStream(_ context.Context, req openresponses.Request, sink openresponses.EventSink) error {
+	var users []string
+	names := map[string]string{}
+	done := map[string]bool{}
+	for _, item := range req.Input {
+		switch v := item.(type) {
+		case *openresponses.Message:
+			if v.Role == openresponses.RoleUser {
+				users = append(users, v.Text())
+			}
+		case *openresponses.FunctionCall:
+			names[v.CallID] = v.Name
+		case *openresponses.FunctionCallOutput:
+			done[names[v.CallID]] = true
+		}
+	}
+	m.mu.Lock()
+	m.requests = append(m.requests, users)
+	m.mu.Unlock()
+	em := openresponses.NewEmitter(sink, openresponses.NewResponse(req))
+	call := ""
+	for _, name := range m.calls {
+		if !done[name] {
+			call = name
+			break
+		}
+	}
+	if call != "" {
+		w, err := em.FunctionCall("", call)
+		if err != nil {
+			return err
+		}
+		if err := w.Arguments(`{}`); err != nil {
+			return err
+		}
+		if err := w.Close(); err != nil {
+			return err
+		}
+		return em.Complete()
+	}
+	w, err := em.Message(openresponses.PhaseFinalAnswer)
+	if err != nil {
+		return err
+	}
+	if err := w.Text("read: " + strings.Join(users, " | ")); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	return em.Complete()
+}
+
+func (m *worksThenAsks) seen() [][]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([][]string(nil), m.requests...)
+}
+
+// parkRig is a served agent whose first call starts a background task
+// that keeps running and whose second is one the policy asks the caller
+// about, with escalation on and alice as the caller.
+type parkRig struct {
+	exec    *Executor
+	h       a2asrv.RequestHandler
+	model   *worksThenAsks
+	store   *MemoryStore
+	release chan struct{}
+	stopped chan struct{}
+	mu      sync.Mutex
+	refunds int
+}
+
+// attachLog is a RecorderFor that counts what it attaches and lets go
+// of, the most it held at once, and the trigger of each run it saw.
+type attachLog struct {
+	mu                 sync.Mutex
+	attached, detached int
+	live, most         int
+	triggers           []agentturn.Trigger
+}
+
+func (l *attachLog) attach(ctx context.Context, _ string, a *agentturn.Agent) (context.Context, func(), error) {
+	l.mu.Lock()
+	l.attached++
+	l.live++
+	l.most = max(l.most, l.live)
+	l.mu.Unlock()
+	unsubscribe := a.Subscribe(func(_ context.Context, ev agentturn.Event) error {
+		if rs, ok := ev.(*agentturn.RunStart); ok {
+			l.mu.Lock()
+			l.triggers = append(l.triggers, rs.Trigger)
+			l.mu.Unlock()
+		}
+		return nil
+	})
+	return ctx, func() {
+		unsubscribe()
+		l.mu.Lock()
+		l.detached++
+		l.live--
+		l.mu.Unlock()
+	}, nil
+}
+
+func (l *attachLog) counts() (attached, detached, most int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.attached, l.detached, l.most
+}
+
+// newParkRig serves an agent that calls the tools of calls in order, the
+// first of them background work, with escalation on, alice as the
+// caller, and a policy that asks about issue_refund and issue_credit.
+func newParkRig(t *testing.T, calls []string, opts ...Option) *parkRig {
+	t.Helper()
+	rig := &parkRig{model: &worksThenAsks{calls: calls}, store: &MemoryStore{}, release: make(chan struct{}), stopped: make(chan struct{})}
+	var tools []agenttool.Tool
+	tools = append(tools, backgroundWork(rig.release, rig.stopped))
+	for _, name := range []string{"issue_refund", "issue_credit"} {
+		tools = append(tools, agenttool.NewFunc(name, "moves money", json.RawMessage(`{"type":"object"}`),
+			func(context.Context, agenttool.Call) (agenttool.Result, error) {
+				rig.mu.Lock()
+				rig.refunds++
+				rig.mu.Unlock()
+				return agenttool.Text("done"), nil
+			}))
+	}
+	asks := func(_ context.Context, info agentturn.ToolCallInfo) (*agentturn.ToolDecision, error) {
+		if info.Call.Name == "issue_refund" || info.Call.Name == "issue_credit" {
+			return &agentturn.ToolDecision{Action: agentturn.Defer, Reason: "a person approves money moving"}, nil
+		}
+		return nil, nil
+	}
+	cfg := agentturn.Config{Model: rig.model, Tasks: true, Tools: tools, BeforeToolCall: asks}
+	all := append([]Option{WithAuthenticator(tokenAuth(map[string]string{"a-token": "alice"})), WithEscalation(), WithConversationStore(rig.store)}, opts...)
+	rig.exec = New(cfg, all...)
+	rig.h = rig.exec.RequestHandler()
+	return rig
+}
+
+// asksForARefund is the usual rig: background work, then a refund the
+// caller is asked about.
+func asksForARefund(t *testing.T, opts ...Option) *parkRig {
+	t.Helper()
+	return newParkRig(t, []string{"work", "issue_refund"}, opts...)
+}
+
+func (r *parkRig) refunded() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.refunds
+}
+
+// ask sends msg, the first message, and returns the input-required
+// task with the call it waits on: the one the caller is asked about, or
+// the first call to a tool the caller owns.
+func (r *parkRig) ask(t *testing.T, msg *a2a.Message) (*a2a.Task, string) {
+	t.Helper()
+	res, err := r.h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: msg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := res.(*a2a.Task)
+	if task.Status.State != a2a.TaskStateInputRequired {
+		t.Fatalf("task = %s %q, want input-required", task.Status.State, taskText(task))
+	}
+	return task, waitingOn(t, task)
+}
+
+// waitingOn is the ID of the call an input-required task waits on.
+func waitingOn(t *testing.T, task *a2a.Task) string {
+	t.Helper()
+	if esc, _ := task.Status.Message.Metadata[MetaEscalatedCalls].([]any); len(esc) == 1 {
+		return esc[0].(map[string]any)["call_id"].(string)
+	}
+	if ids, _ := task.Status.Message.Metadata[MetaPendingCalls].([]any); len(ids) == 1 {
+		return ids[0].(string)
+	}
+	t.Fatalf("the task waits on %v / %v, want one call", task.Status.Message.Metadata[MetaEscalatedCalls], task.Status.Message.Metadata[MetaPendingCalls])
+	return ""
+}
+
+// approval is the message that approves or refuses call.
+func approval(task *a2a.Task, call string, approve bool) *a2a.Message {
+	return a2a.NewMessageForTask(a2a.MessageRoleUser, task, ApprovalPart(Approval{CallID: call, Approve: approve}))
+}
+
+// send sends msg without waiting for its task to end, and returns what
+// the send answered.
+func (r *parkRig) send(t *testing.T, msg *a2a.Message) *a2a.Task {
+	t.Helper()
+	res, err := r.h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: msg, Config: nonBlocking})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res.(*a2a.Task)
+}
+
+// final polls the task until it is final.
+func (r *parkRig) final(t *testing.T, id a2a.TaskID) *a2a.Task {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		task, err := r.h.OnGetTask(as("a-token"), &a2a.TaskQueryParams{ID: id})
+		if err == nil && task.Status.State.Terminal() {
+			return task
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("task %s never ended", id)
+	return nil
+}
+
+// state polls the task until it is in state.
+func (r *parkRig) state(t *testing.T, id a2a.TaskID, state a2a.TaskState) *a2a.Task {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		task, err := r.h.OnGetTask(as("a-token"), &a2a.TaskQueryParams{ID: id})
+		if err == nil && task.Status.State == state {
+			return task
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("task %s never reached %s", id, state)
+	return nil
+}
+
+// requests polls until the model has seen n requests.
+func (r *parkRig) requests(t *testing.T, n int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(r.model.seen()) >= n {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("the model saw %d requests, want %d", len(r.model.seen()), n)
+}
+
+// stillRunning fails the test when the background task was cancelled.
+func (r *parkRig) stillRunning(t *testing.T, when string) {
+	t.Helper()
+	select {
+	case <-r.stopped:
+		t.Fatalf("the agent's background task was cancelled %s", when)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// ended fails the test when the background task was left running.
+func (r *parkRig) ended(t *testing.T, when string) {
+	t.Helper()
+	select {
+	case <-r.stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the agent's background task was left running %s", when)
+	}
+}
+
+// noParks fails the test when the executor still holds an agent.
+func (r *parkRig) noParks(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.exec.mu.Lock()
+		n, busy := len(r.exec.parks), len(r.exec.busy)
+		r.exec.mu.Unlock()
+		if n == 0 && busy == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the executor holds %d parked agent(s) and %d busy conversation(s)", n, busy)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestAnApprovalLeavesTheAgentsBackgroundWorkRunning pins A4: a task that
+// stops for its caller's answer while its agent's background work runs
+// keeps that work, and the answer resumes the same agent: the work's
+// late result reaches it, and the A2A task ends once the work has. One
+// record is attached for all of it, and let go of when the task ends.
+func TestAnApprovalLeavesTheAgentsBackgroundWorkRunning(t *testing.T) {
+	for _, approve := range []bool{true, false} {
+		name := "refused"
+		if approve {
+			name = "approved"
+		}
+		t.Run(name, func(t *testing.T) {
+			var log attachLog
+			rig := asksForARefund(t, WithRecorderFor(log.attach))
+			task, call := rig.ask(t, userMessage("refund me"))
+			rig.stillRunning(t, "by the question")
+			if attached, detached, _ := log.counts(); attached != 1 || detached != 0 {
+				t.Errorf("after the question %d records are attached and %d let go of, want the one the park holds", attached, detached)
+			}
+			rig.send(t, approval(task, call, approve))
+			// The refund ran or was refused, the model answered, and the
+			// task is held for the work, which the question did not end.
+			held := rig.state(t, task.ID, a2a.TaskStateWorking)
+			rig.requests(t, 3)
+			rig.stillRunning(t, "by the answer")
+			if m := held.Status.Message; m != nil {
+				if meta, _ := m.Metadata[MetaHeld].(map[string]any); meta != nil && meta["tasks"] != float64(1) {
+					t.Errorf("the held task's %s = %v, want 1 task", MetaHeld, m.Metadata[MetaHeld])
+				}
+			}
+			if want := map[bool]int{true: 1, false: 0}[approve]; rig.refunded() != want {
+				t.Errorf("the refund ran %d times, want %d", rig.refunded(), want)
+			}
+			close(rig.release)
+			done := rig.final(t, task.ID)
+			if done.Status.State != a2a.TaskStateCompleted {
+				t.Fatalf("task ended %s %q", done.Status.State, taskText(done))
+			}
+			if text := taskText(done); !strings.Contains(text, "the answer is 42") {
+				t.Errorf("the task's answer = %q, want the run the late result started", text)
+			}
+			stored, _ := rig.store.Load(context.Background(), task.ContextID)
+			if users := userTexts(stored); len(users) != 2 || !strings.Contains(users[1], "the answer is 42") {
+				t.Errorf("the stored conversation's user messages = %q, want the prompt and the late result once", users)
+			}
+			rig.noParks(t)
+			if attached, detached, most := log.counts(); attached != 1 || detached != 1 || most != 1 {
+				t.Errorf("records attached %d, let go of %d, at most %d at once; want one attached and let go of once", attached, detached, most)
+			}
+			log.mu.Lock()
+			defer log.mu.Unlock()
+			if len(log.triggers) != 3 {
+				t.Fatalf("the agent ran %d times, want the question, the answer and the late result's run", len(log.triggers))
+			}
+			for _, tr := range log.triggers[:2] {
+				if tr.Kind != "a2a" || tr.Ref != "alice" {
+					t.Errorf("a run's trigger = %+v, want the caller's", tr)
+				}
+			}
+		})
+	}
+}
+
+// TestAnAnswerToACallerToolLeavesTheWorkRunning: the caller's own tool is
+// the call the task waits on, and the caller's output answers it, on the
+// agent that is parked.
+func TestAnAnswerToACallerToolLeavesTheWorkRunning(t *testing.T) {
+	rig := newParkRig(t, []string{"work", "remote"})
+	task, call := rig.ask(t, declaring("remote", "go"))
+	rig.stillRunning(t, "by the question")
+	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.DataPart{Data: map[string]any{"type": "function_call_output", "call_id": call, "output": "remote-ran"}})
+	rig.send(t, msg)
+	rig.state(t, task.ID, a2a.TaskStateWorking)
+	rig.requests(t, 3)
+	rig.stillRunning(t, "by the answer")
+	close(rig.release)
+	done := rig.final(t, task.ID)
+	if done.Status.State != a2a.TaskStateCompleted || !strings.Contains(taskText(done), "the answer is 42") {
+		t.Fatalf("task ended %s %q", done.Status.State, taskText(done))
+	}
+	rig.noParks(t)
+}
+
+// TestTwoQuestionsInARowKeepTheWork: the agent asks again after the first
+// answer, and the work it started before the first question is still
+// running at the second and at the end, on one record.
+func TestTwoQuestionsInARowKeepTheWork(t *testing.T) {
+	var log attachLog
+	rig := newParkRig(t, []string{"work", "issue_refund", "issue_credit"}, WithRecorderFor(log.attach))
+	task, call := rig.ask(t, userMessage("refund me"))
+	res := rig.send(t, approval(task, call, true))
+	if res.Status.State != a2a.TaskStateInputRequired && res.Status.State != a2a.TaskStateWorking {
+		t.Fatalf("after the first answer the task is %s", res.Status.State)
+	}
+	second := rig.state(t, task.ID, a2a.TaskStateInputRequired)
+	for second.Status.Message == nil || second.Status.Message.Metadata[MetaEscalatedCalls] == nil || waitingOn(t, second) == call {
+		time.Sleep(10 * time.Millisecond)
+		second = rig.state(t, task.ID, a2a.TaskStateInputRequired)
+	}
+	rig.stillRunning(t, "by the first answer")
+	rig.send(t, approval(second, waitingOn(t, second), true))
+	rig.state(t, task.ID, a2a.TaskStateWorking)
+	rig.requests(t, 4)
+	rig.stillRunning(t, "by the second answer")
+	if rig.refunded() != 2 {
+		t.Errorf("%d calls ran, want both", rig.refunded())
+	}
+	close(rig.release)
+	if done := rig.final(t, task.ID); done.Status.State != a2a.TaskStateCompleted || !strings.Contains(taskText(done), "the answer is 42") {
+		t.Fatalf("task ended %s %q", done.Status.State, taskText(done))
+	}
+	rig.noParks(t)
+	if attached, detached, most := log.counts(); attached != 1 || detached != 1 || most != 1 {
+		t.Errorf("records attached %d, let go of %d, at most %d at once; want one of each", attached, detached, most)
+	}
+}
+
+// TestALateResultWhileParkedStartsNoRun: the work ends while the task
+// waits for its caller, and its late result is queued for the run that
+// answers, which takes it once, with the answer's output.
+func TestALateResultWhileParkedStartsNoRun(t *testing.T) {
+	rig := asksForARefund(t)
+	task, call := rig.ask(t, userMessage("refund me"))
+	close(rig.release)
+	time.Sleep(200 * time.Millisecond)
+	if n := len(rig.model.seen()); n != 2 {
+		t.Fatalf("the model answered %d requests while the task waited for its caller, want the 2 of the question", n)
+	}
+	rig.send(t, approval(task, call, true))
+	done := rig.final(t, task.ID)
+	if done.Status.State != a2a.TaskStateCompleted {
+		t.Fatalf("task ended %s %q", done.Status.State, taskText(done))
+	}
+	seen := rig.model.seen()
+	if len(seen) != 3 {
+		t.Fatalf("the model answered %d requests, want 3: the answer's run took the late result with it", len(seen))
+	}
+	late := 0
+	for _, u := range seen[2] {
+		if strings.Contains(u, "the answer is 42") {
+			late++
+		}
+	}
+	if late != 1 {
+		t.Errorf("the answer's run read the late result %d times: %q", late, seen[2])
+	}
+	rig.noParks(t)
+}
+
+// TestAWrongAnswerLeavesTheAgentParked: a message that does not answer
+// the call repeats the question, and the agent, with its work, waits for
+// the right one.
+func TestAWrongAnswerLeavesTheAgentParked(t *testing.T) {
+	var log attachLog
+	rig := asksForARefund(t, WithRecorderFor(log.attach))
+	task, call := rig.ask(t, userMessage("refund me"))
+	wrong := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.TextPart{Text: "never mind"})
+	res, err := rig.h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: wrong})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again := res.(*a2a.Task); again.Status.State != a2a.TaskStateInputRequired || waitingOn(t, again) != call {
+		t.Fatalf("after a wrong answer the task = %s waiting on %v, want the same question", again.Status.State, again.Status.Message.Metadata)
+	}
+	rig.stillRunning(t, "by a message that answered nothing")
+	rig.exec.mu.Lock()
+	parks := len(rig.exec.parks)
+	rig.exec.mu.Unlock()
+	if parks != 1 {
+		t.Errorf("%d agents are parked, want the one", parks)
+	}
+	rig.send(t, approval(task, call, true))
+	rig.state(t, task.ID, a2a.TaskStateWorking)
+	rig.stillRunning(t, "by the right answer")
+	close(rig.release)
+	if done := rig.final(t, task.ID); done.Status.State != a2a.TaskStateCompleted {
+		t.Fatalf("task ended %s %q", done.Status.State, taskText(done))
+	}
+	rig.noParks(t)
+	if attached, detached, most := log.counts(); attached != 1 || detached != 1 || most != 1 {
+		t.Errorf("records attached %d, let go of %d, at most %d at once; want one of each", attached, detached, most)
+	}
+}
+
+// TestAHandoffBeforeTheQuestionStaysWithTheReceiver: the agent that asks
+// is the receiver of a handoff made in the same task, and the work the
+// sender started is still running. The answer resumes the receiver, also
+// when its message declares tools, which are offered under the
+// receiver's configuration and not the one the task started under.
+func TestAHandoffBeforeTheQuestionStaysWithTheReceiver(t *testing.T) {
+	release, stopped := make(chan struct{}), make(chan struct{})
+	var served []string
+	var mu sync.Mutex
+	serve := func(name string) func(context.Context, *openresponses.Request) error {
+		return func(context.Context, *openresponses.Request) error {
+			mu.Lock()
+			served = append(served, name)
+			mu.Unlock()
+			return nil
+		}
+	}
+	var refunds int
+	refund := agenttool.NewFunc("issue_refund", "refunds a charge", json.RawMessage(`{"type":"object"}`),
+		func(context.Context, agenttool.Call) (agenttool.Result, error) {
+			mu.Lock()
+			refunds++
+			mu.Unlock()
+			return agenttool.Text("refunded"), nil
+		})
+	receiver := agentturn.Config{Name: "refunds", Model: &worksThenAsks{calls: []string{"issue_refund"}}, Tasks: true, Tools: []agenttool.Tool{refund},
+		BeforeToolCall: holds("issue_refund", "a person approves refunds"), BeforeModelCall: serve("refunds")}
+	sender := agentturn.Config{Name: "triage", Model: &worksThenAsks{calls: []string{"work", "transfer_to_billing"}}, Tasks: true,
+		Tools:           []agenttool.Tool{backgroundWork(release, stopped), transferToBilling},
+		BeforeModelCall: serve("triage")}
+	exec := New(sender, WithAuthenticator(tokenAuth(map[string]string{"a-token": "alice"})), WithEscalation(),
+		WithHandoff(func(context.Context, *agentturn.RunEnd, []*agentturn.ToolEnd) (agentturn.Config, bool) {
+			return receiver, true
+		}))
+	h := exec.RequestHandler()
+	res, err := h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: userMessage("refund me")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := res.(*a2a.Task)
+	if task.Status.State != a2a.TaskStateInputRequired {
+		t.Fatalf("task = %s %q, want input-required", task.Status.State, taskText(task))
+	}
+	select {
+	case <-stopped:
+		t.Fatal("the sender's work was cancelled by the receiver's question")
+	case <-time.After(50 * time.Millisecond):
+	}
+	mu.Lock()
+	served = nil
+	mu.Unlock()
+	msg := approval(task, waitingOn(t, task), true)
+	msg.SetMeta(MetaCallerTools, []any{map[string]any{"type": "function", "name": "extra", "parameters": map[string]any{"type": "object"}}})
+	if _, err := h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: msg, Config: nonBlocking}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		n := len(served)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the answer's run never called the model")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(served) != 1 || served[0] != "refunds" || refunds != 1 {
+		t.Errorf("the answer's run was served by %v and the refund ran %d times, want the receiver once", served, refunds)
+	}
+	mu.Unlock()
+	select {
+	case <-stopped:
+		t.Fatal("the sender's work was cancelled by the answer")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		got, err := h.OnGetTask(as("a-token"), &a2a.TaskQueryParams{ID: task.ID})
+		if err == nil && got.Status.State.Terminal() {
+			if got.Status.State != a2a.TaskStateCompleted {
+				t.Fatalf("task ended %s %q", got.Status.State, taskText(got))
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			mu.Lock()
+			t.Logf("served %v refunds %d", served, refunds)
+			mu.Unlock()
+			stored, _ := exec.store.Load(context.Background(), task.ContextID)
+			t.Logf("stored: %s", itemTypes(stored))
+			t.Fatalf("task never ended: %v", got.Status.State)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	exec.mu.Lock()
+	defer exec.mu.Unlock()
+	if len(exec.parks) != 0 || len(exec.busy) != 0 {
+		t.Errorf("the executor holds %d parks and %d conversations", len(exec.parks), len(exec.busy))
+	}
+}

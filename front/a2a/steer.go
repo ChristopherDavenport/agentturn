@@ -123,8 +123,10 @@ type steer struct {
 // track registers agent as task's running agent and hands it the
 // steers the conversation's last task left owed, waiting on calls the
 // task now answers, through via when the task's RecorderFor gave one.
-// It returns the task's record.
-func (e *Executor) track(ctx context.Context, task a2a.TaskID, contextID string, agent *agentturn.Agent, via Redeliverer) *running {
+// It returns the task's record. A parked agent still holds the steers
+// the last run left owed, queued, so adopt has them counted as the task's
+// rather than handed over a second time.
+func (e *Executor) track(ctx context.Context, task a2a.TaskID, contextID string, agent *agentturn.Agent, via Redeliverer, adopt bool) *running {
 	rt := &running{task: task, contextID: contextID, agent: agent, via: via, open: true}
 	// The owed steers go first: a steer that finds the task meanwhile
 	// waits on rt.mu.
@@ -139,6 +141,10 @@ func (e *Executor) track(ctx context.Context, task a2a.TaskID, contextID string,
 	e.running[task] = rt
 	e.mu.Unlock()
 	for _, s := range owed {
+		if adopt {
+			rt.steered = append(rt.steered, s)
+			continue
+		}
 		if rt.redeliver(agentturn.ContextWithTrigger(ctx, s.trigger), s.item) == nil {
 			rt.steered = append(rt.steered, s)
 		}

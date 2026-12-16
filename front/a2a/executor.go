@@ -59,6 +59,11 @@ type Executor struct {
 	// quarantined, one copy of each item, which the next task's agent
 	// builds under (#281).
 	quarantines map[string]*agentturn.QuarantineSet
+	// parks holds, by task, the agents of tasks that stopped for their
+	// caller's answer with background work running, and parkedFor is
+	// [WithParkedFor].
+	parks     map[a2a.TaskID]*parked
+	parkedFor time.Duration
 }
 
 // ErrConversationBusy is the cause of the error a message gets when its
@@ -404,8 +409,26 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	// rather than made to wait, so a caller is not left holding a task
 	// it cannot see, and a served agent that sends to its own
 	// conversation fails instead of waiting on itself.
-	runCtx, cancel := context.WithCancel(ctx)
-	release, err := e.claim(reqCtx.ContextID, reqCtx.TaskID, cancel)
+	//
+	// The run's context is not the request's: it lives on its own, so an
+	// agent left waiting for its caller's answer (parked) keeps the
+	// record attached and its work running after the request is over.
+	// While this message runs the request's end is the run's, as it
+	// always was.
+	runCtx, cancelRun := context.WithCancelCause(context.WithoutCancel(ctx))
+	cancel := context.CancelFunc(func() { cancelRun(nil) })
+	untie := context.AfterFunc(ctx, func() { cancelRun(context.Cause(ctx)) })
+	// untiePk does the same for the run of a parked agent, once it is
+	// this message's.
+	var untiePk func() bool
+	stopTies := func() {
+		untie()
+		if untiePk != nil {
+			untiePk()
+		}
+	}
+	defer stopTies()
+	cl, pk, others, err := e.claim(reqCtx.ContextID, reqCtx.TaskID, cancel)
 	if errors.Is(err, errCanceled) {
 		// A cancel ended the task after the SDK let this message through
 		// and settled the conversation: the task stays canceled.
@@ -417,7 +440,33 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		cancel()
 		return err
 	}
-	defer release()
+	// kept is the park this message leaves behind when it ends: the one
+	// it took, until the answer it carries is the run's, and the agent it
+	// parks itself.
+	kept := pk
+	// handedOff says the agent, its record and its tasks were left to
+	// kept, so the cleanup below leaves them.
+	handedOff := false
+	leave := sync.OnceFunc(func() {
+		// The request ends when this message does, and must not end a
+		// run that outlives it.
+		stopTies()
+		if kept != nil {
+			if !cl.free(kept) {
+				kept.end()
+			}
+			return
+		}
+		cl.free(nil)
+		cancel()
+	})
+	defer leave()
+	for _, o := range others {
+		// The conversation has moved on to this task: the agent another
+		// task left waiting is not answered any more.
+		o.unwatch()
+		o.end()
+	}
 	transcript, err := e.store.Load(ctx, reqCtx.ContextID)
 	if err != nil {
 		return fmt.Errorf("load conversation %q: %w", reqCtx.ContextID, err)
@@ -475,88 +524,151 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		if err := e.waitingStore().SaveWaiting(ctx, reqCtx.ContextID, string(reqCtx.TaskID)); err != nil {
 			return fmt.Errorf("save the task %q waits on: %w", reqCtx.ContextID, err)
 		}
-		release()
+		leave()
 		return e.inputRequired(ctx, reqCtx, q, unanswered(transcript), err.Error(), escalated)
 	}
 	if err := e.checkDeclared(runCtx, declared, start); err != nil {
 		return fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
 	}
-	var models agentturn.ReasoningModels
-	if e.route != nil {
-		models = responses.Attribute(transcript, e.cfg, Handoffs(transcript, e.route))
+	// The answers this message makes to the calls the conversation waits
+	// on, which resume the agent a task left parked.
+	var answers []agentturn.Answer
+	if len(approvals) > 0 || pk != nil {
+		answers = answersOf(prompts, approvals, escalated, asked, principal)
 	}
-	// The agent sees the conversation trimmed as each handoff's trim
-	// left it, the receiver's later tasks included (#276); the store
-	// keeps it whole, for the route to find the handoffs in.
-	seen := transcript
-	if e.route != nil && e.trim != nil {
-		seen = responses.TrimHandedOff(runCtx, transcript, e.cfg, e.route, e.trim)
-	}
-	// What an earlier task quarantined stays out of this one's requests:
-	// the set is the conversation's, bound to the transcript as loaded.
-	quarantined := e.quarantineFor(reqCtx.ContextID, seen)
-	opts := []agentturn.Option{agentturn.WithTranscript(seen), agentturn.WithReasoningModels(models), agentturn.WithQuarantineSet(quarantined)}
-	if len(approvals) > 0 {
-		// The calls the last run deferred, the caller's and the escalated
-		// ones alike, were never handed to a tool; an escalated one
-		// carries the decision the policy made about it, its note
-		// included, which the loop says when the approval releases it.
-		var seeded []agentturn.PendingCall
-		for _, c := range escalated {
-			seeded = append(seeded, agentturn.PendingCall{Call: c.Call, Reason: agentturn.PendingDeferred, Decision: c.Decision})
+	if pk != nil && !samePending(pk.agent.State().Pending, answers) {
+		// The parked agent waits on other calls than these answers
+		// answer: the conversation is answered as after a restart, by a
+		// new agent, and the parked one's work ends with it.
+		if pk.ctx.Err() != nil {
+			cancel()
 		}
-		opts = append(opts, agentturn.WithPending(seeded))
+		kept = nil
+		pk.end()
+		pk = nil
+		cl.register(cancel)
 	}
-	agent := agentturn.New(e.runConfig(start, caller), opts...)
+	var agent *agentturn.Agent
 	var detach func()
-	if e.recorderFor != nil {
-		rctx, d, err := e.recorderFor(runCtx, reqCtx.ContextID, agent)
-		if d != nil {
-			detach = sync.OnceFunc(d)
-			defer detach()
-		}
-		if err == nil && rctx == nil {
-			err = errors.New("RecorderFor returned a nil context")
-		}
-		if err != nil {
-			return fmt.Errorf("record conversation %q: %w", reqCtx.ContextID, err)
-		}
-		runCtx = rctx
-	}
+	var quarantined *agentturn.QuarantineSet
 	var rt *running
-	if e.deliverBusy {
-		// Tracked once the record is attached, so a steer, and one the
-		// last task left owed, goes through what records it.
-		rt = e.track(runCtx, reqCtx.TaskID, reqCtx.ContextID, agent, redelivererFrom(runCtx))
-		defer e.untrack(reqCtx.TaskID)
+	// base is the configuration the agent runs under, before the
+	// executor wraps it, and parkCtx the context its record lives in.
+	base := start
+	var parkCtx context.Context
+	// closing says the agent's tasks are owed an end when this message
+	// leaves without handing them to a park.
+	closing := false
+	defer func() {
+		if closing {
+			closeTasks(runCtx, agent)
+		}
+		if detach != nil && !handedOff {
+			detach()
+		}
+	}()
+	if pk != nil {
+		// The answer goes to the agent the task left waiting, with its
+		// record, its tasks and its context: the run is the park's, under
+		// this message's trigger and principal, and the request's end is
+		// its end for as long as this message runs.
+		kept = nil
+		agent, detach, quarantined, base, parkCtx = pk.agent, pk.detach, pk.quarantined, pk.base, pk.ctx
+		cancel = pk.cancel
+		untiePk = context.AfterFunc(ctx, func() { pk.cancelCause(context.Cause(ctx)) })
+		untie()
+		cancelRun(nil)
+		runCtx = pk.ctx
+		if t := agentturn.TriggerFromContext(ctx); t.Kind != "" {
+			runCtx = agentturn.ContextWithTrigger(runCtx, t)
+		}
+		if e.auth != nil {
+			runCtx = ContextWithPrincipal(runCtx, principal)
+		}
+		closing = true
+		if !sameTools(pk.caller, caller) {
+			// This message declares other tools than the task did: they
+			// are what the answered run offers.
+			cur := agent.Config()
+			cfg := base
+			cfg.ToolRecorder, cfg.ToolElicitor = cur.ToolRecorder, cur.ToolElicitor
+			if err := agent.SetConfig(e.runConfig(cfg, caller)); err != nil {
+				return fmt.Errorf("set the configuration of task %q: %w", reqCtx.TaskID, err)
+			}
+		}
+		if e.deliverBusy {
+			rt = e.track(runCtx, reqCtx.TaskID, reqCtx.ContextID, agent, redelivererFrom(runCtx), true)
+			defer e.untrack(reqCtx.TaskID)
+		}
+	} else {
+		var models agentturn.ReasoningModels
+		if e.route != nil {
+			models = responses.Attribute(transcript, e.cfg, Handoffs(transcript, e.route))
+		}
+		// The agent sees the conversation trimmed as each handoff's trim
+		// left it, the receiver's later tasks included (#276); the store
+		// keeps it whole, for the route to find the handoffs in.
+		seen := transcript
+		if e.route != nil && e.trim != nil {
+			seen = responses.TrimHandedOff(runCtx, transcript, e.cfg, e.route, e.trim)
+		}
+		// What an earlier task quarantined stays out of this one's requests:
+		// the set is the conversation's, bound to the transcript as loaded.
+		quarantined = e.quarantineFor(reqCtx.ContextID, seen)
+		opts := []agentturn.Option{agentturn.WithTranscript(seen), agentturn.WithReasoningModels(models), agentturn.WithQuarantineSet(quarantined)}
+		if len(approvals) > 0 {
+			// The calls the last run deferred, the caller's and the escalated
+			// ones alike, were never handed to a tool; an escalated one
+			// carries the decision the policy made about it, its note
+			// included, which the loop says when the approval releases it.
+			var seeded []agentturn.PendingCall
+			for _, c := range escalated {
+				seeded = append(seeded, agentturn.PendingCall{Call: c.Call, Reason: agentturn.PendingDeferred, Decision: c.Decision})
+			}
+			opts = append(opts, agentturn.WithPending(seeded))
+		}
+		agent = agentturn.New(e.runConfig(start, caller), opts...)
+		if e.recorderFor != nil {
+			rctx, d, err := e.recorderFor(runCtx, reqCtx.ContextID, agent)
+			if d != nil {
+				detach = sync.OnceFunc(d)
+			}
+			if err == nil && rctx == nil {
+				err = errors.New("RecorderFor returned a nil context")
+			}
+			if err != nil {
+				return fmt.Errorf("record conversation %q: %w", reqCtx.ContextID, err)
+			}
+			runCtx = rctx
+		}
+		parkCtx = runCtx
+		if e.deliverBusy {
+			// Tracked once the record is attached, so a steer, and one the
+			// last task left owed, goes through what records it.
+			rt = e.track(runCtx, reqCtx.TaskID, reqCtx.ContextID, agent, redelivererFrom(runCtx), false)
+			defer e.untrack(reqCtx.TaskID)
+		}
 	}
 	if err := q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, nil)); err != nil {
 		return err
 	}
 	run := func(ctx context.Context) (*agentturn.RunEnd, error) { return agent.Prompt(ctx, prompts...) }
-	if len(approvals) > 0 {
-		answers := make([]agentturn.Answer, 0, len(prompts)+len(approvals))
-		for _, item := range prompts {
-			answers = append(answers, agentturn.Output(item.(*openresponses.FunctionCallOutput)))
-		}
-		for _, a := range approvals {
-			answers = append(answers, a.answer(asked[a.CallID], principal))
-		}
-		// A held call is released by the policy whatever the caller
-		// answered the call it was held beside: a refusal refuses that
-		// call alone, as a plain refusal does in the primary's loop
-		// (agentpolicy's Engine.Release), where only an answer that ends
-		// the turn refuses the calls held beside it. The caller's
-		// refusal here does not end the run.
-		for _, c := range escalated {
-			if !c.asked() {
-				answers = append(answers, c.release())
-			}
-		}
+	if len(approvals) > 0 || pk != nil {
 		run = func(ctx context.Context) (*agentturn.RunEnd, error) { return agent.Resume(ctx, answers...) }
 	}
 	out := e.relay(ctx, runCtx, cancel, reqCtx, q, agent, run, caller, rt)
-	closeTasks(runCtx, agent)
+	if out.base != nil {
+		base = *out.base
+	}
+	// A run that stopped for the caller's answer while the agent's tasks
+	// are in motion leaves the agent parked, tasks and record with it;
+	// any other end closes the tasks with the task.
+	keep := out.end.Reason == agentturn.ReasonInputRequired && out.writeErr == nil && e.parkBound() > 0 && e.inMotion(agent, reqCtx.ContextID)
+	closing = true
+	if !keep {
+		closing = false
+		closeTasks(runCtx, agent)
+	}
 	e.keepQuarantine(reqCtx.ContextID, quarantined)
 	if err := e.persist(ctx, reqCtx.ContextID, transcript, out); err != nil {
 		return err
@@ -596,11 +708,56 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	// status, so a cancel that follows the status finds no run and
 	// settles what the run left; detaching first keeps two recorders off
 	// one session.
-	if detach != nil {
+	if closing {
+		// The agent stays parked, with its tasks and its record, unless
+		// the run's context ended on the way: an agent with no one to
+		// answer for it goes with the task.
+		stopTies()
+		if runCtx.Err() == nil {
+			if pk == nil {
+				pk = &parked{e: e, task: reqCtx.TaskID, contextID: reqCtx.ContextID, agent: agent, ctx: parkCtx, cancel: cancel,
+					cancelCause: cancelRun, detach: detach, quarantined: quarantined}
+			}
+			pk.base, pk.caller = base, caller
+			kept, handedOff, closing = pk, true, false
+		} else {
+			closing = false
+			closeTasks(runCtx, agent)
+		}
+	}
+	if detach != nil && !handedOff {
 		detach()
 	}
-	release()
+	leave()
 	return e.conclude(ctx, reqCtx, q, out, escalated)
+}
+
+// answersOf is what the message's answers say to the calls its task's
+// conversation waits on: the function_call_output items it carries, the
+// approvals it carries as the caller's decisions, and the policy's
+// release of each call it held beside one the caller is asked about.
+func answersOf(prompts openresponses.Items, approvals []Approval, escalated []Escalated, asked map[string]Escalated, principal string) []agentturn.Answer {
+	answers := make([]agentturn.Answer, 0, len(prompts)+len(approvals))
+	for _, item := range prompts {
+		if fco, ok := item.(*openresponses.FunctionCallOutput); ok {
+			answers = append(answers, agentturn.Output(fco))
+		}
+	}
+	for _, a := range approvals {
+		answers = append(answers, a.answer(asked[a.CallID], principal))
+	}
+	// A held call is released by the policy whatever the caller
+	// answered the call it was held beside: a refusal refuses that
+	// call alone, as a plain refusal does in the primary's loop
+	// (agentpolicy's Engine.Release), where only an answer that ends
+	// the turn refuses the calls held beside it. The caller's
+	// refusal here does not end the run.
+	for _, c := range escalated {
+		if !c.asked() {
+			answers = append(answers, c.release())
+		}
+	}
+	return answers
 }
 
 // quarantineFor returns the set a task's agent builds under: what the
@@ -641,14 +798,61 @@ func (e *Executor) keepQuarantine(contextID string, task *agentturn.QuarantineSe
 // run active.
 var errCanceled = errors.New("task canceled")
 
+// claimed is a conversation a task holds: marked busy, with the task's
+// run registered for a cancel to find.
+type claimed struct {
+	e         *Executor
+	contextID string
+	task      a2a.TaskID
+	once      sync.Once
+}
+
+// free lets go of the conversation and the run's registration, once
+// however often it is called, and with park leaves that agent parked
+// under the task in the same step, so a message that answers it finds
+// it from the moment the conversation is free. It reports whether the
+// agent was kept: not when the park's context had already ended, which
+// leaves the park to the caller to end.
+func (c *claimed) free(park *parked) bool {
+	kept := false
+	c.once.Do(func() {
+		c.e.mu.Lock()
+		defer c.e.mu.Unlock()
+		if park != nil && park.ctx.Err() == nil {
+			if c.e.parks == nil {
+				c.e.parks = map[a2a.TaskID]*parked{}
+			}
+			c.e.parks[c.task] = park
+			park.watch()
+			kept = true
+		}
+		delete(c.e.busy, c.contextID)
+		delete(c.e.cancels, c.task)
+	})
+	return kept
+}
+
+// register makes cancel the cancel of the task's run.
+func (c *claimed) register(cancel context.CancelFunc) {
+	c.e.mu.Lock()
+	defer c.e.mu.Unlock()
+	c.e.cancels[c.task] = cancel
+}
+
 // claim marks the conversation busy and registers cancel as the task's
 // run, in one step, so a cancel of the task finds the run from the
-// moment it holds the conversation. It returns the function that undoes
-// both and calls cancel, which does so once however often it is called,
-// the error a message on a busy conversation gets, or errCanceled for
-// the task a cancel last ended in the conversation with no run active,
+// moment it holds the conversation. It returns what undoes both, the
+// error a message on a busy conversation gets, or errCanceled for the
+// task a cancel last ended in the conversation with no run active,
 // whose mark it then removes.
-func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.CancelFunc) (func(), error) {
+//
+// A park of the task, the agent a question left waiting with its
+// background work, is taken in the same step, and with it the run's
+// cancel in place of cancel, since the agent's run is under the park's
+// context; the parks of the conversation's other tasks are returned, for
+// the caller to end, since a task that takes the conversation is the
+// one its caller answers now.
+func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.CancelFunc) (c *claimed, taken *parked, others []*parked, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.busy == nil {
@@ -658,7 +862,7 @@ func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.Cance
 		e.cancels = map[a2a.TaskID]context.CancelFunc{}
 	}
 	if e.busy[contextID] {
-		return nil, a2a.NewError(fmt.Errorf("%w: %w", a2a.ErrInvalidRequest, ErrConversationBusy),
+		return nil, nil, nil, a2a.NewError(fmt.Errorf("%w: %w", a2a.ErrInvalidRequest, ErrConversationBusy),
 			fmt.Sprintf("context %q has a task in flight; send again once it has ended", contextID))
 	}
 	if mark, ok := e.canceled[contextID]; ok {
@@ -666,18 +870,27 @@ func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.Cance
 		// conversation has moved on to another task.
 		delete(e.canceled, contextID)
 		if mark.task == task {
-			return nil, errCanceled
+			return nil, nil, nil, errCanceled
 		}
+	}
+	for id, p := range e.parks {
+		if p.contextID != contextID {
+			continue
+		}
+		delete(e.parks, id)
+		if id == task {
+			taken = p
+		} else {
+			others = append(others, p)
+		}
+	}
+	if taken != nil {
+		taken.unwatch()
+		cancel = taken.cancel
 	}
 	e.busy[contextID] = true
 	e.cancels[task] = cancel
-	return sync.OnceFunc(func() {
-		e.mu.Lock()
-		delete(e.busy, contextID)
-		delete(e.cancels, task)
-		e.mu.Unlock()
-		cancel()
-	}), nil
+	return &claimed{e: e, contextID: contextID, task: task}, taken, others, nil
 }
 
 // outcome is what relay reports about a run.
@@ -695,6 +908,9 @@ type outcome struct {
 	// bounded says the task stopped at WithMaxHandoffs' bound, with a
 	// handoff left untaken.
 	bounded error
+	// base is the configuration the agent was last switched to by a
+	// handoff, before the executor wrapped it, nil when none was.
+	base *agentturn.Config
 }
 
 // relay prompts the agent and streams assistant text into artifacts
@@ -840,8 +1056,10 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		// The receiver inherits what the sender's configuration holds
 		// before the run's hook is built, so the hook's fallback
 		// elicitor is the inherited one.
-		cfg := e.runConfig(inherit(next, prev), caller)
+		received := inherit(next, prev)
+		cfg := e.runConfig(received, caller)
 		if err = agent.SetConfig(cfg); err == nil {
+			out.base = &received
 			guarded = cfg.OutputGuard != nil
 			handed := agentturn.ContextWithTrigger(runCtx, agentturn.Trigger{Kind: "handoff", Ref: prev.Name})
 			if agentturn.CanContinue(agent.State().Transcript) {

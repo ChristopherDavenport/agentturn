@@ -688,11 +688,11 @@ func TestFailedEventWriteIsReturnedNotCanceled(t *testing.T) {
 	}
 	// The zero Executor is usable: claim initialises the registries.
 	var zero Executor
-	release, err := zero.claim("c", "x", func() {})
+	held, _, _, err := zero.claim("c", "x", func() {})
 	if err != nil {
 		t.Fatal(err)
 	}
-	release()
+	held.free(nil)
 }
 
 // speaksTwice says something and then echoes the input, two messages
