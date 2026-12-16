@@ -43,12 +43,18 @@ func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q 
 	// up still has the calls settled. The settlement calls no model, and
 	// the context keeps the caller's trigger.
 	ctx = context.WithoutCancel(ctx)
-	cancel, release, park, ending := e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
-	for ending != nil {
-		// The bound is ending the conversation's park: the cancel waits
-		// for the record to be let go of, and settles under its own.
-		<-ending
-		cancel, release, park, ending = e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
+	cancel, release, park, wait := e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
+	for wait != nil {
+		// The task's park is still to be ended, or the conversation's is
+		// ending: the cancel waits, and claims again. The wait is not
+		// bound by the caller's context, since a cancel settles even if
+		// the caller hangs up, so a host's detach that never returns
+		// holds it.
+		select {
+		case <-wait.free:
+		case <-wait.ended:
+		}
+		cancel, release, park, wait = e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
 	}
 	if cancel != nil {
 		cancel()
@@ -102,36 +108,50 @@ func (e *Executor) markCanceled(contextID string, task a2a.TaskID, now time.Time
 	e.canceled[contextID] = canceledMark{task: task, at: now}
 }
 
+// cancelWait is what a cancel waits on before it claims again: free is
+// closed when the conversation is let go of, and ended, nil without a
+// park of the task, when that park has ended.
+type cancelWait struct{ free, ended <-chan struct{} }
+
 // claimCancel returns the cancel of the task's run when one is active.
 // Otherwise it claims the task's conversation, as a message's task
-// does, and returns the function that frees it; or neither, when
-// another task is in flight on the conversation, which by its end
-// answers the calls this task left or lists them as its own. Looking
+// does, and returns the function that frees it, and the task's park,
+// which is then the cancel's to end.
+//
+// A conversation that is held is not claimed. With the task's agent
+// parked on it, or while its holder is ending a park, the caller is told
+// what to wait on, since a cancel ends its own task's park and ends it
+// only with the conversation held. With neither, another task is in
+// flight on the conversation, which by its end answers the calls this
+// task left or lists them as its own, and nothing is returned. Looking
 // for the run and claiming are one step, so no run starts between them.
-func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.CancelFunc, func(), *parked, <-chan struct{}) {
+func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.CancelFunc, func(), *parked, *cancelWait) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if cancel := e.cancels[task]; cancel != nil {
 		return cancel, nil, nil, nil
 	}
-	if done := e.ending[contextID]; done != nil {
-		return nil, nil, nil, done
-	}
-	if contextID == "" || e.busy[contextID] {
+	if contextID == "" {
 		return nil, nil, nil, nil
 	}
-	if e.busy == nil {
-		e.busy = map[string]bool{}
+	if held := e.busy[contextID]; held != nil {
+		if p := e.parks[task]; p != nil {
+			return nil, nil, nil, &cancelWait{free: held.done, ended: p.ended}
+		}
+		if held.ending {
+			return nil, nil, nil, &cancelWait{free: held.done}
+		}
+		return nil, nil, nil, nil
 	}
-	e.busy[contextID] = true
+	e.take(contextID)
 	// The agent the task left parked is the cancel's to end, whose tasks
 	// no answer will wait for now.
 	park := e.parks[task]
 	delete(e.parks, task)
 	return nil, func() {
 		e.mu.Lock()
-		delete(e.busy, contextID)
-		e.mu.Unlock()
+		defer e.mu.Unlock()
+		e.letGo(contextID)
 	}, park, nil
 }
 

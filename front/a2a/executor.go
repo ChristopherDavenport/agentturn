@@ -41,9 +41,10 @@ type Executor struct {
 
 	mu      sync.Mutex
 	cancels map[a2a.TaskID]context.CancelFunc
-	// busy holds the context IDs with a task in flight, so one
-	// conversation runs one task at a time.
-	busy map[string]bool
+	// busy holds, by context ID, the claim of each conversation with a
+	// task, a cancel or the end of a park on it, so one conversation runs
+	// one at a time.
+	busy map[string]*lease
 	// canceled holds, by context ID, the last task a cancel ended with no
 	// run active, so a message on that task the SDK let through before
 	// the cancel does not run on the conversation the cancel settled.
@@ -64,9 +65,6 @@ type Executor struct {
 	// [WithParkedFor].
 	parks     map[a2a.TaskID]*parked
 	parkedFor time.Duration
-	// ending holds, by context ID, what a message waits on while the
-	// bound or the end of a context is ending that conversation's park.
-	ending map[string]chan struct{}
 }
 
 // ErrConversationBusy is the cause of the error a message gets when its
@@ -317,7 +315,7 @@ func WithTransfers(route Route) Option {
 
 // New builds an executor for cfg.
 func New(cfg agentturn.Config, opts ...Option) *Executor {
-	e := &Executor{cfg: cfg, cancels: map[a2a.TaskID]context.CancelFunc{}, busy: map[string]bool{}}
+	e := &Executor{cfg: cfg, cancels: map[a2a.TaskID]context.CancelFunc{}, busy: map[string]*lease{}}
 	for _, opt := range opts {
 		opt(e)
 	}
@@ -736,7 +734,8 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		if runCtx.Err() == nil {
 			if pk == nil {
 				pk = &parked{e: e, task: reqCtx.TaskID, contextID: reqCtx.ContextID, agent: agent, ctx: parkCtx, cancel: cancel,
-					cancelCause: cancelRun, detach: detach, quarantined: quarantined, caller: offered}
+					cancelCause: cancelRun, detach: detach, quarantined: quarantined, caller: offered,
+					ended: make(chan struct{})}
 			}
 			kept, handedOff, closing = pk, true, false
 		} else {
@@ -845,7 +844,7 @@ func (c *claimed) free(park *parked) bool {
 			park.watch()
 			kept = true
 		}
-		delete(c.e.busy, c.contextID)
+		c.e.letGo(c.contextID)
 		delete(c.e.cancels, c.task)
 	})
 	return kept
@@ -874,16 +873,13 @@ func (c *claimed) register(cancel context.CancelFunc) {
 func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.CancelFunc) (c *claimed, taken *parked, others []*parked, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.busy == nil {
-		e.busy = map[string]bool{}
-	}
 	if e.cancels == nil {
 		e.cancels = map[a2a.TaskID]context.CancelFunc{}
 	}
-	if done := e.ending[contextID]; done != nil {
-		return nil, nil, nil, &parkEnding{done}
-	}
-	if e.busy[contextID] {
+	if held := e.busy[contextID]; held != nil {
+		if held.ending {
+			return nil, nil, nil, &parkEnding{held.done}
+		}
 		return nil, nil, nil, a2a.NewError(fmt.Errorf("%w: %w", a2a.ErrInvalidRequest, ErrConversationBusy),
 			fmt.Sprintf("context %q has a task in flight; send again once it has ended", contextID))
 	}
@@ -910,7 +906,7 @@ func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.Cance
 		taken.unwatch()
 		cancel = taken.cancel
 	}
-	e.busy[contextID] = true
+	e.take(contextID)
 	e.cancels[task] = cancel
 	return &claimed{e: e, contextID: contextID, task: task}, taken, others, nil
 }

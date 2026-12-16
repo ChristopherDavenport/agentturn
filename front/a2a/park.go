@@ -67,6 +67,35 @@ type parked struct {
 	timer   *time.Timer
 	stopCtx func() bool
 	once    sync.Once
+	// ended is closed when end has finished.
+	ended chan struct{}
+}
+
+// lease is one claim of a conversation: done is closed when it is let go
+// of, and ending says its holder is ending the conversation's parked
+// agent, which a message waits out rather than being refused.
+type lease struct {
+	done   chan struct{}
+	ending bool
+}
+
+// take claims the conversation, which is free. e.mu is held.
+func (e *Executor) take(contextID string) *lease {
+	if e.busy == nil {
+		e.busy = map[string]*lease{}
+	}
+	held := &lease{done: make(chan struct{})}
+	e.busy[contextID] = held
+	return held
+}
+
+// letGo frees the conversation and wakes what waited for it. e.mu is
+// held.
+func (e *Executor) letGo(contextID string) {
+	if held := e.busy[contextID]; held != nil {
+		close(held.done)
+		delete(e.busy, contextID)
+	}
 }
 
 // watch starts the bound and the watch on the context's end, each of
@@ -127,30 +156,27 @@ func (p *parked) end() {
 			p.detach()
 		}
 		p.cancel()
+		close(p.ended)
 	})
 }
 
 // holdPark removes p from the registry and holds its conversation in the
 // same step, and reports whether p was there, which makes the caller its
 // owner, to end it and then releasePark. A park still registered on a
-// conversation that is held, by a cancel of another of its tasks, which
-// takes no park but its own, is left there, to be tried again.
+// conversation that is held, by a cancel of another of its tasks or by a
+// message, is left there, to be tried again.
 func (e *Executor) holdPark(p *parked) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.parks[p.task] != p {
 		return false
 	}
-	if e.busy[p.contextID] {
+	if e.busy[p.contextID] != nil {
 		p.again(parkRetry)
 		return false
 	}
 	delete(e.parks, p.task)
-	e.busy[p.contextID] = true
-	if e.ending == nil {
-		e.ending = map[string]chan struct{}{}
-	}
-	e.ending[p.contextID] = make(chan struct{})
+	e.take(p.contextID).ending = true
 	return true
 }
 
@@ -159,15 +185,10 @@ func (e *Executor) holdPark(p *parked) bool {
 func (e *Executor) releasePark(p *parked) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	delete(e.busy, p.contextID)
-	if done := e.ending[p.contextID]; done != nil {
-		close(done)
-		delete(e.ending, p.contextID)
-	}
+	e.letGo(p.contextID)
 }
 
-// parkEnding is what claim and claimCancel return, in place of the busy
-// error, for a conversation held while the bound ends its park: the
+// parkEnding is what claim returns, in place of the busy error, for a conversation held while the bound ends its park: the
 // message waits for done and claims again.
 type parkEnding struct{ done <-chan struct{} }
 

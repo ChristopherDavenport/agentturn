@@ -535,8 +535,8 @@ func TestCancelSeesTheConversationFree(t *testing.T) {
 			checked = true
 			exec.mu.Lock()
 			defer exec.mu.Unlock()
-			if exec.busy["c1"] || exec.cancels["t1"] != nil || !detached {
-				t.Errorf("at the input-required status: busy %v, run registered %v, detached %v", exec.busy["c1"], exec.cancels["t1"] != nil, detached)
+			if exec.busy["c1"] != nil || exec.cancels["t1"] != nil || !detached {
+				t.Errorf("at the input-required status: busy %v, run registered %v, detached %v", exec.busy["c1"] != nil, exec.cancels["t1"] != nil, detached)
 			}
 		}}
 		reqCtx := &a2asrv.RequestContext{Message: userMessage("go"), TaskID: "t1", ContextID: "c1"}

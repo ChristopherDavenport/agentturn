@@ -959,3 +959,46 @@ func TestAnAnswerKeepsTheHostsConfiguration(t *testing.T) {
 		})
 	}
 }
+
+// TestACancelWaitsForTheConversationToEndItsPark: a cancel of a parked
+// task whose conversation another holds does not answer canceled with
+// the work still running: it waits for the conversation, ends the park
+// and settles the calls.
+func TestACancelWaitsForTheConversationToEndItsPark(t *testing.T) {
+	var log attachLog
+	rig := asksForARefund(t, WithRecorderFor(log.attach))
+	task, _ := rig.ask(t, userMessage("refund me"))
+	_, release, _, _ := rig.exec.claimCancel(task.ContextID, "another-task")
+	if release == nil {
+		t.Fatal("the conversation of a parked agent was not free")
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := rig.h.OnCancelTask(as("a-token"), &a2a.TaskIDParams{ID: task.ID})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Errorf("the cancel answered (%v) while the conversation was held", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	rig.stillRunning(t, "while the conversation was held")
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the cancel never answered")
+	}
+	rig.ended(t, "by the cancel")
+	rig.noParks(t)
+	stored, _ := rig.store.Load(context.Background(), task.ContextID)
+	if n := len(unanswered(stored)); n != 0 {
+		t.Errorf("the stored conversation holds %d unanswered call(s) after the cancel", n)
+	}
+	if attached, detached, most := log.counts(); attached != 2 || detached != 2 || most != 1 {
+		t.Errorf("records attached %d, let go of %d, at most %d at once; want the park's and the settlement's, never together", attached, detached, most)
+	}
+}

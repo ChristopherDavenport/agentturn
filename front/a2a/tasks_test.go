@@ -162,7 +162,7 @@ func TestACancelEndsATaskHeldForItsAgentsTasks(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		exec.mu.Lock()
-		busy := exec.busy[started.ContextID]
+		busy := exec.busy[started.ContextID] != nil
 		exec.mu.Unlock()
 		if !busy {
 			break
@@ -304,7 +304,7 @@ func TestACancelMidRunQueuesNoLateResult(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		exec.mu.Lock()
-		busy := exec.busy[started.ContextID]
+		busy := exec.busy[started.ContextID] != nil
 		exec.mu.Unlock()
 		if !busy {
 			break
