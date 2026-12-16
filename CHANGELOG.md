@@ -5,6 +5,30 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (tools/a2a): interim reports. A call that handed back a held
+  remote task emits each further answer of the agent as an event,
+  `agent.report` (`ReportEvent`), on the call's inbox
+  (`agenttool.EventsFrom`): at each new held status after the hand-off
+  (a resumed task's, the first it reads), the assistant text that arrived
+  since the previous report or the hand-off, with the agent's name and
+  the A2A task ID, the id the task's ID and a counter, the text cut at
+  `ReportTextBytes`. Text between two held statuses that is empty emits
+  nothing; a failed emit never fails the follow; the call's result is as
+  before. A poll reports what its snapshots hold, so answers between two
+  reads are one report.
+- Changed (agentturn): under `Config.Events`, a call that hands back a
+  task of another owner keeps its inbox open: it is bound to the task
+  (origin, the call's consent, the call's base context) in one step and
+  ended when the task is forgotten, so the remote agent's later events
+  may start a run as a local task's do; those emitted before the call
+  returned stay the call's. A call that hands back no such task is as
+  before. An inbox no task takes is ended with the batch, and a task
+  handed back after `CloseTasks` ends its inbox too.
+- Documented (front/a2a): the held status is written after every run a
+  late result starts that ends while other tasks remain.
+
 ## v0.0.52 - 2026-12-11
 
 - Changed (tools/agent): a child that stops without a final answer, at

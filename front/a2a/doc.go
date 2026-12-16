@@ -283,7 +283,13 @@
 // status whose message carries [MetaHeld], with how many tasks it waits
 // on, so a caller can wait, cancel, or, as tools/a2a does where its
 // harness takes tasks, return from its own call and follow the task in
-// the background. A cancel of the task ends the wait and aborts a run in
+// the background. The status is written again after each run a late
+// result starts that ends while other tasks of the agent remain, the
+// run's answer already in the task's artifacts, also when several
+// results arrive together and their runs end at once: each such status
+// ends one answer of the agent, so a caller that follows the task reads
+// the answers as they come, as tools/a2a does, and not only the task's
+// last. A cancel of the task ends the wait and aborts a run in
 // flight, and under [WithDeliverWhileBusy] a steer delivered meanwhile
 // is taken at once, by a run of the task, which then waits again. Work
 // that never ends, a server a tool started, holds the task working

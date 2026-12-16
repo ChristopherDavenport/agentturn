@@ -1,0 +1,548 @@
+package a2a
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ChristopherDavenport/agenttool"
+	"github.com/ChristopherDavenport/agentturn"
+	fronta2a "github.com/ChristopherDavenport/agentturn/front/a2a"
+	"github.com/ChristopherDavenport/openresponses"
+	"github.com/a2aproject/a2a-go/a2a"
+)
+
+// jobsModel is a served agent's model: on "go" it calls "work" once for
+// each job it names, and answers "first: started" to the outputs; each
+// late result it is told of is answered "late: " and the result's last
+// line, the lines of the results it takes in one run joined by " + ".
+type jobsModel []string
+
+func (m jobsModel) CreateStream(_ context.Context, req openresponses.Request, sink openresponses.EventSink) error {
+	em := openresponses.NewEmitter(sink, openresponses.NewResponse(req))
+	say := func(text string) error {
+		w, err := em.Message(openresponses.PhaseFinalAnswer)
+		if err != nil {
+			return err
+		}
+		if err := w.Text(text); err != nil {
+			return err
+		}
+		if err := w.Close(); err != nil {
+			return err
+		}
+		return em.Complete()
+	}
+	switch it := req.Input[len(req.Input)-1].(type) {
+	case *openresponses.FunctionCallOutput:
+		return say("first: started")
+	case *openresponses.Message:
+		if strings.Contains(it.Text(), "late result") {
+			var lines []string
+			for i := len(req.Input) - 1; i >= 0; i-- {
+				msg, ok := req.Input[i].(*openresponses.Message)
+				if !ok || !strings.Contains(msg.Text(), "late result") {
+					break
+				}
+				text := msg.Text()
+				lines = append([]string{text[strings.LastIndex(text, "\n")+1:]}, lines...)
+			}
+			return say("late: " + strings.Join(lines, " + "))
+		}
+		for _, job := range m {
+			w, err := em.FunctionCall("", "work")
+			if err != nil {
+				return err
+			}
+			if err := w.Arguments(`{"job":"` + job + `"}`); err != nil {
+				return err
+			}
+			if err := w.Close(); err != nil {
+				return err
+			}
+		}
+	}
+	return em.Complete()
+}
+
+// callerModel is the calling agent's: it calls the "worker" tool on
+// "go", and answers each thing it is told of.
+type callerModel struct{}
+
+func (callerModel) CreateStream(_ context.Context, req openresponses.Request, sink openresponses.EventSink) error {
+	em := openresponses.NewEmitter(sink, openresponses.NewResponse(req))
+	say := func(text string) error {
+		w, err := em.Message(openresponses.PhaseFinalAnswer)
+		if err != nil {
+			return err
+		}
+		if err := w.Text(text); err != nil {
+			return err
+		}
+		if err := w.Close(); err != nil {
+			return err
+		}
+		return em.Complete()
+	}
+	switch it := req.Input[len(req.Input)-1].(type) {
+	case *openresponses.FunctionCallOutput:
+		return say("first: " + it.Output.Text)
+	case *openresponses.Message:
+		text := it.Text()
+		switch {
+		case strings.Contains(text, "[Event from"):
+			return say("event: seen")
+		case strings.Contains(text, "late result"):
+			return say("late: " + text[strings.LastIndex(text, "\n")+1:])
+		}
+		w, err := em.FunctionCall("", "worker")
+		if err != nil {
+			return err
+		}
+		args, _ := json.Marshal(Args{Input: text})
+		if err := w.Arguments(string(args)); err != nil {
+			return err
+		}
+		if err := w.Close(); err != nil {
+			return err
+		}
+	}
+	return em.Complete()
+}
+
+// reportRig is a calling agent that has called a served agent, which
+// started the jobs it was given in the background, and has the call's task.
+type reportRig struct {
+	a       *agentturn.Agent
+	release map[string]chan struct{}
+	stopped chan string
+	framed  chan agentturn.DeliveredEvent
+	sink    agenttool.EventSink
+	task    agenttool.Task
+	// remote is the tool the call went through, and ctx its context.
+	remote agenttool.Tool
+	ctx    context.Context
+}
+
+// newReportRig serves an agent that starts one background job for each
+// of jobs, which ends when its channel in release closes, and calls it
+// from an agent whose calls have consent.
+func newReportRig(t *testing.T, consent string, jobs ...string) *reportRig {
+	t.Helper()
+	rig := &reportRig{release: map[string]chan struct{}{}, stopped: make(chan string, 8), framed: make(chan agentturn.DeliveredEvent, 16)}
+	for _, j := range jobs {
+		rig.release[j] = make(chan struct{})
+	}
+	work := agenttool.NewFunc("work", "works in the background", nil, func(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
+		args, err := agenttool.Decode[struct {
+			Job string `json:"job"`
+		}](call.Args)
+		if err != nil {
+			return agenttool.Result{}, err
+		}
+		started := agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "started"}}
+		return agenttool.RunAsTask(ctx, started, func(ctx context.Context) (agenttool.Result, error) {
+			select {
+			case <-rig.release[args.Job]:
+				return agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: args.Job + " done"}}, nil
+			case <-ctx.Done():
+				rig.stopped <- args.Job
+				return agenttool.Result{}, ctx.Err()
+			}
+		})
+	})
+	cfg := agentturn.Config{Name: "Worker", Description: "Works.", Model: jobsModel(jobs), Tools: []agenttool.Tool{work}, Tasks: true}
+	client, card := serve(t, fronta2a.New(cfg), fronta2a.AgentCard(context.Background(), cfg, "", ""))
+	rig.remote = New(client, card, WithName("worker"), WithPollInterval(MinPollInterval))
+	sinks := make(chan agenttool.EventSink, 1)
+	tool := agenttool.Wrap(rig.remote, func(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
+		if s, ok := agenttool.EventsFrom(ctx); ok {
+			sinks <- s
+		}
+		return rig.remote.Execute(ctx, call)
+	})
+	rig.a = agentturn.New(agentturn.Config{
+		Model:   callerModel{},
+		Tools:   []agenttool.Tool{tool},
+		Tasks:   true,
+		Events:  true,
+		Consent: func(context.Context, agentturn.ConsentCall) string { return consent },
+		// No record, no consent.
+		ToolRecorder: func(context.Context, *agenttool.Record) error { return nil },
+		FrameEvent: func(de agentturn.DeliveredEvent) (openresponses.Item, error) {
+			rig.framed <- de
+			return agentturn.EventItem(de)
+		},
+	})
+	t.Cleanup(func() { _, _ = rig.a.CloseTasks(context.Background()) })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	rig.ctx = ctx
+	end, err := rig.a.Prompt(ctx, openresponses.UserText("go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	callID, out := outputOf(end.Items)
+	if !strings.HasPrefix(out, "first: started") {
+		t.Fatalf("the call's output = %q, want the agent's answer so far", out)
+	}
+	if rig.task = rig.a.Tasks()[callID]; rig.task == nil {
+		t.Fatalf("the agent holds tasks %v, want the call's", rig.a.Tasks())
+	}
+	rig.sink = <-sinks
+	// A task still held when the test ends is stopped, or the served
+	// agent's stream keeps its server open.
+	t.Cleanup(func() {
+		_ = rig.task.Cancel(context.Background())
+		select {
+		case <-rig.task.Done():
+		case <-time.After(10 * time.Second):
+		}
+	})
+	return rig
+}
+
+// report waits for the next event the agent framed and returns it and
+// its data.
+func (r *reportRig) report(t *testing.T) (agentturn.DeliveredEvent, map[string]string) {
+	t.Helper()
+	select {
+	case de := <-r.framed:
+		var data map[string]string
+		if err := json.Unmarshal(de.Event.Data, &data); err != nil {
+			t.Fatalf("event data %s: %v", de.Event.Data, err)
+		}
+		return de, data
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for a report")
+	}
+	return agentturn.DeliveredEvent{}, nil
+}
+
+func (r *reportRig) noReport(t *testing.T) {
+	t.Helper()
+	select {
+	case de := <-r.framed:
+		t.Fatalf("an event %s %s was emitted; want none", de.Event.Name, de.Event.Data)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// texts are the texts of the messages in the agent's transcript.
+func (r *reportRig) texts() []string {
+	var out []string
+	for _, it := range r.a.State().Transcript {
+		if m, ok := it.(*openresponses.Message); ok {
+			out = append(out, m.Text())
+		}
+	}
+	return out
+}
+
+func (r *reportRig) has(sub string) bool {
+	for _, s := range r.texts() {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestAHeldTasksFurtherAnswerReachesTheCallerAtOnce: an agent that
+// answers again while a job it started still runs has that answer put
+// to the calling agent as an event, as the call's task, and an idle
+// calling agent whose call's consent is not empty is woken by it, as a
+// local task's event wakes it.
+func TestAHeldTasksFurtherAnswerReachesTheCallerAtOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name, consent string
+		starts        bool
+	}{
+		{"with consent", agenttool.ConsentPerson, true},
+		{"with none", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newReportRig(t, tc.consent, "a", "forever")
+			close(rig.release["a"])
+			de, data := rig.report(t)
+			id := rig.task.ID()
+			if de.Event.Name != ReportEvent || de.Event.ID != id+"/report/1" || de.Origin.TaskID != id || de.Origin.Tool != "worker" {
+				t.Errorf("event %s %s from %+v, want %s %s/report/1 of the call's task", de.Event.Name, de.Event.ID, de.Origin, ReportEvent, id)
+			}
+			if data["text"] != "late: a done" || data["agent"] != "Worker" || data["task"] != id {
+				t.Errorf("event data = %v, want the agent's answer, its name and its task", data)
+			}
+			if tc.starts {
+				waitFor(t, "the run the event started", func() bool { return rig.has("event: seen") })
+				return
+			}
+			time.Sleep(quietFor)
+			if rig.has("event: seen") || rig.a.State().Running {
+				t.Fatalf("the event started a run: %q", rig.texts())
+			}
+			if _, err := rig.a.Prompt(rig.ctx, openresponses.UserText("hello")); err != nil {
+				t.Fatal(err)
+			}
+			if !rig.has("[Event from") || !rig.has("event: seen") {
+				t.Errorf("the next run did not take the event: %q", rig.texts())
+			}
+		})
+	}
+}
+
+const quietFor = 300 * time.Millisecond
+
+// TestEachFurtherAnswerIsOneReportAndTheFinalResultIsUnchanged: one
+// report for each answer, numbered, with only the text that arrived since
+// the last; the task's end is the call's late result as before, and
+// cancelling the task ends everything: the remote job is stopped and the
+// call's inbox takes no more.
+func TestEachFurtherAnswerIsOneReportAndTheFinalResultIsUnchanged(t *testing.T) {
+	t.Run("the task ends", func(t *testing.T) {
+		rig := newReportRig(t, agenttool.ConsentPerson, "a", "b")
+		close(rig.release["a"])
+		_, first := rig.report(t)
+		if first["text"] != "late: a done" {
+			t.Fatalf("first report = %v", first)
+		}
+		waitFor(t, "the run the first report started", func() bool { return rig.has("event: seen") })
+		close(rig.release["b"])
+		// The last job's end is the task's, not a report: the task ends and
+		// the answer is its late result.
+		if err := rig.a.WaitForTasks(rig.ctx); err != nil {
+			t.Fatal(err)
+		}
+		rig.noReport(t)
+		st, _ := rig.task.State(rig.ctx)
+		if st.Status != agenttool.TaskCompleted || st.Result == nil || st.Result.Output.Text != "late: b done" {
+			t.Errorf("the task ended %+v, want completed with the remote agent's last answer", st)
+		}
+	})
+	t.Run("two reports", func(t *testing.T) {
+		rig := newReportRig(t, "", "a", "b", "forever")
+		close(rig.release["a"])
+		de, data := rig.report(t)
+		if de.Event.ID != rig.task.ID()+"/report/1" || data["text"] != "late: a done" {
+			t.Fatalf("first report = %s %v", de.Event.ID, data)
+		}
+		close(rig.release["b"])
+		de, data = rig.report(t)
+		if de.Event.ID != rig.task.ID()+"/report/2" || data["text"] != "late: b done" {
+			t.Fatalf("second report = %s %v, want the answer since the first", de.Event.ID, data)
+		}
+		if err := rig.task.Cancel(rig.ctx); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case job := <-rig.stopped:
+			if job != "forever" {
+				t.Errorf("the remote job %q was stopped, want the one that never ends", job)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the remote job was left running")
+		}
+		if err := rig.a.WaitForTasks(rig.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if st, _ := rig.task.State(rig.ctx); st.Status != agenttool.TaskCancelled {
+			t.Errorf("the task ended %+v, want cancelled", st)
+		}
+		rig.noReport(t)
+		// The call's inbox is gone with the task.
+		if err := rig.sink.Emit(rig.ctx, agenttool.EventOccurrence{ID: "after", Name: "x"}); err == nil {
+			t.Error("the call's inbox took an event after its task ended")
+		}
+	})
+}
+
+// TestJobsThatEndTogetherAreAllReported: the served task writes a held
+// status after every run a late result starts while other jobs run, and
+// the text of every answer is in the task's artifacts, so each answer of
+// two jobs that end at once reaches the caller, in one report or two.
+func TestJobsThatEndTogetherAreAllReported(t *testing.T) {
+	rig := newReportRig(t, "", "a", "b", "forever")
+	close(rig.release["a"])
+	close(rig.release["b"])
+	var text string
+	for !strings.Contains(text, "a done") || !strings.Contains(text, "b done") {
+		_, data := rig.report(t)
+		text += data["text"] + "\n"
+	}
+	rig.noReport(t)
+}
+
+// fakeSink is an inbox that keeps what it is given.
+type fakeSink struct {
+	mu  sync.Mutex
+	evs []agenttool.EventOccurrence
+	err error
+}
+
+func (s *fakeSink) Emit(_ context.Context, ev agenttool.EventOccurrence) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.evs = append(s.evs, ev)
+	return s.err
+}
+
+func (s *fakeSink) Gap(context.Context, string) error { return nil }
+
+func (s *fakeSink) events() []agenttool.EventOccurrence {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]agenttool.EventOccurrence(nil), s.evs...)
+}
+
+// TestAResumedTaskReportsFurtherAnswersByPolling: a task found again
+// after a restart is followed with tasks/get, and its further answers are
+// reported the same; what it held when it was found is not.
+func TestAResumedTaskReportsFurtherAnswersByPolling(t *testing.T) {
+	rig := newReportRig(t, "", "a", "forever")
+	sink := &fakeSink{}
+	ctx := agenttool.ContextWithEvents(rig.ctx, sink)
+	again, err := agenttool.ResumeTaskOf(ctx, rig.remote, agenttool.Background{ID: rig.task.ID()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(3 * MinPollInterval)
+	if got := sink.events(); len(got) != 0 {
+		t.Fatalf("events before the agent answered again: %+v", got)
+	}
+	close(rig.release["a"])
+	waitFor(t, "the report", func() bool { return len(sink.events()) > 0 })
+	ev := sink.events()[0]
+	var data map[string]string
+	if err := json.Unmarshal(ev.Data, &data); err != nil || ev.Name != ReportEvent || ev.ID != rig.task.ID()+"/report/1" || data["text"] != "late: a done" {
+		t.Errorf("event %+v data %v err %v, want the answer, reported once", ev, data, err)
+	}
+	time.Sleep(3 * MinPollInterval)
+	if got := sink.events(); len(got) != 1 {
+		t.Errorf("events = %d, want the one report, however often the task was read", len(got))
+	}
+	if err := again.Cancel(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-again.Done()
+}
+
+// TestReportBoundaries pins how the text between two held statuses is
+// cut, on the outcome as streamed events and as polled snapshots build
+// it.
+func TestReportBoundaries(t *testing.T) {
+	const task = a2a.TaskID("t1")
+	info := a2a.TaskInfo{TaskID: task, ContextID: "ctx"}
+	heldStatus := func(id string) *a2a.TaskStatusUpdateEvent {
+		msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, info, a2a.TextPart{Text: "held"})
+		msg.ID = id
+		msg.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+		return a2a.NewStatusUpdateEvent(info, a2a.TaskStateWorking, msg)
+	}
+	artifact := func(id, text string, appendTo bool) *a2a.TaskArtifactUpdateEvent {
+		ev := a2a.NewArtifactEvent(info, a2a.TextPart{Text: text})
+		ev.Artifact.ID = a2a.ArtifactID(id)
+		ev.Append = appendTo
+		return ev
+	}
+	sink := &fakeSink{err: context.Canceled}
+	ctx := agenttool.ContextWithEvents(context.Background(), sink)
+	c := &callState{remote: &remote{name: "w", agent: "W"}, handed: true}
+	var out outcome
+	feed := func(ev a2a.Event) {
+		out.absorb(ev)
+		if out.held {
+			c.reportHeld(ctx, &out)
+		}
+	}
+	texts := func() []string {
+		var s []string
+		for _, ev := range sink.events() {
+			var d map[string]string
+			_ = json.Unmarshal(ev.Data, &d)
+			s = append(s, d["text"])
+		}
+		return s
+	}
+	want := func(step string, w ...string) {
+		t.Helper()
+		got := texts()
+		if len(got) != len(w) {
+			t.Fatalf("%s: reports = %q, want %q", step, got, w)
+		}
+		for i := range w {
+			if got[i] != w[i] {
+				t.Fatalf("%s: report %d = %q, want %q", step, i, got[i], w[i])
+			}
+		}
+	}
+
+	// The hand-off's answer is the call's, not a report.
+	out.absorb(artifact("m1", "answer one", false))
+	out.absorb(heldStatus("h1"))
+	out.markReported()
+	want("hand-off")
+
+	// An answer, then the held status that ends it: a report, though the
+	// sink refuses it, which changes nothing.
+	feed(artifact("m2", "answer ", false))
+	feed(artifact("m2", "two", true))
+	feed(heldStatus("h2"))
+	want("one answer", "answer two")
+
+	// Two held statuses with no text between: nothing.
+	feed(heldStatus("h3"))
+	want("no text", "answer two")
+
+	// Two answers before a held status: one report, the messages apart.
+	feed(artifact("m3", "three", false))
+	feed(artifact("m4", "four", false))
+	feed(heldStatus("h4"))
+	want("two messages", "answer two", "three\n\nfour")
+
+	// Polled snapshots: the same status read again is no new one, and a
+	// new one reports what the snapshot holds beyond the last report.
+	snap := func(statusID string, texts ...string) *a2a.Task {
+		tk := &a2a.Task{ID: task, ContextID: "ctx"}
+		for i, s := range texts {
+			tk.Artifacts = append(tk.Artifacts, &a2a.Artifact{ID: a2a.ArtifactID([]string{"m1", "m2", "m3", "m4", "m5"}[i]), Parts: a2a.ContentParts{a2a.TextPart{Text: s}}})
+		}
+		msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, info, a2a.TextPart{Text: "held"})
+		msg.ID = statusID
+		msg.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+		tk.Status = a2a.TaskStatus{State: a2a.TaskStateWorking, Message: msg}
+		return tk
+	}
+	feed(snap("h4", "answer one", "answer two", "three", "four", "five"))
+	want("the same status, more text", "answer two", "three\n\nfour")
+	feed(snap("h5", "answer one", "answer two", "three", "four", "five and six"))
+	want("a new status", "answer two", "three\n\nfour", "five and six")
+	feed(snap("h5", "answer one", "answer two", "three", "four", "five and six"))
+	want("the same status again", "answer two", "three\n\nfour", "five and six")
+
+	ids := map[string]bool{}
+	for _, ev := range sink.events() {
+		if ev.Name != ReportEvent || ids[ev.ID] || !strings.HasPrefix(ev.ID, "t1/report/") {
+			t.Errorf("event %s %s: want a name %s and a unique id of the task", ev.Name, ev.ID, ReportEvent)
+		}
+		ids[ev.ID] = true
+	}
+
+	// With no inbox on the context, nothing is emitted and nothing fails.
+	var bare outcome
+	bare.absorb(artifact("m1", "x", false))
+	bare.absorb(heldStatus("h1"))
+	(&callState{remote: &remote{name: "w"}, handed: true}).reportHeld(context.Background(), &bare)
+}

@@ -27,7 +27,18 @@
 // task again by its ID after a restart (agenttool.TaskResumer),
 // following it with tasks/get. A question the task asks after the call
 // returned is nobody's to answer from there, and ends the call's task
-// as failed, saying what it waits on. Without tasks, and under
+// as failed, saying what it waits on. Each time the agent answers again
+// while work it started still runs, front/a2a writes another held
+// status, and the text that arrived since the last one, the hand-off
+// before it, is emitted as a [ReportEvent] on the call's inbox
+// (agenttool.EventsFrom), which agentturn keeps open for the task under
+// Config.Events: the calling agent reads each answer at once, and an
+// idle one is woken by it when the call's consent is not empty. The
+// event's data names the agent, the A2A task and the text, and a report
+// the emit fails for is lost to the event only: the task's final result
+// is as before. Following with tasks/get sees snapshots, so answers that
+// arrived between two reads are one report, and a report may split an
+// answer the agent was still writing. Without tasks, and under
 // [WithBlocking], whose send cannot see the task's states, the call
 // waits for the task's end as it does for any.
 //
@@ -749,6 +760,9 @@ type callState struct {
 	// goroutine's.
 	hand   func(*outcome)
 	handed bool
+	// reports counts the reports emitted after the hand-off, which number
+	// the events (report.go).
+	reports int
 	// mu guards returned, whether the call has returned on a running
 	// task, and cut, whether the call's context ended first.
 	mu       sync.Mutex
@@ -950,7 +964,11 @@ func (r *remote) send(ctx context.Context, call agenttool.Call, params *a2a.Mess
 		}
 		c.start(out)
 		if out.held {
-			c.handOff(out)
+			if c.handed {
+				c.reportHeld(ctx, out)
+			} else {
+				c.handOff(out)
+			}
 		}
 		if _, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok && !c.detached && !c.handed {
 			call.Update(agenttool.Text(out.progress()))
@@ -999,6 +1017,9 @@ func (r *remote) poll(ctx context.Context, out *outcome, c *callState) error {
 		if err := out.recorded(c.report(ctx, out), final); err != nil || final {
 			return err
 		}
+		if out.held {
+			c.reportHeld(ctx, out)
+		}
 	}
 }
 
@@ -1029,6 +1050,13 @@ type outcome struct {
 	// message says what the task waits on and is no answer, so it is
 	// not kept as status.
 	held bool
+	// heldID is the ID of the last held status's message, and heldNew
+	// says the event just absorbed was a held status with another one: a
+	// new report's end (report.go). reportedLen is how much of each
+	// artifact's text a report took.
+	heldID      string
+	heldNew     bool
+	reportedLen map[a2a.ArtifactID]int
 	// streamed is the artifact text so far, grown chunk by chunk so
 	// progress updates do not re-join every artifact; a replaced
 	// artifact marks it for a rebuild.
@@ -1048,6 +1076,7 @@ func (o *outcome) answered() {
 
 // absorb applies one event and reports whether it was final.
 func (o *outcome) absorb(ev a2a.Event) bool {
+	o.heldNew = false
 	info := ev.TaskInfo()
 	if info.TaskID != "" {
 		o.taskID = info.TaskID
@@ -1063,6 +1092,7 @@ func (o *outcome) absorb(ev a2a.Event) bool {
 		o.state = e.Status.State
 		if o.held = isHeld(e.Status); o.held {
 			o.status = nil
+			o.noteHeld(e.Status.Message)
 		} else {
 			o.status = e.Status.Message
 		}
@@ -1072,7 +1102,9 @@ func (o *outcome) absorb(ev a2a.Event) bool {
 		return e.Status.State.Terminal() || e.Status.State == a2a.TaskStateInputRequired || e.Status.State == a2a.TaskStateAuthRequired
 	case *a2a.TaskStatusUpdateEvent:
 		o.state = e.Status.State
-		if o.held = isHeld(e.Status); !o.held && e.Status.Message != nil {
+		if o.held = isHeld(e.Status); o.held {
+			o.noteHeld(e.Status.Message)
+		} else if e.Status.Message != nil {
 			o.status = e.Status.Message
 		}
 		return e.Final

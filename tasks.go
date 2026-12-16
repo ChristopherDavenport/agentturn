@@ -132,8 +132,10 @@ type liveTask struct {
 	// rec is the call's context for the records: the call and the
 	// recorder, without cancellation.
 	rec context.Context
-	// inbox is the event producer of a resumed task's work, ended with
-	// the task; nil for any other (agenttool RFC 0002, Part II).
+	// inbox is the event producer of a task of another owner: a resumed
+	// task's, or the inbox of the call that handed the task back, which
+	// goes on as the task's. It is ended with the task; nil for any
+	// other (agenttool RFC 0002, Part II).
 	inbox *producer
 	// mu guards why and quiet.
 	mu sync.Mutex
@@ -213,7 +215,7 @@ func (ts *agentTasks) returned(runCtx context.Context, runID string, p *callStat
 		// resumed session that the call's work began.
 		_ = agenttool.BackgroundStart(rec, agenttool.BackgroundKindTask, p.task.ID())
 	}
-	ts.watch(&liveTask{
+	lt := &liveTask{
 		callID:  p.call.CallID,
 		tool:    p.call.Name,
 		trust:   flowTrust(p.tool),
@@ -221,7 +223,21 @@ func (ts *agentTasks) returned(runCtx context.Context, runID string, p *callStat
 		runID:   runID,
 		foreign: !owned,
 		rec:     rec,
-	})
+	}
+	if inbox := p.inbox; inbox != nil {
+		p.inbox = nil
+		if owned {
+			// Not a task callTool kept the inbox for: the task has an
+			// inbox of its own.
+			ts.a.endProducer(inbox)
+		} else {
+			// The call's inbox goes on as the task's, with the call's
+			// consent, and ends when the task is forgotten.
+			ts.a.bindProducer(inbox, p.task.ID(), p.consent, p.inboxBase)
+			lt.inbox = inbox
+		}
+	}
+	ts.watch(lt)
 }
 
 // runEnded is told the run runID ended, and whether it was aborted: a
@@ -252,6 +268,8 @@ func (ts *agentTasks) watch(lt *liveTask) {
 	ts.mu.Lock()
 	if ts.isClosed {
 		ts.mu.Unlock()
+		// The inbox of a task nobody waits on takes no more events.
+		ts.a.endProducer(lt.inbox)
 		// A task of another owner stays running, its started record
 		// open, as CloseTasks leaves one; the agent's own ends with it.
 		if !lt.foreign {

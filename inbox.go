@@ -455,6 +455,25 @@ func (a *Agent) openProducer(o EventOrigin, consent string, refuse error, base c
 	return p
 }
 
+// bindProducer makes p, a call's inbox, the inbox of the task taskID the
+// call handed back: its origin gains the task, its consent is the call's
+// and its events' runs take base, in one step, so an event is the call's
+// or the task's, never half of each. Events emitted before stay the
+// call's. A producer that has ended is left as it is.
+func (a *Agent) bindProducer(p *producer, taskID, consent string, base context.Context) {
+	if base != nil {
+		base = context.WithoutCancel(base)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if p.ended {
+		return
+	}
+	p.origin.TaskID = taskID
+	p.consent = consent
+	p.base = base
+}
+
 // endProducer is p's call, task or watch ending: it takes no more
 // events, and is forgotten once nothing of it waits.
 func (a *Agent) endProducer(p *producer) {
@@ -643,9 +662,12 @@ func (a *Agent) emitEvent(p *producer, ev agenttool.EventOccurrence) error {
 	}
 	p.inflight++
 	hook := a.cfg.FrameEvent
+	// The origin is read under the lock: a call's inbox is rebound to
+	// the task the call handed back (bindProducer).
+	origin := p.origin
 	a.mu.Unlock()
 
-	de := DeliveredEvent{Origin: p.origin, Event: ev, Note: note, Trigger: p.origin.trigger(ev)}
+	de := DeliveredEvent{Origin: origin, Event: ev, Note: note, Trigger: origin.trigger(ev)}
 	item := frameEvent(hook, de)
 
 	a.mu.Lock()
@@ -687,9 +709,10 @@ func (a *Agent) gapEvent(p *producer) error {
 	note := p.note()
 	p.inflight++
 	hook := a.cfg.FrameEvent
+	origin := p.origin
 	a.mu.Unlock()
 
-	de := DeliveredEvent{Origin: p.origin, Note: note, Trigger: p.origin.trigger(agenttool.EventOccurrence{})}
+	de := DeliveredEvent{Origin: origin, Note: note, Trigger: origin.trigger(agenttool.EventOccurrence{})}
 	item := frameEvent(hook, de)
 
 	a.mu.Lock()
@@ -1062,15 +1085,35 @@ func (r *runner) callTool(p *callState) agenttool.Tool {
 			// consent: only a task's or a source's events, whose
 			// consent a started record carries, may.
 			b := a.openProducer(toolOrigin(name, call.ID, ""), "", nil, nil)
-			defer a.endProducer(b)
+			kept := false
+			defer func() {
+				if !kept {
+					a.endProducer(b)
+				}
+			}()
 			ctx = agenttool.ContextWithEvents(ctx, b.sink())
+			var base context.Context
 			if ts, ok := agenttool.TasksFrom(ctx); ok {
 				// A task's event-started runs take the harness's call
 				// context as it is before the tool runs, stripped as a
 				// task's work is, not whatever the tool passes to Start.
-				base := withoutBatchValues(context.WithoutCancel(ctx), a)
+				base = withoutBatchValues(context.WithoutCancel(ctx), a)
 				ctx = agenttool.ContextWithTasks(ctx, inboxTasks{Tasks: ts, a: a, tool: name, callID: call.ID, consent: c, base: base})
 			}
+			res, err := p.tool.Execute(ctx, call)
+			if err == nil && res.Task != nil && base != nil {
+				if _, owned := a.taskState().local.Get(res.Task.ID()); !owned {
+					// A task of another owner emits through the call's
+					// inbox after the call has returned, a remote agent's
+					// further answers for one: the inbox goes on as the
+					// task's, bound to it by agentTasks.returned, and ends
+					// with it. A task of the agent's own has an inbox of
+					// its own (inboxTasks).
+					p.inbox, p.inboxBase = b, base
+					kept = true
+				}
+			}
+			return res, err
 		}
 		return p.tool.Execute(ctx, call)
 	})
