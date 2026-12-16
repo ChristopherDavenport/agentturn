@@ -44,7 +44,9 @@ func (e *Executor) parkFull() bool {
 // it does after a restart, which a later answer resumes from the stored
 // conversation under a new agent. d of 0 is [DefaultParkedFor]; a d under
 // 0 keeps no agent, so the work ends with each question, as it did
-// before agents were parked. See the package documentation's section on
+// before agents were parked. The bound runs from the question: a message
+// that does not answer it does not start it again, and a further question
+// after an answered run does. See the package documentation's section on
 // the agent's tasks.
 func WithParkedFor(d time.Duration) Option { return func(e *Executor) { e.parkedFor = d } }
 
@@ -64,8 +66,8 @@ func (e *Executor) parkBound() time.Duration {
 // attached to it and the run's context, so the message that answers the
 // task resumes the same agent and the work it started goes on. It
 // belongs to whoever removed it from the executor's registry: the
-// message that answers, a cancel, another task of the conversation, or
-// the bound and the end of its context, which end it.
+// message that answers, or a cancel, another task of the conversation,
+// the bound, the end of its context or Close, which end it.
 type parked struct {
 	e         *Executor
 	task      a2a.TaskID

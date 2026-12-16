@@ -34,11 +34,10 @@ import (
 // rest, which the agent can be asked for.
 //
 // A report is a sub-agent's working answer, so the cut is generous. The
-// agent's default frame for an event, agentturn.EventItem, shows only
-// agentturn.EventPayloadBytes of the event's compact JSON and says where
-// it cut, so what the model reads there is the start of a long report; a
-// host that frames events itself (agentturn.Config.FrameEvent) can show
-// it whole.
+// agent's default frame for an event, agentturn.EventItem, cuts the
+// event's compact JSON at agentturn.EventPayloadBytes, which is under
+// ReportTextBytes, and says where it cut: a host that wants long reports
+// read whole sets agentturn.Config.FrameEvent.
 const ReportEvent = "agent.report"
 
 // ReportTextBytes is the most text of one report an event carries, cut at

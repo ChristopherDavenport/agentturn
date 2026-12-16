@@ -316,19 +316,37 @@
 // and no run starts, a late result waiting for the one that answers.
 // The message that answers the task resumes that agent, under its own
 // trigger and principal and with the tools it declares; [RecorderFor]
-// is not called again, and the run's context is the one it returned for
-// the parked agent. A message that does not answer the pending calls
-// leaves the agent parked. The park ends, closing the tasks as above and
-// then letting go of the record, at a cancel of the task, when another
-// task takes the conversation, when the context [RecorderFor] returned
-// ends, or after the bound [WithParkedFor] sets ([DefaultParkedFor]
-// when not given). A message or a cancel that comes while the bound or
-// the context is ending a park waits for it to finish. After it the
-// conversation still waits on the answer, which a new agent takes from
-// the stored conversation, as after a restart; the parked agent is held
-// in memory and does not survive one. With nothing in motion, or with
-// [WithParkedFor] under 0, no agent is kept, and what the calls started
-// is closed with the question.
+// is not called again. The agent keeps its configuration, what
+// RecorderFor set on it included, and the run keeps the values of the
+// first request's context, and of the one RecorderFor returned: only
+// the trigger and the principal are the answering message's. A host
+// that needs fresh credentials reads them elsewhere, and a change of
+// model, or of what [WithStart] picks, made in between applies to the
+// next task. That context carries no deadline of a request.
+//
+// A message that does not answer the pending calls, or that is refused,
+// leaves the agent parked, whichever task it names. The park ends,
+// closing the tasks as above and then letting go of the record, at a
+// cancel of the task, when a message of another task of the
+// conversation is taken, or a cancel of one settles its calls, when the
+// context [RecorderFor] returned ends, after the bound [WithParkedFor]
+// sets ([DefaultParkedFor] when not given), counted from the question,
+// or at [Executor.Close]. A cancel of the task waits for a conversation
+// that another holds, so as to end its own park, and a message that
+// comes while the bound, the context or Close is ending a park waits
+// for it to finish. After it the conversation still waits on the answer,
+// which a new agent takes from the stored conversation, as after a
+// restart. A task whose work finishes while its agent is parked has its
+// result read by the answer's run; when the park ends any other way the
+// result is lost.
+//
+// The parked agent is held in memory and does not survive a restart, and
+// with several replicas the answer must reach the one that asked:
+// another answers it as after a restart, while the park runs to its
+// bound. No agent is kept with nothing in motion, with [WithParkedFor]
+// under 0, with as many parked as [WithMaxParked] allows, or once the
+// executor is closed: what the calls started is then closed with the
+// question.
 //
 // # Durability
 //
