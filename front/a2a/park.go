@@ -2,6 +2,7 @@ package a2a
 
 import (
 	"context"
+	"maps"
 	"reflect"
 	"slices"
 	"sync"
@@ -183,6 +184,9 @@ func (p *parked) end() {
 			p.detach()
 		}
 		p.cancel()
+		p.e.mu.Lock()
+		delete(p.e.unended, p)
+		p.e.mu.Unlock()
 		close(p.ended)
 	})
 }
@@ -213,6 +217,69 @@ func (e *Executor) releasePark(p *parked) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.letGo(p.contextID)
+}
+
+// Close ends every parked agent ([WithParkedFor]) as its bound would, the
+// work it left running and then its record, and keeps none parked from
+// then on. It waits for them all, and returns ctx's error if ctx ends
+// first, the ending going on behind it. It may be called again. Tasks with
+// a run in flight are not its concern: it neither stops nor waits for one,
+// a run that resumed a parked agent included, and such a task that stops
+// for its caller from then on parks nothing.
+func (e *Executor) Close(ctx context.Context) error {
+	e.mu.Lock()
+	e.closed = true
+	parks := slices.Collect(maps.Keys(e.unended))
+	e.mu.Unlock()
+	if len(parks) == 0 {
+		return nil
+	}
+	var wg sync.WaitGroup
+	for _, p := range parks {
+		wg.Go(func() { e.closePark(p) })
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// closePark ends p while it is registered, holding its conversation as the
+// bound does and waiting for one that is held, and waits for p when
+// another is ending it.
+func (e *Executor) closePark(p *parked) {
+	for {
+		e.mu.Lock()
+		if e.parks[p.task] != p {
+			_, ending := e.unended[p]
+			e.mu.Unlock()
+			if ending {
+				<-p.ended
+			}
+			return
+		}
+		if held := e.busy[p.contextID]; held != nil {
+			e.mu.Unlock()
+			select {
+			case <-held.done:
+			case <-p.ended:
+			}
+			continue
+		}
+		delete(e.parks, p.task)
+		e.take(p.contextID).ending = true
+		e.mu.Unlock()
+		p.end()
+		e.releasePark(p)
+		return
+	}
 }
 
 // parkEnding is what claim returns, in place of the busy error, for a conversation held while the bound ends its park: the

@@ -3,6 +3,7 @@ package a2a
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -1341,5 +1342,84 @@ func TestOnlySoManyAgentsAreParked(t *testing.T) {
 			}
 			rig.noParks(t)
 		})
+	}
+}
+
+// TestCloseEndsEveryPark: Close ends the parked agents' work and lets go
+// of their records, also the one of a conversation that is held once it is
+// free, and no agent is parked from then on.
+func TestCloseEndsEveryPark(t *testing.T) {
+	var log attachLog
+	rig := asksForARefund(t, WithRecorderFor(log.attach))
+	task, _ := rig.ask(t, userMessage("refund me"))
+	rig.stillRunning(t, "by the question")
+	_, release, _, _ := rig.exec.claimCancel(task.ContextID, "another-task")
+	if release == nil {
+		t.Fatal("the conversation of a parked agent was not free")
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- rig.exec.Close(context.Background()) }()
+	select {
+	case err := <-closed:
+		t.Errorf("Close returned (%v) with a parked agent's conversation held", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close never returned")
+	}
+	rig.ended(t, "by Close")
+	rig.noParks(t)
+	if attached, detached, _ := log.counts(); attached != 1 || detached != 1 {
+		t.Errorf("records attached %d, let go of %d, want the park's let go of", attached, detached)
+	}
+	if err := rig.exec.Close(context.Background()); err != nil {
+		t.Errorf("Close again: %v", err)
+	}
+}
+
+// TestCloseReturnsWhenItsContextEnds: a record that is slow to let go of
+// holds Close no longer than its context, a second call waits for it, and
+// a task that stops for its caller afterwards parks nothing.
+func TestCloseReturnsWhenItsContextEnds(t *testing.T) {
+	letGo := make(chan struct{})
+	var mu sync.Mutex
+	detached := 0
+	record := func(ctx context.Context, _ string, _ *agentturn.Agent) (context.Context, func(), error) {
+		return ctx, func() {
+			<-letGo
+			mu.Lock()
+			detached++
+			mu.Unlock()
+		}, nil
+	}
+	rig := asksForARefund(t, WithRecorderFor(record))
+	rig.ask(t, userMessage("refund me"))
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := rig.exec.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Close = %v, want the context's end", err)
+	}
+	close(letGo)
+	if err := rig.exec.Close(context.Background()); err != nil {
+		t.Errorf("Close again: %v", err)
+	}
+	mu.Lock()
+	n := detached
+	mu.Unlock()
+	if n != 1 {
+		t.Errorf("after the second Close %d records are let go of, want 1", n)
+	}
+	rig.ask(t, userMessage("refund me too"))
+	rig.exec.mu.Lock()
+	parks, busy := len(rig.exec.parks), len(rig.exec.busy)
+	rig.exec.mu.Unlock()
+	if parks != 0 || busy != 0 {
+		t.Errorf("a closed executor holds %d parked agent(s) and %d conversation(s)", parks, busy)
 	}
 }

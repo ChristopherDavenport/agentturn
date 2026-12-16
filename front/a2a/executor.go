@@ -66,6 +66,10 @@ type Executor struct {
 	parks     map[a2a.TaskID]*parked
 	parkedFor time.Duration
 	maxParked int
+	// unended holds the parks registered or taken out to be ended and not
+	// ended yet, and closed says [Executor.Close] was called.
+	unended map[*parked]struct{}
+	closed  bool
 }
 
 // ErrConversationBusy is the cause of the error a message gets when its
@@ -837,8 +841,8 @@ type claimed struct {
 // under the task in the same step, so a message that answers it finds
 // it from the moment the conversation is free. It reports false, and
 // keeps hold of the conversation, when park cannot be kept, because its
-// context has ended or as many agents as may be are parked already: the
-// caller ends it and then calls free(nil).
+// context has ended, as many agents as may be are parked already or the
+// executor is closed: the caller ends it and then calls free(nil).
 func (c *claimed) free(park *parked) bool {
 	c.e.mu.Lock()
 	defer c.e.mu.Unlock()
@@ -846,13 +850,15 @@ func (c *claimed) free(park *parked) bool {
 		return true
 	}
 	if park != nil {
-		if park.ctx.Err() != nil || park.deadline.IsZero() && c.e.parkFull() {
+		if c.e.closed || park.ctx.Err() != nil || park.deadline.IsZero() && c.e.parkFull() {
 			return false
 		}
 		if c.e.parks == nil {
 			c.e.parks = map[a2a.TaskID]*parked{}
+			c.e.unended = map[*parked]struct{}{}
 		}
 		c.e.parks[c.task] = park
+		c.e.unended[park] = struct{}{}
 		park.watch()
 	}
 	c.freed = true
@@ -919,6 +925,8 @@ func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.Cance
 	if p := e.parks[task]; p != nil && p.contextID == contextID {
 		delete(e.parks, task)
 		taken = p
+		// The agent is the task's run now, and not Close's to end.
+		delete(e.unended, p)
 		taken.unwatch()
 		cancel = taken.cancel
 	}
