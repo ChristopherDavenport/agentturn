@@ -3,6 +3,7 @@ package a2a
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -459,7 +460,7 @@ func TestReportBoundaries(t *testing.T) {
 		ev.Append = appendTo
 		return ev
 	}
-	sink := &fakeSink{err: context.Canceled}
+	sink := &fakeSink{}
 	ctx := agenttool.ContextWithEvents(context.Background(), sink)
 	c := &callState{remote: &remote{name: "w", agent: "W"}, handed: true}
 	var out outcome
@@ -497,8 +498,7 @@ func TestReportBoundaries(t *testing.T) {
 	out.markReported()
 	want("hand-off")
 
-	// An answer, then the held status that ends it: a report, though the
-	// sink refuses it, which changes nothing.
+	// An answer, then the held status that ends it: a report.
 	feed(artifact("m2", "answer ", false))
 	feed(artifact("m2", "two", true))
 	feed(heldStatus("h2"))
@@ -542,11 +542,146 @@ func TestReportBoundaries(t *testing.T) {
 		ids[ev.ID] = true
 	}
 
-	// With no inbox on the context, nothing is emitted and nothing fails.
+	// With no inbox on the context, nothing is emitted, nothing fails, and
+	// the text stays for the final result.
 	var bare outcome
 	bare.absorb(artifact("m1", "x", false))
 	bare.absorb(heldStatus("h1"))
+	bare.markReported()
+	bare.absorb(artifact("m2", "y", false))
+	bare.absorb(heldStatus("h2"))
 	(&callState{remote: &remote{name: "w"}, handed: true}).reportHeld(context.Background(), &bare)
+	if got := bare.sinceReport(); got != "y" {
+		t.Errorf("with no inbox the text since the hand-off = %q, want it kept unreported", got)
+	}
+}
+
+// TestAReportTheInboxRefusesStaysInTheFinalResult: the text of a report
+// that was not delivered is not taken as reported.
+func TestAReportTheInboxRefusesStaysInTheFinalResult(t *testing.T) {
+	info := a2a.TaskInfo{TaskID: "t1", ContextID: "ctx"}
+	sink := &fakeSink{err: context.Canceled}
+	ctx := agenttool.ContextWithEvents(context.Background(), sink)
+	c := &callState{remote: &remote{name: "w", agent: "W"}, handed: true}
+	var out outcome
+	out.markReported()
+	art := a2a.NewArtifactEvent(info, a2a.TextPart{Text: "answer one"})
+	art.Artifact.ID = "m1"
+	out.absorb(art)
+	held := a2a.NewMessageForTask(a2a.MessageRoleAgent, info, a2a.TextPart{Text: "held"})
+	held.ID = "h1"
+	held.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+	out.absorb(a2a.NewStatusUpdateEvent(info, a2a.TaskStateWorking, held))
+	c.reportHeld(ctx, &out)
+	if len(sink.events()) != 1 {
+		t.Fatalf("events = %d, want the one the inbox refused", len(sink.events()))
+	}
+	out.absorb(a2a.NewStatusUpdateEvent(info, a2a.TaskStateCompleted, nil))
+	res, err := out.result()
+	if err != nil || res.Output.Text != "answer one" {
+		t.Errorf("result = %q, %v, want the answer the inbox refused", res.Output.Text, err)
+	}
+}
+
+// TestTheFinalResultHoldsTheAnswersThatCameSinceTheLastBoundary: a call
+// that handed its task back, or reported, ends with every answer not yet
+// reported, once, whatever the final status message says; any other
+// call's result is unchanged.
+func TestTheFinalResultHoldsTheAnswersThatCameSinceTheLastBoundary(t *testing.T) {
+	info := a2a.TaskInfo{TaskID: "t1", ContextID: "ctx"}
+	artifact := func(id, text string) *a2a.TaskArtifactUpdateEvent {
+		ev := a2a.NewArtifactEvent(info, a2a.TextPart{Text: text})
+		ev.Artifact.ID = a2a.ArtifactID(id)
+		return ev
+	}
+	status := func(state a2a.TaskState, text string) *a2a.TaskStatusUpdateEvent {
+		var msg *a2a.Message
+		if text != "" {
+			msg = a2a.NewMessageForTask(a2a.MessageRoleAgent, info, a2a.TextPart{Text: text})
+		}
+		ev := a2a.NewStatusUpdateEvent(info, state, msg)
+		ev.Final = state.Terminal() || state == a2a.TaskStateInputRequired
+		return ev
+	}
+	for _, tc := range []struct {
+		name     string
+		partial  bool
+		artifact []string // the artifacts, the first reported
+		state    a2a.TaskState
+		final    string
+		want     string // the output text, or the error's
+	}{
+		{"never handed back keeps the final message", false, []string{"a", "b"}, a2a.TaskStateCompleted, "b", "b"},
+		{"never handed back with no final message keeps all", false, []string{"a", "b"}, a2a.TaskStateCompleted, "", "a\n\nb"},
+		{"the final message is the last artifact", true, []string{"a", "b", "c"}, a2a.TaskStateCompleted, "c", "b\n\nc"},
+		{"the final message is not repeated", true, []string{"a", "b"}, a2a.TaskStateCompleted, "b", "b"},
+		{"a final message of its own follows", true, []string{"a", "b"}, a2a.TaskStateCompleted, "all done", "b\n\nall done"},
+		{"nothing unreported leaves the final message", true, []string{"a"}, a2a.TaskStateCompleted, "a2", "a2"},
+		{"nothing unreported and no final message", true, []string{"a"}, a2a.TaskStateCompleted, "", ""},
+		{"failed keeps its text after the answers", true, []string{"a", "b"}, a2a.TaskStateFailed, "boom", "the agent's task failed: b\n\nboom"},
+		{"rejected keeps its text after the answers", true, []string{"a", "b"}, a2a.TaskStateRejected, "no", "the agent rejected the task: b\n\nno"},
+		{"canceled keeps the answers", true, []string{"a", "b"}, a2a.TaskStateCanceled, "", "b\n\nthe agent's task was canceled"},
+		{"canceled with nothing unreported", true, []string{"a"}, a2a.TaskStateCanceled, "", "the agent's task was canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out outcome
+			out.absorb(artifact("m1", tc.artifact[0]))
+			if tc.partial {
+				out.markReported()
+			}
+			for i, a := range tc.artifact[1:] {
+				out.absorb(artifact(fmt.Sprintf("m%d", i+2), a))
+			}
+			out.absorb(status(tc.state, tc.final))
+			res, err := out.result()
+			got := res.Output.Text
+			if err != nil {
+				got = err.Error()
+			}
+			if got != tc.want {
+				t.Errorf("result = %q, want %q", got, tc.want)
+			}
+		})
+	}
+	t.Run("input required keeps the question after the answers", func(t *testing.T) {
+		var out outcome
+		out.absorb(artifact("m1", "a"))
+		out.markReported()
+		out.absorb(artifact("m2", "b"))
+		out.absorb(status(a2a.TaskStateInputRequired, "which one?"))
+		_, err := out.result()
+		var ire *InputRequiredError
+		if !errors.As(err, &ire) || ire.Message != "b\n\nwhich one?" {
+			t.Errorf("error = %v, want the answer since the boundary, then the question", err)
+		}
+	})
+}
+
+// TestAnAnswerIsInAReportOrTheFinalResult: two jobs that end together
+// with nothing else running leave no held status for the first's answer,
+// so it is in the artifacts only; each answer reaches the caller once,
+// in a report or in the task's result.
+func TestAnAnswerIsInAReportOrTheFinalResult(t *testing.T) {
+	rig := newReportRig(t, "", "a", "b")
+	close(rig.release["a"])
+	close(rig.release["b"])
+	if err := rig.a.WaitForTasks(rig.ctx); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := rig.task.State(rig.ctx)
+	if st.Status != agenttool.TaskCompleted || st.Result == nil {
+		t.Fatalf("the task ended %+v, want completed", st)
+	}
+	all := st.Result.Output.Text
+	for len(rig.framed) > 0 {
+		_, data := rig.report(t)
+		all += "\n" + data["text"]
+	}
+	for _, job := range []string{"a done", "b done"} {
+		if n := strings.Count(all, job); n != 1 {
+			t.Errorf("%q is in the reports and the result %d times, want once: %q", job, n, all)
+		}
+	}
 }
 
 // TestALongReportIsCutAtTheLimitAndTheDefaultFrameCutsItAgain: a report

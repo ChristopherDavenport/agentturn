@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -59,6 +60,7 @@ func (o *outcome) noteHeld(msg *a2a.Message) {
 func (o *outcome) markReported() {
 	o.sinceReport()
 	o.heldNew = false
+	o.partial, o.quiet = true, true
 }
 
 // sinceReport returns the text the artifacts gained since the last call,
@@ -100,38 +102,47 @@ func (o *outcome) sinceReport() string {
 // is the artifacts at the poll, so one that the agent was writing for the
 // next report may be split between two.
 func (c *callState) reportHeld(ctx context.Context, out *outcome) {
-	if !c.handed || !out.heldNew {
+	if (!c.handed && !c.reporting) || !out.heldNew {
 		return
 	}
 	out.heldNew = false
-	text := out.sinceReport()
-	if text == "" {
-		return
-	}
+	// From the first report on, the call's final result is what came
+	// since the last boundary (outcome.result).
+	out.partial = true
 	sink, ok := agenttool.EventsFrom(ctx)
 	if !ok {
 		return
 	}
-	if len(text) > ReportTextBytes {
+	before := maps.Clone(out.reportedLen)
+	text := out.sinceReport()
+	if text == "" {
+		return
+	}
+	full := len(text)
+	if full > ReportTextBytes {
 		cut := ReportTextBytes
 		for cut > 0 && !utf8.RuneStart(text[cut]) {
 			cut--
 		}
-		text = fmt.Sprintf("%s\n[cut: %d of %d bytes; the task's final result holds the whole answer]", text[:cut], cut, len(text))
+		text = fmt.Sprintf("%s\n[cut: %d of %d bytes; the task's final result holds the whole answer]", text[:cut], cut, full)
 	}
 	data, err := json.Marshal(struct {
 		Agent string `json:"agent"`
 		Task  string `json:"task"`
 		Text  string `json:"text"`
 	}{c.remote.agentName(), string(out.taskID), text})
-	if err != nil {
-		return
+	if err == nil {
+		c.reports++
+		err = sink.Emit(ctx, agenttool.EventOccurrence{
+			ID:   fmt.Sprintf("%s/report/%d", out.taskID, c.reports),
+			Name: ReportEvent,
+			Time: time.Now(),
+			Data: data,
+		})
 	}
-	c.reports++
-	_ = sink.Emit(ctx, agenttool.EventOccurrence{
-		ID:   fmt.Sprintf("%s/report/%d", out.taskID, c.reports),
-		Name: ReportEvent,
-		Time: time.Now(),
-		Data: data,
-	})
+	if err != nil {
+		// Nobody was told: the text stays unreported, so the call's final
+		// result holds it.
+		out.reportedLen = before
+	}
 }
