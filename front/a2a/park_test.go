@@ -595,3 +595,112 @@ func TestAHandoffBeforeTheQuestionStaysWithTheReceiver(t *testing.T) {
 		t.Errorf("the executor holds %d parks and %d conversations", len(exec.parks), len(exec.busy))
 	}
 }
+
+// TestACancelEndsAParkedAgentsWork: tasks/cancel on a task waiting for
+// its caller's answer ends the work its agent left running, lets go of
+// the record, and settles the calls it waited on under a record of its
+// own, never beside the park's.
+func TestACancelEndsAParkedAgentsWork(t *testing.T) {
+	var log attachLog
+	rig := asksForARefund(t, WithRecorderFor(log.attach))
+	task, call := rig.ask(t, userMessage("refund me"))
+	rig.stillRunning(t, "by the question")
+	if _, err := rig.h.OnCancelTask(as("a-token"), &a2a.TaskIDParams{ID: task.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if got := rig.final(t, task.ID); got.Status.State != a2a.TaskStateCanceled {
+		t.Errorf("task ended %s, want canceled", got.Status.State)
+	}
+	rig.ended(t, "by the cancel")
+	rig.noParks(t)
+	stored, _ := rig.store.Load(context.Background(), task.ContextID)
+	if n := len(unanswered(stored)); n != 0 {
+		t.Errorf("the stored conversation holds %d unanswered call(s) after the cancel", n)
+	}
+	if attached, detached, most := log.counts(); attached != 2 || detached != 2 || most != 1 {
+		t.Errorf("records attached %d, let go of %d, at most %d at once; want the park's and the settlement's, never together", attached, detached, most)
+	}
+	// An answer to the settled call is refused, as any late answer is.
+	late := a2a.NewMessageForTask(a2a.MessageRoleUser, task, ApprovalPart(Approval{CallID: call, Approve: true}))
+	if _, err := rig.h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: late}); err == nil {
+		t.Error("an approval of a call the cancel settled was accepted")
+	}
+	if rig.refunded() != 0 {
+		t.Errorf("the refund ran %d times after a cancel", rig.refunded())
+	}
+}
+
+// TestAnotherTaskTakingTheConversationEndsThePark: a message that
+// names the conversation and no task is a new task on it, and the agent
+// the old task left waiting is not answered any more: its work ends and
+// its record is let go of before the new task attaches its own.
+func TestAnotherTaskTakingTheConversationEndsThePark(t *testing.T) {
+	var log attachLog
+	rig := asksForARefund(t, WithRecorderFor(log.attach))
+	task, _ := rig.ask(t, userMessage("refund me"))
+	rig.stillRunning(t, "by the question")
+	next := userMessage("never mind")
+	next.ContextID = task.ContextID
+	res, err := rig.h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again := res.(*a2a.Task)
+	// The call the old task asked about was never answered, so the new
+	// task's agent asks again: a new call, on a new agent with no work.
+	if again.ID == task.ID || again.Status.State != a2a.TaskStateInputRequired {
+		t.Fatalf("the new task = %s %s, want a new task waiting on its caller", again.ID, again.Status.State)
+	}
+	rig.ended(t, "by a task that took the conversation")
+	rig.noParks(t)
+	if attached, detached, most := log.counts(); attached != 2 || detached != 2 || most != 1 {
+		t.Errorf("records attached %d, let go of %d, at most %d at once; want the park's and the new task's, never together", attached, detached, most)
+	}
+}
+
+// TestTheEndOfAParksContextEndsIt: a host that stops cancels the context
+// its RecorderFor returned, and the agent parked on it ends with it: the
+// work is cancelled and the record let go of, with no cancel from the
+// caller. The caller's answer then goes the way it does after a restart.
+func TestTheEndOfAParksContextEndsIt(t *testing.T) {
+	var log attachLog
+	var mu sync.Mutex
+	var stop context.CancelFunc
+	record := func(ctx context.Context, id string, a *agentturn.Agent) (context.Context, func(), error) {
+		ctx, cancel := context.WithCancel(ctx)
+		mu.Lock()
+		stop = cancel
+		mu.Unlock()
+		return log.attach(ctx, id, a)
+	}
+	rig := asksForARefund(t, WithRecorderFor(record))
+	task, call := rig.ask(t, userMessage("refund me"))
+	rig.stillRunning(t, "by the question")
+	mu.Lock()
+	stop()
+	mu.Unlock()
+	rig.ended(t, "by the end of its context")
+	rig.noParks(t)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, detached, _ := log.counts(); detached == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the record was not let go of")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	rig.send(t, approval(task, call, true))
+	done := rig.final(t, task.ID)
+	if done.Status.State != a2a.TaskStateCompleted {
+		t.Fatalf("task ended %s %q", done.Status.State, taskText(done))
+	}
+	if rig.refunded() != 1 {
+		t.Errorf("the refund ran %d times, want once, by the new agent the answer built", rig.refunded())
+	}
+	rig.noParks(t)
+	if attached, detached, most := log.counts(); attached != 2 || detached != 2 || most != 1 {
+		t.Errorf("records attached %d, let go of %d, at most %d at once; want the park's and the answer's, never together", attached, detached, most)
+	}
+}

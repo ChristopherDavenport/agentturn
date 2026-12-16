@@ -25,6 +25,12 @@ import (
 // canceled the task, so the record holds why, the stored conversation
 // holds no unanswered call, and the conversation's next message starts
 // clean. See the package documentation's section on cancel.
+//
+// A task its last run left input-required with its agent's tasks still
+// running has its agent parked (see [WithParkedFor]): the cancel ends the
+// agent's tasks first, so nothing wakes it, then lets go of the record
+// the agent holds, and only then settles the calls under a record of its
+// own, so two are never attached to the session.
 func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q eventqueue.Queue) error {
 	ctx, principal, err := e.authenticated(ctx)
 	if err != nil {
