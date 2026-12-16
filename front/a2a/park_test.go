@@ -1105,3 +1105,81 @@ func TestTwoTasksOfAConversationCanceledTogether(t *testing.T) {
 		t.Errorf("records attached %d, let go of %d, at most %d at once", attached, detached, most)
 	}
 }
+
+// hookedStore is a MemoryStore that also keeps the task a conversation
+// waits on, and calls saved when it is told one.
+type hookedStore struct {
+	MemoryStore
+	saved func()
+}
+
+func (s *hookedStore) SaveWaiting(ctx context.Context, contextID, task string) error {
+	if s.saved != nil {
+		s.saved()
+	}
+	return s.MemoryStore.SaveWaiting(ctx, contextID, task)
+}
+
+// TestAParkThatCannotBeKeptEndsWithTheConversationHeld: the run's context
+// ends, or the task is canceled, while a message that answers nothing is
+// being served, so the agent cannot be left parked: its record is let go
+// of before the conversation is free.
+func TestAParkThatCannotBeKeptEndsWithTheConversationHeld(t *testing.T) {
+	for _, cancelTask := range []bool{false, true} {
+		name := "the context ends"
+		if cancelTask {
+			name = "the task is canceled"
+		}
+		t.Run(name, func(t *testing.T) {
+			var mu sync.Mutex
+			var stop context.CancelFunc
+			var recording context.Context
+			var rig *parkRig
+			var heldAtDetach []bool
+			record := func(ctx context.Context, id string, _ *agentturn.Agent) (context.Context, func(), error) {
+				ctx, cancel := context.WithCancel(ctx)
+				mu.Lock()
+				stop, recording = cancel, ctx
+				mu.Unlock()
+				return ctx, func() {
+					rig.exec.mu.Lock()
+					held := rig.exec.busy[id] != nil
+					rig.exec.mu.Unlock()
+					mu.Lock()
+					heldAtDetach = append(heldAtDetach, held)
+					mu.Unlock()
+				}, nil
+			}
+			store := &hookedStore{}
+			rig = asksForARefund(t, WithRecorderFor(record), WithConversationStore(store))
+			task, _ := rig.ask(t, userMessage("refund me"))
+			canceled := make(chan struct{})
+			store.saved = func() {
+				store.saved = nil
+				mu.Lock()
+				stop, recording := stop, recording
+				mu.Unlock()
+				if !cancelTask {
+					stop()
+					close(canceled)
+					return
+				}
+				go func() {
+					defer close(canceled)
+					_, _ = rig.h.OnCancelTask(as("a-token"), &a2a.TaskIDParams{ID: task.ID})
+				}()
+				<-recording.Done()
+			}
+			wrong := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.TextPart{Text: "never mind"})
+			_, _ = rig.h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: wrong})
+			<-canceled
+			rig.ended(t, "by the end of its context")
+			rig.noParks(t)
+			mu.Lock()
+			defer mu.Unlock()
+			if len(heldAtDetach) != 1 || !heldAtDetach[0] {
+				t.Errorf("the conversation was held when the record was let go of: %v, want once and held", heldAtDetach)
+			}
+		})
+	}
+}

@@ -467,7 +467,10 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		stopTies()
 		if kept != nil {
 			if !cl.free(kept) {
+				// Ended with the conversation still held, so no message
+				// attaches a record beside the one being let go of.
 				kept.end()
+				cl.free(nil)
 			}
 			return
 		}
@@ -822,32 +825,36 @@ type claimed struct {
 	e         *Executor
 	contextID string
 	task      a2a.TaskID
-	once      sync.Once
+	// freed says free has let go of the conversation; e.mu guards it.
+	freed bool
 }
 
 // free lets go of the conversation and the run's registration, once
 // however often it is called, and with park leaves that agent parked
 // under the task in the same step, so a message that answers it finds
-// it from the moment the conversation is free. It reports whether the
-// agent was kept: not when the park's context had already ended, which
-// leaves the park to the caller to end.
+// it from the moment the conversation is free. It reports false, and
+// keeps hold of the conversation, when park cannot be kept because its
+// context has ended: the caller ends it and then calls free(nil).
 func (c *claimed) free(park *parked) bool {
-	kept := false
-	c.once.Do(func() {
-		c.e.mu.Lock()
-		defer c.e.mu.Unlock()
-		if park != nil && park.ctx.Err() == nil {
-			if c.e.parks == nil {
-				c.e.parks = map[a2a.TaskID]*parked{}
-			}
-			c.e.parks[c.task] = park
-			park.watch()
-			kept = true
+	c.e.mu.Lock()
+	defer c.e.mu.Unlock()
+	if c.freed {
+		return true
+	}
+	if park != nil {
+		if park.ctx.Err() != nil {
+			return false
 		}
-		c.e.letGo(c.contextID)
-		delete(c.e.cancels, c.task)
-	})
-	return kept
+		if c.e.parks == nil {
+			c.e.parks = map[a2a.TaskID]*parked{}
+		}
+		c.e.parks[c.task] = park
+		park.watch()
+	}
+	c.freed = true
+	c.e.letGo(c.contextID)
+	delete(c.e.cancels, c.task)
+	return true
 }
 
 // takeOthers takes out of the registry the parks of the conversation's
