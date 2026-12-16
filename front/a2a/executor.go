@@ -539,12 +539,18 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		// and the rule stated; failing the task would make it
 		// unrecoverable. The task is the one the conversation waits on,
 		// and the conversation is free before the caller sees the status,
-		// so a cancel that follows it settles the calls.
-		if err := e.waitingStore().SaveWaiting(ctx, reqCtx.ContextID, string(reqCtx.TaskID)); err != nil {
-			return fmt.Errorf("save the task %q waits on: %w", reqCtx.ContextID, err)
+		// so a cancel that follows it settles the calls. With no call to
+		// repeat, an approval sent outside the task it answers, the
+		// conversation still waits on the task it did, whose calls a
+		// cancel of this one must not settle.
+		pending := unanswered(transcript)
+		if len(pending) > 0 {
+			if err := e.waitingStore().SaveWaiting(ctx, reqCtx.ContextID, string(reqCtx.TaskID)); err != nil {
+				return fmt.Errorf("save the task %q waits on: %w", reqCtx.ContextID, err)
+			}
 		}
 		leave()
-		return e.inputRequired(ctx, reqCtx, q, unanswered(transcript), err.Error(), escalated)
+		return e.inputRequired(ctx, reqCtx, q, pending, err.Error(), escalated)
 	}
 	if err := e.checkDeclared(runCtx, declared, start); err != nil {
 		return fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
@@ -850,9 +856,10 @@ func (c *claimed) free(park *parked) bool {
 		return true
 	}
 	if park != nil {
-		if c.e.closed || park.ctx.Err() != nil || park.deadline.IsZero() && c.e.parkFull() {
+		if c.e.closed || park.ctx.Err() != nil || !park.admitted && c.e.parkFull() {
 			return false
 		}
+		park.admitted = true
 		if c.e.parks == nil {
 			c.e.parks = map[a2a.TaskID]*parked{}
 			c.e.unended = map[*parked]struct{}{}

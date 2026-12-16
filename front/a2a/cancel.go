@@ -227,7 +227,9 @@ func (e *Executor) settle(ctx context.Context, reqCtx *a2asrv.RequestContext, pr
 		text = "the caller " + principal + " canceled the task, so this call was not run"
 	}
 	answers := make([]agentturn.Answer, 0, len(pending))
+	refused := make(map[string]bool, len(pending))
 	for _, fc := range pending {
+		refused[fc.CallID] = true
 		answers = append(answers, agentturn.Refuse(&openresponses.FunctionCallOutput{CallID: fc.CallID, Output: openresponses.FunctionCallOutputData{Text: text}}).WithReason(text))
 	}
 	// A message that was refused leaves another task's agent parked,
@@ -275,9 +277,11 @@ func (e *Executor) settle(ctx context.Context, reqCtx *a2asrv.RequestContext, pr
 		if err != nil {
 			return fmt.Errorf("load escalated calls of %q: %w", reqCtx.ContextID, err)
 		}
+		// The calls just refused are nobody's to answer any more, those
+		// another task put to its caller included.
 		var rest []Escalated
 		for _, c := range all {
-			if c.Task != string(reqCtx.TaskID) {
+			if c.Task != string(reqCtx.TaskID) && (c.Call == nil || !refused[c.Call.CallID]) {
 				rest = append(rest, c)
 			}
 		}

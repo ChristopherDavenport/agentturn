@@ -24,8 +24,8 @@ const DefaultMaxParked = 64
 // WithMaxParked sets how many agents may be parked at once ([WithParkedFor]):
 // with that many parked, the next task that stops for its caller's answer
 // parks none, and its agent's tasks end with the question, as they do with
-// parking off. An agent already parked whose message did not answer it
-// stays parked. n of 0 is [DefaultMaxParked]; an n under 0 sets no limit.
+// parking off. An agent already parked keeps its place, when a message
+// did not answer it and when the answered run stops for another answer. n of 0 is [DefaultMaxParked]; an n under 0 sets no limit.
 func WithMaxParked(n int) Option { return func(e *Executor) { e.maxParked = n } }
 
 // parkFull reports whether no further agent may be parked. e.mu is held.
@@ -96,6 +96,9 @@ type parked struct {
 	// a question and kept over the messages that do not answer it; zero
 	// for one not parked for its question yet.
 	deadline time.Time
+	// admitted says the agent has been parked, and so has its place under
+	// [WithMaxParked]. Guarded by the executor's mu.
+	admitted bool
 }
 
 // lease is one claim of a conversation: done is closed when it is let go

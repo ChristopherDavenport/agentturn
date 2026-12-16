@@ -1020,6 +1020,13 @@ func TestARefusedMessageLeavesAnotherTasksPark(t *testing.T) {
 		}
 	}
 	rig.stillRunning(t, "by a refused message")
+	if err == nil {
+		// The stray task listed no call, so its cancel settles none.
+		if _, err := rig.h.OnCancelTask(as("a-token"), &a2a.TaskIDParams{ID: res.(*a2a.Task).ID}); err != nil {
+			t.Fatal(err)
+		}
+		rig.stillRunning(t, "by the cancel of the refused message's task")
+	}
 	rig.send(t, approval(task, call, true))
 	rig.state(t, task.ID, a2a.TaskStateWorking)
 	rig.stillRunning(t, "by the right answer")
@@ -1271,15 +1278,14 @@ func TestANewQuestionStartsANewBound(t *testing.T) {
 	}
 	first, _ := deadline()
 	time.Sleep(10 * time.Millisecond)
-	rig.send(t, approval(task, call, true))
-	rig.requests(t, 3)
-	for limit := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if got, ok := deadline(); ok && got.After(first) {
-			break
-		}
-		if time.Now().After(limit) {
-			t.Fatal("the second question did not start a new bound")
-		}
+	// Waited for, so the cancel below comes after the second question's
+	// status: the SDK fails a cancel that overlaps the message's end.
+	again, next := rig.ask(t, approval(task, call, true))
+	if again.ID != task.ID || next == call {
+		t.Fatalf("task %s waits on %s, want a second question of task %s", again.ID, next, task.ID)
+	}
+	if got, ok := deadline(); !ok || !got.After(first) {
+		t.Errorf("the second question's deadline is %v (parked %t), want one after the first's, %v", got, ok, first)
 	}
 	close(rig.release)
 	if _, err := rig.h.OnCancelTask(as("a-token"), &a2a.TaskIDParams{ID: task.ID}); err != nil {
