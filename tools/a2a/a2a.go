@@ -1060,8 +1060,9 @@ type outcome struct {
 	// streamed is the artifact text so far, grown chunk by chunk so
 	// progress updates do not re-join every artifact; a replaced
 	// artifact marks it for a rebuild.
-	streamed strings.Builder
-	rebuild  bool
+	streamed    strings.Builder
+	streamedIDs map[a2a.ArtifactID]bool
+	rebuild     bool
 	// recordErr is a failure to write the Callee record after the task
 	// answered.
 	recordErr error
@@ -1132,11 +1133,16 @@ func (o *outcome) artifact(e *a2a.TaskArtifactUpdateEvent) {
 	// and a later append must not write into its backing array.
 	cp := *e.Artifact
 	cp.Parts = append(a2a.ContentParts(nil), e.Artifact.Parts...)
-	for _, a := range o.artifacts {
+	for i, a := range o.artifacts {
 		if a.ID == e.Artifact.ID {
 			if e.Append {
 				a.Parts = append(a.Parts, cp.Parts...)
-				o.streamed.WriteString(partsText(cp.Parts))
+				if i == len(o.artifacts)-1 {
+					o.stream(a.ID, partsText(cp.Parts))
+				} else {
+					// Text for an earlier message goes before the later ones.
+					o.rebuild = true
+				}
 			} else {
 				*a = cp
 				o.rebuild = true
@@ -1145,16 +1151,38 @@ func (o *outcome) artifact(e *a2a.TaskArtifactUpdateEvent) {
 		}
 	}
 	o.artifacts = append(o.artifacts, &cp)
-	o.streamed.WriteString(partsText(cp.Parts))
+	o.stream(cp.ID, partsText(cp.Parts))
+}
+
+// stream adds text of the artifact id to the streamed progress text:
+// separate assistant messages, which are separate artifacts, are kept
+// apart by a blank line, as a local child agent's messages are
+// (tools/agent), and the chunks of one artifact are joined as they are.
+func (o *outcome) stream(id a2a.ArtifactID, text string) {
+	if text == "" {
+		return
+	}
+	if !o.streamedIDs[id] {
+		if o.streamed.Len() > 0 {
+			o.streamed.WriteString("\n\n")
+		}
+		if o.streamedIDs == nil {
+			o.streamedIDs = map[a2a.ArtifactID]bool{}
+		}
+		o.streamedIDs[id] = true
+	}
+	o.streamed.WriteString(text)
 }
 
 // progress returns the artifact text streamed so far, for updates
-// during a task.
+// during a task: the text of each artifact, a blank line between one
+// and the next.
 func (o *outcome) progress() string {
 	if o.rebuild {
 		o.streamed.Reset()
+		o.streamedIDs = nil
 		for _, a := range o.artifacts {
-			o.streamed.WriteString(partsText(a.Parts))
+			o.stream(a.ID, partsText(a.Parts))
 		}
 		o.rebuild = false
 	}

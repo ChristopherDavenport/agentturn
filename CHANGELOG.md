@@ -39,6 +39,13 @@ versions may break the API.
   now words only a refusal of the asked call. An approval is released
   as before.
 
+- Fixed (tools/a2a): the progress updates of a streaming call join the
+  text of separate assistant messages, separate artifacts, with a blank
+  line, as tools/agent does for a local child: they read `nowdone` for
+  `now` and `done`. The chunks of one message are joined as they were.
+  The call's result is unchanged: `artifactText` and the answer text
+  built from the artifacts still join messages with nothing between.
+
 ## v0.0.52 - 2026-12-11
 
 - Changed (tools/agent): a child that stops without a final answer, at
