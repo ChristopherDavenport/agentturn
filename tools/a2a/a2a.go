@@ -1190,7 +1190,8 @@ func (o *outcome) progress() string {
 }
 
 // text returns the agent's answer: the final message, else the status
-// message, else the artifacts.
+// message, else the artifacts, a blank line between one and the next
+// (see artifactText).
 func (o *outcome) text() string {
 	if o.message != nil {
 		if s := partsText(o.message.Parts); s != "" {
@@ -1202,18 +1203,25 @@ func (o *outcome) text() string {
 			return s
 		}
 	}
-	var b strings.Builder
-	for _, a := range o.artifacts {
-		b.WriteString(partsText(a.Parts))
-	}
-	return b.String()
+	return o.artifactText()
 }
 
-// artifactText is the text of the task's artifacts, joined.
+// artifactText is the text of the task's artifacts: each artifact is one
+// assistant message of the agent, so a blank line separates one that has
+// text from the next, as a local child agent's messages are separated
+// (tools/agent) and as progress reads; the chunks of one artifact are
+// joined as they are.
 func (o *outcome) artifactText() string {
 	var b strings.Builder
 	for _, a := range o.artifacts {
-		b.WriteString(partsText(a.Parts))
+		s := partsText(a.Parts)
+		if s == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(s)
 	}
 	return b.String()
 }

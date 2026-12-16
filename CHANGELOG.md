@@ -53,13 +53,18 @@ versions may break the API.
   the one rule, without a new draft number; the `ToolDecision.Held`
   and `DeclineText` docs, `ChainBeforeToolCall` and the session
   `DeclineTextMember` say where a hold's decline text is read.
-
-- Fixed (tools/a2a): the progress updates of a streaming call join the
-  text of separate assistant messages, separate artifacts, with a blank
-  line, as tools/agent does for a local child: they read `nowdone` for
-  `now` and `done`. The chunks of one message are joined as they were.
-  The call's result is unchanged: `artifactText` and the answer text
-  built from the artifacts still join messages with nothing between.
+- Fixed (tools/a2a): the text built from a task's artifacts joins
+  separate assistant messages, separate artifacts, with a blank line, as
+  tools/agent does for a local child, not with nothing: a final or
+  so-far answer read `nowdone` for `now` and `done`. The progress updates
+  of a streaming call, the call's result when the answer is the
+  artifacts (no final message and no status text), the question an
+  input-required task asks, the text of a failure, the refusal a
+  rejected task carries, the output a held task's hand-off returns and
+  `Answer` all read the joined text; an artifact with no text adds no
+  gap, and the chunks of one artifact are joined as they were. The
+  final message and the status message still come first, and a
+  `NoAnswerError`'s partial text is the server's own.
 
 ## v0.0.52 - 2026-12-11
 
