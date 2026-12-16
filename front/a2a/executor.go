@@ -62,9 +62,10 @@ type Executor struct {
 	quarantines map[string]*agentturn.QuarantineSet
 	// parks holds, by task, the agents of tasks that stopped for their
 	// caller's answer with background work running, and parkedFor is
-	// [WithParkedFor].
+	// [WithParkedFor]; maxParked is [WithMaxParked].
 	parks     map[a2a.TaskID]*parked
 	parkedFor time.Duration
+	maxParked int
 }
 
 // ErrConversationBusy is the cause of the error a message gets when its
@@ -740,6 +741,8 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 					cancelCause: cancelRun, detach: detach, quarantined: quarantined, caller: offered,
 					ended: make(chan struct{})}
 			}
+			// A new question, so a new bound.
+			pk.deadline = time.Time{}
 			kept, handedOff, closing = pk, true, false
 		} else {
 			closing = false
@@ -833,8 +836,9 @@ type claimed struct {
 // however often it is called, and with park leaves that agent parked
 // under the task in the same step, so a message that answers it finds
 // it from the moment the conversation is free. It reports false, and
-// keeps hold of the conversation, when park cannot be kept because its
-// context has ended: the caller ends it and then calls free(nil).
+// keeps hold of the conversation, when park cannot be kept, because its
+// context has ended or as many agents as may be are parked already: the
+// caller ends it and then calls free(nil).
 func (c *claimed) free(park *parked) bool {
 	c.e.mu.Lock()
 	defer c.e.mu.Unlock()
@@ -842,7 +846,7 @@ func (c *claimed) free(park *parked) bool {
 		return true
 	}
 	if park != nil {
-		if park.ctx.Err() != nil {
+		if park.ctx.Err() != nil || park.deadline.IsZero() && c.e.parkFull() {
 			return false
 		}
 		if c.e.parks == nil {

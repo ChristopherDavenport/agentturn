@@ -1225,3 +1225,121 @@ func TestALateResultOnItsWayParksTheAgent(t *testing.T) {
 	}
 	rig.noParks(t)
 }
+
+// TestAMessageThatDoesNotAnswerKeepsTheParksDeadline: the bound runs from
+// the question, whatever messages that answer nothing come meanwhile.
+func TestAMessageThatDoesNotAnswerKeepsTheParksDeadline(t *testing.T) {
+	rig := asksForARefund(t, WithParkedFor(time.Hour))
+	task, call := rig.ask(t, userMessage("refund me"))
+	deadline := func() time.Time {
+		rig.exec.mu.Lock()
+		defer rig.exec.mu.Unlock()
+		p := rig.exec.parks[task.ID]
+		if p == nil {
+			t.Fatal("no agent is parked")
+		}
+		return p.deadline
+	}
+	first := deadline()
+	time.Sleep(10 * time.Millisecond)
+	wrong := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.TextPart{Text: "never mind"})
+	if _, err := rig.h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: wrong}); err != nil {
+		t.Fatal(err)
+	}
+	if got := deadline(); !got.Equal(first) {
+		t.Errorf("after a message that answered nothing the deadline moved by %v", got.Sub(first))
+	}
+	close(rig.release)
+	rig.send(t, approval(task, call, true))
+	rig.final(t, task.ID)
+	rig.noParks(t)
+}
+
+// TestANewQuestionStartsANewBound: an agent asked again after an answered
+// run is parked with a whole bound.
+func TestANewQuestionStartsANewBound(t *testing.T) {
+	rig := newParkRig(t, []string{"work", "issue_refund", "issue_credit"})
+	task, call := rig.ask(t, userMessage("refund me"))
+	deadline := func() (time.Time, bool) {
+		rig.exec.mu.Lock()
+		defer rig.exec.mu.Unlock()
+		if p := rig.exec.parks[task.ID]; p != nil {
+			return p.deadline, true
+		}
+		return time.Time{}, false
+	}
+	first, _ := deadline()
+	time.Sleep(10 * time.Millisecond)
+	rig.send(t, approval(task, call, true))
+	rig.requests(t, 3)
+	for limit := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if got, ok := deadline(); ok && got.After(first) {
+			break
+		}
+		if time.Now().After(limit) {
+			t.Fatal("the second question did not start a new bound")
+		}
+	}
+	close(rig.release)
+	if _, err := rig.h.OnCancelTask(as("a-token"), &a2a.TaskIDParams{ID: task.ID}); err != nil {
+		t.Fatal(err)
+	}
+	rig.noParks(t)
+}
+
+// TestOnlySoManyAgentsAreParked: past WithMaxParked a task that stops for
+// its caller keeps no agent, and its work ends with the question; under
+// no limit every one is kept.
+func TestOnlySoManyAgentsAreParked(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		max  int
+		want int
+	}{
+		{name: "one", max: 1, want: 1},
+		{name: "the default", max: 0, want: 2},
+		{name: "no limit", max: -1, want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			var mu sync.Mutex
+			var stops []chan struct{}
+			work := agenttool.NewFunc("work", "works in the background", nil, func(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
+				stopped := make(chan struct{})
+				mu.Lock()
+				stops = append(stops, stopped)
+				mu.Unlock()
+				return backgroundWork(release, stopped).Execute(ctx, call)
+			})
+			rig := asksForARefund(t, WithMaxParked(tc.max))
+			rig.exec.cfg.Tools[0] = work
+			first, _ := rig.ask(t, userMessage("refund me"))
+			second, _ := rig.ask(t, userMessage("refund me too"))
+			rig.exec.mu.Lock()
+			parks, busy := len(rig.exec.parks), len(rig.exec.busy)
+			rig.exec.mu.Unlock()
+			if parks != tc.want || busy != 0 {
+				t.Errorf("%d agents parked and %d conversations held, want %d and 0", parks, busy, tc.want)
+			}
+			mu.Lock()
+			stopped := stops[1]
+			mu.Unlock()
+			select {
+			case <-stopped:
+				if tc.want == 2 {
+					t.Error("the second task's work ended with its question")
+				}
+			case <-time.After(100 * time.Millisecond):
+				if tc.want == 1 {
+					t.Error("the second task's work was left running with no agent parked")
+				}
+			}
+			for _, id := range []a2a.TaskID{first.ID, second.ID} {
+				if _, err := rig.h.OnCancelTask(as("a-token"), &a2a.TaskIDParams{ID: id}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rig.noParks(t)
+		})
+	}
+}

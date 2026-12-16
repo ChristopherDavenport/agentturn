@@ -16,6 +16,26 @@ import (
 // it is not given one.
 const DefaultParkedFor = time.Hour
 
+// DefaultMaxParked is how many agents [WithMaxParked] keeps parked when
+// it is not given a number.
+const DefaultMaxParked = 64
+
+// WithMaxParked sets how many agents may be parked at once ([WithParkedFor]):
+// with that many parked, the next task that stops for its caller's answer
+// parks none, and its agent's tasks end with the question, as they do with
+// parking off. An agent already parked whose message did not answer it
+// stays parked. n of 0 is [DefaultMaxParked]; an n under 0 sets no limit.
+func WithMaxParked(n int) Option { return func(e *Executor) { e.maxParked = n } }
+
+// parkFull reports whether no further agent may be parked. e.mu is held.
+func (e *Executor) parkFull() bool {
+	limit := e.maxParked
+	if limit == 0 {
+		limit = DefaultMaxParked
+	}
+	return limit > 0 && len(e.parks) >= limit
+}
+
 // WithParkedFor sets how long a task that stopped for its caller's answer
 // keeps its agent and the background work that agent's calls handed back
 // (agenttool RFC 0002), waiting for the answer: after d the work is ended
@@ -69,6 +89,10 @@ type parked struct {
 	once    sync.Once
 	// ended is closed when end has finished.
 	ended chan struct{}
+	// deadline is when the bound passes, set when the agent is parked for
+	// a question and kept over the messages that do not answer it; zero
+	// for one not parked for its question yet.
+	deadline time.Time
 }
 
 // lease is one claim of a conversation: done is closed when it is let go
@@ -98,12 +122,15 @@ func (e *Executor) letGo(contextID string) {
 	}
 }
 
-// watch starts the bound and the watch on the context's end, each of
-// which ends the park when it still holds it.
+// watch starts the bound, or what is left of it, and the watch on the
+// context's end, each of which ends the park when it still holds it.
 func (p *parked) watch() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.timer = time.AfterFunc(p.e.parkBound(), p.expire)
+	if p.deadline.IsZero() {
+		p.deadline = time.Now().Add(p.e.parkBound())
+	}
+	p.timer = time.AfterFunc(time.Until(p.deadline), p.expire)
 	p.stopCtx = context.AfterFunc(p.ctx, p.expire)
 }
 
