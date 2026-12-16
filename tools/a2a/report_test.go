@@ -3,10 +3,12 @@ package a2a
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/agentturn"
@@ -545,4 +547,104 @@ func TestReportBoundaries(t *testing.T) {
 	bare.absorb(artifact("m1", "x", false))
 	bare.absorb(heldStatus("h1"))
 	(&callState{remote: &remote{name: "w"}, handed: true}).reportHeld(context.Background(), &bare)
+}
+
+// TestALongReportIsCutAtTheLimitAndTheDefaultFrameCutsItAgain: a report
+// over ReportTextBytes is cut at a character with a line saying so, and
+// agentturn's default frame of the event, which shows only
+// EventPayloadBytes of the compact JSON, cuts it again at a character and
+// says it did, so the model reads the start of the answer and that more
+// exists.
+func TestALongReportIsCutAtTheLimitAndTheDefaultFrameCutsItAgain(t *testing.T) {
+	const task = a2a.TaskID("t1")
+	info := a2a.TaskInfo{TaskID: task, ContextID: "ctx"}
+	held := a2a.NewMessageForTask(a2a.MessageRoleAgent, info, a2a.TextPart{Text: "held"})
+	held.ID = "h1"
+	held.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+	// Three-byte characters, so a cut a byte early or late splits one.
+	long := strings.Repeat("é€", ReportTextBytes)
+	short := strings.Repeat("x", 100)
+	for _, tc := range []struct {
+		name    string
+		text    string
+		wantCut bool
+	}{
+		{"under the limit", short, false},
+		{"over the limit", long, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &fakeSink{}
+			ctx := agenttool.ContextWithEvents(context.Background(), sink)
+			c := &callState{remote: &remote{name: "w", agent: "W"}, handed: true}
+			var out outcome
+			ev := a2a.NewArtifactEvent(info, a2a.TextPart{Text: tc.text})
+			ev.Artifact.ID = "m1"
+			out.absorb(ev)
+			out.absorb(a2a.NewStatusUpdateEvent(info, a2a.TaskStateWorking, held))
+			c.reportHeld(ctx, &out)
+			evs := sink.events()
+			if len(evs) != 1 {
+				t.Fatalf("events = %d, want 1", len(evs))
+			}
+			var data map[string]string
+			if err := json.Unmarshal(evs[0].Data, &data); err != nil {
+				t.Fatal(err)
+			}
+			text := data["text"]
+			if !utf8.ValidString(text) {
+				t.Fatalf("the report's text is not valid UTF-8")
+			}
+			if !tc.wantCut {
+				if text != tc.text {
+					t.Fatalf("report text = %d bytes, want it whole", len(text))
+				}
+				return
+			}
+			body, note, ok := strings.Cut(text, "\n[cut: ")
+			if !ok || !strings.HasSuffix(note, "bytes; the task's final result holds the whole answer]") {
+				t.Fatalf("the report carries no cut line: ...%q", text[len(text)-80:])
+			}
+			if len(body) > ReportTextBytes || len(body) < ReportTextBytes-3 || !strings.HasPrefix(long, body) {
+				t.Errorf("the report's text is %d bytes, want the first %d bytes of the answer, cut at a character", len(body), ReportTextBytes)
+			}
+			if !strings.HasPrefix(note, fmt.Sprintf("%d of %d bytes", len(body), len(long))) {
+				t.Errorf("cut line %q, want %d of %d bytes", note, len(body), len(long))
+			}
+
+			// The default frame shows the start of it and says it cut.
+			item, err := agentturn.EventItem(agentturn.DeliveredEvent{Event: agenttool.EventOccurrence{ID: evs[0].ID, Name: evs[0].Name, Data: evs[0].Data}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := json.Marshal(item)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var msg struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			}
+			if err := json.Unmarshal(raw, &msg); err != nil || len(msg.Content) != 1 {
+				t.Fatalf("framed item %s: %v", raw, err)
+			}
+			framed := msg.Content[0].Text
+			if !utf8.ValidString(framed) {
+				t.Fatal("the framed event is not valid UTF-8")
+			}
+			payload, rest, ok := strings.Cut(strings.SplitN(framed, "<<<event-data\n", 2)[1], "\n[cut: ")
+			if !ok || !strings.HasSuffix(framed, "bytes]\nevent-data>>>") {
+				t.Fatalf("the default frame says nothing of its cut: ...%q", framed[len(framed)-120:])
+			}
+			if len(payload) > agentturn.EventPayloadBytes || len(payload) < agentturn.EventPayloadBytes-3 {
+				t.Errorf("the frame shows %d bytes of the payload, want %d at a character", len(payload), agentturn.EventPayloadBytes)
+			}
+			if !strings.HasPrefix(payload, `{"agent":"W","task":"t1","text":"é€é€`) {
+				t.Errorf("the frame starts %q, want the report's start", payload[:60])
+			}
+			if !strings.HasPrefix(rest, fmt.Sprintf("%d of ", len(payload))) {
+				t.Errorf("frame cut line %q, want it to say %d bytes were shown", rest, len(payload))
+			}
+		})
+	}
 }

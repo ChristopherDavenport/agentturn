@@ -14,7 +14,7 @@ versions may break the API.
   (a resumed task's, the first it reads), the assistant text that arrived
   since the previous report or the hand-off, with the agent's name and
   the A2A task ID, the id the task's ID and a counter, the text cut at
-  `ReportTextBytes`. Text between two held statuses that is empty emits
+  `ReportTextBytes` (16 KiB). Text between two held statuses that is empty emits
   nothing; a failed emit never fails the follow; the call's result is as
   before. A poll reports what its snapshots hold, so answers between two
   reads are one report.

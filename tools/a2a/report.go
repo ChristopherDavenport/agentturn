@@ -29,10 +29,19 @@ import (
 // "agent" (the remote agent's name), "task" (the A2A task's ID) and
 // "text" (the answer), cut at ReportTextBytes with a line saying so; the
 // call's final result holds the whole text of every answer.
+//
+// A report is a sub-agent's working answer, so the cut is generous. The
+// agent's default frame for an event, agentturn.EventItem, shows only
+// agentturn.EventPayloadBytes of the event's compact JSON and says where
+// it cut, so what the model reads there is the start of a long report; a
+// host that frames events itself (agentturn.Config.FrameEvent) can show
+// it whole.
 const ReportEvent = "agent.report"
 
-// ReportTextBytes is the most text of one report an event carries.
-const ReportTextBytes = 3000
+// ReportTextBytes is the most text of one report an event carries, cut at
+// a character with a line saying so; 16 KiB, which agentturn's default
+// event frame shows only the start of (EventPayloadBytes).
+const ReportTextBytes = 16 << 10
 
 // noteHeld applies a held status's message ID: the status is a new one,
 // the end of a report, when its ID is not the last one seen.
