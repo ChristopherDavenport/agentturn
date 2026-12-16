@@ -13,6 +13,8 @@ import (
 	fronta2a "github.com/ChristopherDavenport/agentturn/front/a2a"
 	"github.com/ChristopherDavenport/openresponses"
 	"github.com/a2aproject/a2a-go/a2a"
+	"github.com/a2aproject/a2a-go/a2asrv"
+	"github.com/a2aproject/a2a-go/a2asrv/eventqueue"
 )
 
 // relays calls its tool with a user message's text, answers a call's
@@ -245,10 +247,77 @@ func TestAHandedBackTaskIsFoundAgain(t *testing.T) {
 	if st, _ := again.State(ctx); st.Status != agenttool.TaskCompleted || st.Result == nil || st.Result.Output.Text != "late: the answer is 42" {
 		t.Errorf("the task found again ended %+v, want completed with the remote agent's last answer", st)
 	}
+	// A process that comes back after the task has ended reads its answer too.
+	ended, err := agenttool.ResumeTaskOf(ctx, remote, agenttool.Background{ID: task.ID()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ended.Done():
+	case <-ctx.Done():
+		t.Fatal("the task found ended never ended")
+	}
+	if st, _ := ended.State(ctx); st.Status != agenttool.TaskCompleted || st.Result == nil || st.Result.Output.Text != "late: the answer is 42" {
+		t.Errorf("the task found ended is %+v, want completed with the remote agent's last answer", st)
+	}
 	if _, err := agenttool.ResumeTaskOf(ctx, remote, agenttool.Background{ID: string(a2a.NewTaskID())}); !errors.Is(err, agenttool.ErrTaskLost) {
 		t.Errorf("a task the remote agent does not have: err %v, want it lost", err)
 	}
 	if err := a.WaitForTasks(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// artifactOnly is an agent that answers in an artifact and completes its
+// task with no status message.
+type artifactOnly struct{}
+
+func (artifactOnly) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q eventqueue.Queue) error {
+	if err := q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, nil)); err != nil {
+		return err
+	}
+	if err := q.Write(ctx, a2a.NewArtifactEvent(reqCtx, a2a.TextPart{Text: "the answer is 42"})); err != nil {
+		return err
+	}
+	ev := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateCompleted, nil)
+	ev.Final = true
+	return q.Write(ctx, ev)
+}
+
+func (artifactOnly) Cancel(context.Context, *a2asrv.RequestContext, eventqueue.Queue) error {
+	return nil
+}
+
+// TestATaskFoundEndedGivesItsArtifacts: a task that had ended before it
+// was found again gives the answer it holds in its artifacts alone, and
+// reports nothing: what it held was never told to this process.
+func TestATaskFoundEndedGivesItsArtifacts(t *testing.T) {
+	client, card := serve(t, artifactOnly{}, nil)
+	remote := New(client, card)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	res, err := remote.Execute(ctx, agenttool.Call{ID: "c", Args: json.RawMessage(`{"input":"go"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, ok := res.Details.(TaskInfo)
+	if !ok || info.TaskID == "" {
+		t.Fatalf("details = %+v, want the task", res.Details)
+	}
+	sink := &fakeSink{}
+	again, err := agenttool.ResumeTaskOf(agenttool.ContextWithEvents(ctx, sink), remote, agenttool.Background{ID: string(info.TaskID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-again.Done():
+	case <-ctx.Done():
+		t.Fatal("the task found ended never ended")
+	}
+	if st, _ := again.State(ctx); st.Status != agenttool.TaskCompleted || st.Result == nil || st.Result.Output.Text != "the answer is 42" {
+		t.Errorf("the task found ended is %+v, want completed with the artifact's text", st)
+	}
+	if got := sink.events(); len(got) != 0 {
+		t.Errorf("events %+v, want none", got)
 	}
 }

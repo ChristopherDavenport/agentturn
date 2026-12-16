@@ -191,9 +191,11 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 		var out outcome
 		var err error
 		final := out.absorb(first)
-		// What the task held when it was found again is not a report.
-		out.markReported()
 		if !final {
+			// What a task still under way held when it was found again is
+			// not a report. What one that had ended held was never told
+			// to this process, so its result is the whole of it.
+			out.markReported()
 			err = r.poll(pctx, &out, c)
 		}
 		switch {
