@@ -5,6 +5,14 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed (front/a2a): under `WithDeliverWhileBusy` an answer sent the
+  moment its task asks, as a caller answering by a rule sends it, is
+  served. It was refused with "a working task takes text and files only"
+  when it arrived before the execution that asked had returned, and the
+  approval or call output in it was lost.
+
 ## v0.0.54 - 2026-12-16
 
 - Fixed (tools/a2a): a task found again after a restart that had ended

@@ -249,6 +249,17 @@ func (e *Executor) deliver(ctx context.Context, msg *a2a.Message) (bool, error) 
 	if err != nil {
 		return false, err
 	}
+	// A task stops taking steers before its question is written, and is
+	// forgotten only once Execute has returned. A caller that answers in
+	// between, as one with a rule does, answers a task that waits, so its
+	// message is judged as no steer: the A2A server serves it once the
+	// execution has ended.
+	rt.mu.Lock()
+	open := rt.open
+	rt.mu.Unlock()
+	if !open {
+		return false, nil
+	}
 	for i, part := range msg.Parts {
 		if _, ok := part.(a2a.DataPart); ok {
 			return false, a2a.NewError(fmt.Errorf("%w: parts[%d] is a data part; a message to a working task carries text and files, and answers to its calls wait until it asks", a2a.ErrInvalidParams, i), "a working task takes text and files only")

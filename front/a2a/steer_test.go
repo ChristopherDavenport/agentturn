@@ -14,6 +14,7 @@ import (
 	"github.com/ChristopherDavenport/openresponses"
 	"github.com/a2aproject/a2a-go/a2a"
 	"github.com/a2aproject/a2a-go/a2asrv"
+	"github.com/a2aproject/a2a-go/a2asrv/eventqueue"
 )
 
 // worksOnce calls work until an output is in, then answers with the
@@ -328,6 +329,50 @@ func TestASteerWaitsForTheAnswerToPendingCalls(t *testing.T) {
 	requests := model.seen()
 	if last := requests[len(requests)-1]; len(last) != 2 || last[1] != "also check the cache" {
 		t.Errorf("requests = %q, want the steer after the answered call", requests)
+	}
+}
+
+// atWrite is a queue that keeps nothing and tells on of each event, from
+// inside the executor's write of it.
+type atWrite struct {
+	eventqueue.Queue
+	on func(a2a.Event)
+}
+
+func (q atWrite) Write(_ context.Context, ev a2a.Event) error {
+	q.on(ev)
+	return nil
+}
+
+// TestAnAnswerAtOnceIsNoSteer pins a caller that answers as soon as it
+// reads the question, before the execution that asked it has returned:
+// the answer, a data part, is not refused as a steer of a working task
+// is, but left to the A2A server, which serves it once the execution has
+// ended. While the task works the same message is refused.
+func TestAnAnswerAtOnceIsNoSteer(t *testing.T) {
+	exec := New(agentturn.Config{Model: callsThenDone{"remote"}}, WithDeliverWhileBusy(), WithCallerTools(remoteTool))
+	asking := &a2a.Task{ID: "t1", ContextID: "c1"}
+	answer := a2a.NewMessageForTask(a2a.MessageRoleUser, asking, a2a.DataPart{Data: map[string]any{"type": "function_call_output", "call_id": "any", "output": "found"}})
+	type reply struct {
+		taken bool
+		err   error
+	}
+	replies := map[a2a.TaskState][]reply{}
+	q := atWrite{on: func(ev a2a.Event) {
+		if status, ok := ev.(*a2a.TaskStatusUpdateEvent); ok {
+			taken, err := exec.deliver(context.Background(), answer)
+			replies[status.Status.State] = append(replies[status.Status.State], reply{taken, err})
+		}
+	}}
+	if err := exec.Execute(context.Background(), &a2asrv.RequestContext{Message: userMessage("go"), TaskID: "t1", ContextID: "c1"}, q); err != nil {
+		t.Fatal(err)
+	}
+	working, asked := replies[a2a.TaskStateWorking], replies[a2a.TaskStateInputRequired]
+	if len(working) == 0 || working[0].taken || !errors.Is(working[0].err, a2a.ErrInvalidParams) {
+		t.Errorf("an answer to the working task = %+v, want it refused", working)
+	}
+	if len(asked) != 1 || asked[0].taken || asked[0].err != nil {
+		t.Errorf("an answer as the question is written = %+v, want it left to the A2A server", asked)
 	}
 }
 
