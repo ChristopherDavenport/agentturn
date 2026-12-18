@@ -1679,3 +1679,31 @@ func TestAQuarantineReachesTheFold(t *testing.T) {
 		})
 	}
 }
+
+// TestTheSummaryIsSentTheFrameOfAnEventNotTheEventItem: an item of an
+// event the agent delivered is a type no adapter knows, so the fold's
+// request holds its frame in its place.
+func TestTheSummaryIsSentTheFrameOfAnEventNotTheEventItem(t *testing.T) {
+	s := &summarizer{reply: "They talked about things."}
+	tr := NewLocal(s, WithBudget(5), WithKeepLast(1), WithEstimator(count), WithModel("small"))
+	tail := items(6)
+	tail = append(tail, agenttool.EventItem(agenttool.EventOccurrence{ID: "e1", Name: "file.changed", Data: json.RawMessage(`{"path":"a.go"}`)}), agenttool.EventGapItem(agenttool.EventGap{Dropped: 2}))
+	if _, err := tr.Transform(context.Background(), append(tail, openresponses.UserText("latest"))); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.reqs) != 1 {
+		t.Fatalf("summary calls = %d", len(s.reqs))
+	}
+	var frames int
+	for _, item := range s.reqs[0].Input {
+		if strings.Contains(item.ItemType(), ":") {
+			t.Errorf("the summary request holds a %s item", item.ItemType())
+		}
+		if m, ok := item.(*openresponses.Message); ok && (strings.Contains(m.Text(), "[Event from") || strings.Contains(m.Text(), "earlier event(s)")) {
+			frames++
+		}
+	}
+	if frames != 2 {
+		t.Errorf("frames in the summary request = %d, want the event's and the gap's", frames)
+	}
+}

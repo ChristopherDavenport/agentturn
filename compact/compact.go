@@ -1024,7 +1024,9 @@ func (t *Transform) Transform(ctx context.Context, items agentturn.Transcript) (
 
 	// The model call runs unlocked so concurrent callers do not
 	// serialise on the network.
-	f, err := t.fold(ctx, input, args)
+	// An event the agent delivered is an item no adapter knows: what its
+	// model is sent is the frame the loop offers for it.
+	f, err := t.fold(ctx, agentturn.FrameEvents(ctx, input), args)
 	if err != nil {
 		failed := Fold{Split: split, TokensBefore: tokens, Usage: f.usage, ResponseID: f.responseID, OutputTypes: f.outputTypes, Attempts: f.attempts, Request: f.request, Forced: forced, Requested: requested, Instructions: instructions, Budget: args.budget, Model: f.model, Err: err}
 		if unfolded(err) {

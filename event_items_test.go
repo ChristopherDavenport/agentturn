@@ -1,0 +1,295 @@
+package agentturn
+
+import (
+	"context"
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ChristopherDavenport/agenttool"
+	"github.com/ChristopherDavenport/openresponses"
+)
+
+// eventRig is an agent with an event producer of its own: a call's
+// inbox that starts no run, so its events wait for the run the test
+// starts, and a model that is an adapter running Present.
+type eventRig struct {
+	a     *Agent
+	model *taskModel
+	sink  agenttool.EventSink
+}
+
+func newEventRig(t *testing.T, cfg Config) *eventRig {
+	t.Helper()
+	model := &taskModel{present: true}
+	cfg.Model, cfg.Events = model, true
+	if cfg.ToolRecorder == nil {
+		cfg.ToolRecorder = noRecord
+	}
+	a := New(cfg)
+	p := a.openProducer(toolOrigin("remote", "c1", ""), "", nil, nil)
+	return &eventRig{a: a, model: model, sink: p.sink()}
+}
+
+func (g *eventRig) prompt(t *testing.T, text string) *RunEnd {
+	t.Helper()
+	end, err := g.a.Prompt(context.Background(), openresponses.UserText(text))
+	if err != nil || end.Reason != ReasonDone {
+		t.Fatalf("prompt %q: %v, %+v", text, err, end)
+	}
+	return end
+}
+
+// offersOf is the offers the last request makes, by the position and the
+// text of the message offered.
+func offersOf(t *testing.T, req openresponses.Request) map[int]string {
+	t.Helper()
+	offers, err := openresponses.RequestOffers(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[int]string{}
+	for _, o := range offers {
+		if m, ok := o.Items[0].(*openresponses.Message); ok {
+			out[o.Of[0]] = m.Text()
+		}
+	}
+	return out
+}
+
+func lastRequest(m *taskModel) openresponses.Request {
+	reqs := m.requestsFull()
+	return reqs[len(reqs)-1]
+}
+
+func TestAnEventIsDeliveredWholeAndFramedAsAnOffer(t *testing.T) {
+	g := newEventRig(t, Config{})
+	big := `{"blob":"` + strings.Repeat("x", 3*EventPayloadBytes) + `"}`
+	ev := occurrence("e1")
+	ev.Data = json.RawMessage(big)
+	if err := g.sink.Emit(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	end := g.prompt(t, "hello")
+	var item openresponses.Item
+	for _, it := range end.Items {
+		if bare, _ := Unhide(it); isEventItem(bare) {
+			item = bare
+		}
+	}
+	occ, ok := agenttool.EventOf(item)
+	if !ok || string(occ.Data) != big {
+		t.Fatalf("the delivered event = %+v, want the whole payload (%d bytes)", occ, len(big))
+	}
+	req := lastRequest(g.model)
+	at := slices.IndexFunc(req.Input, isEventItem)
+	offers := offersOf(t, req)
+	text, ok := offers[at]
+	if !ok || !strings.Contains(text, `[Event from tool "remote", call c1`) || !strings.Contains(text, "[cut: "+"4096 of ") {
+		t.Fatalf("offers = %v for the event at %d, want the cut frame", offers, at)
+	}
+	if len(text) > 2*EventPayloadBytes {
+		t.Errorf("the frame is %d bytes, want the payload cut", len(text))
+	}
+	// The same bytes on the next request, with the event earlier in it.
+	g.prompt(t, "again")
+	next := offersOf(t, lastRequest(g.model))
+	if next[at] != text {
+		t.Errorf("the next request offers %q, want the same bytes", next[at])
+	}
+}
+
+func TestAHostsFrameForAnEventIsTheOffer(t *testing.T) {
+	var seen []DeliveredEvent
+	g := newEventRig(t, Config{FrameEvent: func(de DeliveredEvent) (openresponses.Item, error) {
+		seen = append(seen, de)
+		return WithProvenance(openresponses.UserText("custom "+de.Event.ID), Provenance{Trust: lateTrust(nil)})
+	}})
+	if err := g.sink.Emit(context.Background(), occurrence("e1")); err != nil {
+		t.Fatal(err)
+	}
+	g.prompt(t, "hello")
+	req := lastRequest(g.model)
+	at := slices.IndexFunc(req.Input, isEventItem)
+	if got := offersOf(t, req)[at]; got != "custom e1" {
+		t.Errorf("offer = %q, want the hook's item", got)
+	}
+	if len(seen) == 0 || seen[0].Origin.Tool != "remote" || seen[0].Origin.CallID != "c1" || seen[0].Event.ID != "e1" || seen[0].Note != "" {
+		t.Errorf("the hook was given %+v, want the event with its origin and no note", seen)
+	}
+}
+
+func TestAGapIsItsOwnItemWithItsOwnOffer(t *testing.T) {
+	t.Run("alone", func(t *testing.T) {
+		g := newEventRig(t, Config{})
+		if err := g.sink.Gap(context.Background(), ""); err != nil {
+			t.Fatal(err)
+		}
+		g.prompt(t, "hello")
+		req := lastRequest(g.model)
+		at := slices.IndexFunc(req.Input, isEventItem)
+		if at < 0 || req.Input[at].ItemType() != agenttool.EventGapItemType {
+			t.Fatalf("input = %v, want a gap item", req.Input)
+		}
+		gap, _ := agenttool.EventGapOf(req.Input[at])
+		if !gap.Lost || gap.Dropped != 0 {
+			t.Errorf("gap = %+v", gap)
+		}
+		if got := offersOf(t, req)[at]; !strings.Contains(got, `tool "remote", call c1`) || !strings.Contains(got, "may have been lost") {
+			t.Errorf("offer = %q, want the note", got)
+		}
+	})
+	t.Run("before the event it was told with", func(t *testing.T) {
+		g := newEventRig(t, Config{})
+		for i := range EventBound + 2 {
+			if err := g.sink.Emit(context.Background(), occurrence("e"+string(rune('a'+i)))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		g.prompt(t, "hello")
+		if err := g.sink.Emit(context.Background(), occurrence("ez")); err != nil {
+			t.Fatal(err)
+		}
+		g.prompt(t, "again")
+		req := lastRequest(g.model)
+		offers := offersOf(t, req)
+		gapAt := slices.IndexFunc(req.Input, func(it openresponses.Item) bool { return it.ItemType() == agenttool.EventGapItemType })
+		if gapAt < 0 || req.Input[gapAt+1].ItemType() != agenttool.EventItemType {
+			t.Fatalf("input types = %v, want the gap just before ez", typesOf(req.Input))
+		}
+		if gap, _ := agenttool.EventGapOf(req.Input[gapAt]); gap.Dropped != 2 {
+			t.Errorf("gap = %+v, want 2 dropped", gap)
+		}
+		if !strings.Contains(offers[gapAt], "[2 earlier event(s)") || !strings.Contains(offers[gapAt+1], "id ez") {
+			t.Errorf("offers = %q", offers)
+		}
+	})
+}
+
+// TestAnEventItemIsNeverSentWithoutItsOffer: wherever the request is
+// built, revised or built again, each event and gap item in its input
+// has an offer at its place.
+func TestAnEventItemIsNeverSentWithoutItsOffer(t *testing.T) {
+	t.Run("a retry's revision", func(t *testing.T) {
+		model := &flakyOnce{taskModel: &taskModel{present: true}}
+		a := New(Config{Model: model, Events: true, ToolRecorder: noRecord,
+			Retry: Retry{MaxAttempts: 2, Backoff: func(int, error) time.Duration { return 0 },
+				Revise: func(_ int, req *openresponses.Request, _ error) *openresponses.Request {
+					data, _ := json.Marshal(*req)
+					var cp openresponses.Request
+					if err := json.Unmarshal(data, &cp); err != nil {
+						t.Fatal(err)
+					}
+					cp.Input = cp.Input[1:]
+					return &cp
+				}}})
+		p := a.openProducer(toolOrigin("remote", "c1", ""), "", nil, nil)
+		_ = p.sink().Gap(context.Background(), "")
+		_ = p.sink().Emit(context.Background(), occurrence("e1"))
+		if _, err := a.Prompt(context.Background(), openresponses.UserText("hello")); err != nil {
+			t.Fatal(err)
+		}
+		model.mu.Lock()
+		model.armed = true
+		model.mu.Unlock()
+		if _, err := a.Prompt(context.Background(), openresponses.UserText("again")); err != nil {
+			t.Fatal(err)
+		}
+		req := lastRequest(model.taskModel)
+		offers := offersOf(t, req)
+		for i, it := range req.Input {
+			if isEventItem(it) && offers[i] == "" {
+				t.Errorf("item %d (%s) of the revised request has no offer; offers %q", i, it.ItemType(), offers)
+			}
+		}
+		if len(offers) != 2 {
+			t.Errorf("offers = %q, want the gap's and the event's", offers)
+		}
+	})
+	t.Run("a quarantined event is not sent", func(t *testing.T) {
+		g := newEventRig(t, Config{})
+		_ = g.sink.Emit(context.Background(), occurrence("e1"))
+		end := g.prompt(t, "hello")
+		for _, it := range end.Items {
+			if bare, _ := Unhide(it); isEventItem(bare) {
+				_ = g.a.Quarantine(bare)
+			}
+		}
+		g.prompt(t, "again")
+		req := lastRequest(g.model)
+		if slices.ContainsFunc(req.Input, isEventItem) || len(offersOf(t, req)) != 0 {
+			t.Errorf("the request holds %v with offers %q, want the event left out", typesOf(req.Input), offersOf(t, req))
+		}
+	})
+	t.Run("a transform that rebuilds the transcript", func(t *testing.T) {
+		// A copy of the event, as a transform may make, is framed from
+		// where the agent knows its event came from.
+		copyEvents := func(_ context.Context, tr Transcript) (Transcript, error) {
+			out := slices.Clone(tr)
+			for i, it := range out {
+				if occ, ok := agenttool.EventOf(it); ok {
+					out[i] = agenttool.EventItem(occ)
+				}
+			}
+			return out, nil
+		}
+		g := newEventRig(t, Config{Transform: copyEvents})
+		_ = g.sink.Emit(context.Background(), occurrence("e1"))
+		g.prompt(t, "hello")
+		req := lastRequest(g.model)
+		at := slices.IndexFunc(req.Input, isEventItem)
+		if got := offersOf(t, req)[at]; !strings.Contains(got, `tool "remote", call c1`) {
+			t.Errorf("offer for the copy = %q, want its origin", got)
+		}
+	})
+}
+
+// TestTheAdapterReportsAPresentationForAnEvent: an adapter that sends
+// the offer reports it, at the event's position, on the response the
+// observer reads.
+func TestTheAdapterReportsAPresentationForAnEvent(t *testing.T) {
+	g := newEventRig(t, Config{})
+	var ends []*openresponses.Response
+	g.a.Subscribe(func(_ context.Context, ev Event) error {
+		if e, ok := ev.(*ResponseEnd); ok {
+			ends = append(ends, e.Response)
+		}
+		return nil
+	})
+	_ = g.sink.Emit(context.Background(), occurrence("e1"))
+	g.prompt(t, "hello")
+	req := lastRequest(g.model)
+	at := slices.IndexFunc(req.Input, isEventItem)
+	var got []openresponses.Presentation
+	for _, r := range ends {
+		ps, err := openresponses.ResponsePresentations(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, ps...)
+	}
+	if len(got) != 1 || !slices.Equal(got[0].Of, []int{at}) || got[0].By != "taskmodel" {
+		t.Fatalf("presentations = %+v, want one at %d", got, at)
+	}
+	if m := got[0].Items[0].(*openresponses.Message); m.Text() != offersOf(t, req)[at] {
+		t.Errorf("presented %q, offered %q", m.Text(), offersOf(t, req)[at])
+	}
+}
+
+func TestTheDefaultFilterKeepsEventItems(t *testing.T) {
+	tr := Transcript{agenttool.EventItem(occurrence("e1")), agenttool.EventGapItem(agenttool.EventGap{Dropped: 1}), &openresponses.UnknownItem{Type: "agentturn:note", Raw: json.RawMessage(`{"type":"agentturn:note"}`)}}
+	if got := DefaultFilter(tr); len(got) != 2 {
+		t.Errorf("filter kept %v, want the event and the gap, not the note", typesOf(openresponses.Items(got)))
+	}
+}
+
+// typesOf lists the item types of items.
+func typesOf(items openresponses.Items) []string {
+	var out []string
+	for _, it := range items {
+		out = append(out, it.ItemType())
+	}
+	return out
+}

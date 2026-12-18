@@ -610,7 +610,7 @@ func lateFrame(t *testing.T, l late) *openresponses.Message {
 	a := New(Config{Tasks: true})
 	r := &runner{cfg: a.cfg, tasks: a.taskState(), transcript: Transcript{&openresponses.FunctionCall{CallID: l.CallID, Name: l.Tool}}}
 	r.tasks.keep(l.LateResult)
-	offers := r.lateOffers(openresponses.Items{out}, nil)
+	offers := r.frameOffers(openresponses.Items{out}, nil)
 	if len(offers) != 1 || offers[0].Of[0] != 0 {
 		t.Fatalf("offers = %+v for a %s late output, want one at 0", offers, mark.Status)
 	}
@@ -1255,7 +1255,7 @@ func TestTaskLateOfferDoesNotDependOnWhatTheAgentKept(t *testing.T) {
 			call := &openresponses.FunctionCall{CallID: "c1", Name: "slow"}
 			offer := func(ts *agentTasks) string {
 				r := &runner{cfg: Config{}, tasks: ts, transcript: Transcript{call}}
-				offers := r.lateOffers(openresponses.Items{call, out}, nil)
+				offers := r.frameOffers(openresponses.Items{call, out}, nil)
 				if len(offers) != 1 {
 					t.Fatalf("offers = %+v", offers)
 				}

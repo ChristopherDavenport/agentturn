@@ -836,7 +836,9 @@ func DefaultFilter(t Transcript) Transcript {
 // VisibleFilter returns a filter like [DefaultFilter] that keeps the
 // listed extension item types.
 func VisibleFilter(visible ...string) func(Transcript) Transcript {
-	keep := make(map[string]bool, len(visible))
+	// The items of events the agent delivers are the model's context: an
+	// adapter is offered what it sends in their place.
+	keep := map[string]bool{agenttool.EventItemType: true, agenttool.EventGapItemType: true}
 	for _, v := range visible {
 		keep[v] = true
 	}

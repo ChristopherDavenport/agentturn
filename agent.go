@@ -160,13 +160,15 @@ type Agent struct {
 	// inbox is the agent's event producers and watched sources
 	// (agenttool RFC 0002, Part II), made on first use and guarded by
 	// mu.
-	inbox      *eventHub
-	transcript Transcript
-	subs       []subscription
-	nextSub    int
-	steer      []queuedItem
-	followUp   []queuedItem
-	running    bool
+	inbox *eventHub
+	// eventOrigins is where the event items of the transcript came from.
+	eventOrigins itemOrigins
+	transcript   Transcript
+	subs         []subscription
+	nextSub      int
+	steer        []queuedItem
+	followUp     []queuedItem
+	running      bool
 	// runEnded is set once the run's end has been delivered, so a
 	// quarantine made between it and the run's return is reported
 	// ([QuarantineAdded]) rather than carried by no event.
@@ -1372,6 +1374,7 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 			reasoning:      a.reasoning.merged(reasoningFromContext(ctx)),
 			persons:        a.persons.merged(personsFromContext(ctx)),
 			quarantine:     inheritQuarantine(ctx, a.quarantine),
+			eventOrigins:   &a.eventOrigins,
 			runID:          runID,
 			resuming:       resuming,
 			notes:          held,
