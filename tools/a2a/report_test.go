@@ -20,8 +20,8 @@ import (
 
 // jobsModel is a served agent's model: on "go" it calls "work" once for
 // each job it names, and answers "first: started" to the outputs; each
-// late result it is told of is answered "late: " and the result's last
-// line, the lines of the results it takes in one run joined by " + ".
+// late output it is told of is answered "late: " and the output's last
+// line, the lines of the outputs it takes in one run joined by " + ".
 type jobsModel []string
 
 func (m jobsModel) CreateStream(_ context.Context, req openresponses.Request, sink openresponses.EventSink) error {
@@ -41,20 +41,19 @@ func (m jobsModel) CreateStream(_ context.Context, req openresponses.Request, si
 	}
 	switch it := req.Input[len(req.Input)-1].(type) {
 	case *openresponses.FunctionCallOutput:
-		return say("first: started")
-	case *openresponses.Message:
-		if strings.Contains(it.Text(), "late result") {
+		if _, late := openresponses.ItemLate(it); late {
 			var lines []string
 			for i := len(req.Input) - 1; i >= 0; i-- {
-				msg, ok := req.Input[i].(*openresponses.Message)
-				if !ok || !strings.Contains(msg.Text(), "late result") {
+				out, ok := req.Input[i].(*openresponses.FunctionCallOutput)
+				if _, late := openresponses.ItemLate(req.Input[i]); !ok || !late {
 					break
 				}
-				text := msg.Text()
-				lines = append([]string{text[strings.LastIndex(text, "\n")+1:]}, lines...)
+				lines = append([]string{out.Output.Text[strings.LastIndex(out.Output.Text, "\n")+1:]}, lines...)
 			}
 			return say("late: " + strings.Join(lines, " + "))
 		}
+		return say("first: started")
+	case *openresponses.Message:
 		for _, job := range m {
 			w, err := em.FunctionCall("", "work")
 			if err != nil {

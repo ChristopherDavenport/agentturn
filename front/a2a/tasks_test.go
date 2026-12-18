@@ -57,6 +57,20 @@ func working(t *testing.T, h a2asrv.RequestHandler, id a2a.TaskID, model *worksO
 	return task
 }
 
+// lateTexts are the outputs of the late outputs of t, in order.
+func lateTexts(t agentturn.Transcript) []string {
+	var out []string
+	for _, item := range t {
+		bare, _ := agentturn.Unhide(item)
+		if o, ok := bare.(*openresponses.FunctionCallOutput); ok {
+			if _, late := openresponses.ItemLate(o); late {
+				out = append(out, o.Output.Text)
+			}
+		}
+	}
+	return out
+}
+
 func userTexts(t agentturn.Transcript) []string {
 	var out []string
 	for _, item := range t {
@@ -120,9 +134,9 @@ func TestATaskStaysWorkingWhileItsAgentsTasksRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	users := userTexts(stored)
-	if len(users) != 2 || !strings.Contains(users[1], "the answer is 42") {
-		t.Errorf("the stored conversation's user messages = %q, want the prompt and the late result", users)
+	users, late := userTexts(stored), lateTexts(stored)
+	if len(users) != 1 || len(late) != 1 || !strings.Contains(late[0], "the answer is 42") {
+		t.Errorf("the stored conversation's user messages = %q and late outputs = %q, want the prompt and the late result", users, late)
 	}
 	if got := len(model.seen()); got != 3 {
 		t.Errorf("the model answered %d requests, want 3", got)
@@ -323,8 +337,8 @@ func TestACancelMidRunQueuesNoLateResult(t *testing.T) {
 }
 
 // threeJobs is a model that, on the user's "go", calls "work" for each
-// job it names, answers the outputs "started", and each late result it is
-// told of "late: " with the result's last line, the lines of the results
+// job it names, answers the outputs "started", and each late output it is
+// told of "late: " with the output's last line, the lines of the outputs
 // it takes in one run joined by " + ".
 type threeJobs []string
 
@@ -345,20 +359,19 @@ func (m threeJobs) CreateStream(_ context.Context, req openresponses.Request, si
 	}
 	switch it := req.Input[len(req.Input)-1].(type) {
 	case *openresponses.FunctionCallOutput:
-		return say("started")
-	case *openresponses.Message:
-		if strings.Contains(it.Text(), "late result") {
+		if _, late := openresponses.ItemLate(it); late {
 			var lines []string
 			for i := len(req.Input) - 1; i >= 0; i-- {
-				msg, ok := req.Input[i].(*openresponses.Message)
-				if !ok || !strings.Contains(msg.Text(), "late result") {
+				out, ok := req.Input[i].(*openresponses.FunctionCallOutput)
+				if _, late := openresponses.ItemLate(req.Input[i]); !ok || !late {
 					break
 				}
-				text := msg.Text()
-				lines = append([]string{text[strings.LastIndex(text, "\n")+1:]}, lines...)
+				lines = append([]string{out.Output.Text[strings.LastIndex(out.Output.Text, "\n")+1:]}, lines...)
 			}
 			return say("late: " + strings.Join(lines, " + "))
 		}
+		return say("started")
+	case *openresponses.Message:
 		for _, job := range m {
 			w, err := em.FunctionCall("", "work")
 			if err != nil {

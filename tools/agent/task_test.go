@@ -172,9 +172,17 @@ func TestDetachAsTask(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("the child's answer never reached the parent")
 		}
-		msg, ok := in.Item.(*openresponses.Message)
-		if !ok || in.Trigger.Ref != out.CallID || !strings.Contains(msg.Text(), out.CallID) || !strings.Contains(msg.Text(), "completed") {
-			t.Errorf("late result %+v does not name the call %s as completed", in, out.CallID)
+		// The delivered item is the call's late output: the child's answer
+		// as it returned it, marked late and completed, for the call.
+		got, ok := in.Item.(*openresponses.FunctionCallOutput)
+		if !ok || in.Trigger.Ref != out.CallID || got.CallID != out.CallID {
+			t.Fatalf("late result %+v is not a late output for the call %s", in, out.CallID)
+		}
+		if l, ok := openresponses.ItemLate(got); !ok || l.Status != openresponses.LateCompleted || l.Task == "" {
+			t.Errorf("late output marked %+v, want completed with its task", l)
+		}
+		if in, ok := openresponses.ItemInterim(out); !ok || in.Task == "" {
+			t.Errorf("the immediate output is not marked interim with the task: %+v", out)
 		}
 		if _, err := parent.CloseTasks(context.Background()); err != nil {
 			t.Fatal(err)
