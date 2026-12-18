@@ -66,10 +66,30 @@ type KeptTask struct {
 	CallID, Tool, TaskID string
 }
 
-// LateResult is a task's end as the agent delivers it: the end of the
-// task the call CallID, of the tool Tool, handed back. A
-// [Config.FrameLateResult] hook is given it with Item nil and returns
-// the item to deliver.
+// LateResult is a task's end: the end of the task the call CallID, of
+// the tool Tool, handed back. The agent delivers it as the call's late
+// output ([LateOutput]), a function_call_output with the task's result
+// as it is, marked late. What the model is sent in that output's place
+// when its provider takes no second output for a call is the frame, an
+// offer on the request: a [Config.FrameLateResult] hook is given the
+// LateResult, with Item nil, and returns the item to offer, and
+// [LateResultItem] is the default.
+//
+// Every request is built from the transcript, so the LateResult the
+// frame is given is built again from the late output the request holds,
+// as it stands in the request: a placeholder or a clip a hook, a
+// transform or the quarantine made of it is what the frame says. Its
+// CallID, State.ID (the task), State.Status and State.Message or
+// State.Result (the output) come from the item, its Tool from the
+// function_call with that call id, and its Trigger from the call, the
+// tool and the task. The status is one of completed, failed and
+// cancelled, whatever the task's handle reported. What the item cannot
+// hold, State.Err, State.Created, Updated, TTL and Questions, the rest
+// of State.Result beside its output, and Trust, the agent keeps in
+// memory while the process lives and leaves zero after a resume; Trust is
+// then the flow of the tool the call named, when the agent has it. The
+// default frame reads the item's text alone, so it is the same bytes
+// before and after a resume.
 //
 // Experimental: agenttool RFC 0002.
 type LateResult struct {
@@ -77,7 +97,9 @@ type LateResult struct {
 	// State is the task's terminal state: completed with its result,
 	// failed with its error, or cancelled with its reason as Message.
 	State agenttool.TaskState
-	// Item is the item delivered, once framed.
+	// Item is the late output delivered ([LateOutput] with the
+	// provenance the agent gives it), set when the agent reports the
+	// delivery. The frame is given it nil.
 	Item openresponses.Item
 	// Trigger is the call's callee trigger ([CalleeTrigger]) with the
 	// tool as its source and the task's status as the Extra member
@@ -114,6 +136,28 @@ type agentTasks struct {
 	// delivered it, or failed to: the Delivery for one Accept took, nil
 	// for one queued without starting a run. Tests read it.
 	delivered func(LateResult, *Delivery, error)
+	// kept is what a late output cannot say of its task, by call id, kept
+	// while the process lives for the LateResult a frame is given
+	// ([lateResultOf]). It never holds the output's content: what the
+	// model is sent is built from the item as the request holds it.
+	kept map[string]lateKept
+}
+
+// lateKept is what the agent remembers of a task's end that the late
+// output it delivered cannot hold: the error value, the times, the
+// questions, what the result carried beside its output, and the trust.
+// Never the output or the message, which are the item's: a request may
+// hold the item changed, a placeholder or a clip, and what the model is
+// sent is built from it as it stands.
+type lateKept struct {
+	id               string
+	err              error
+	created, updated time.Time
+	ttl              time.Duration
+	questions        map[string]agenttool.Elicitation
+	// result is the task's result with its output taken out.
+	result *agenttool.Result
+	trust  *Trust
 }
 
 // liveTask is a task the agent waits on, for the call that handed it
@@ -352,14 +396,12 @@ func (ts *agentTasks) end(lt *liveTask) {
 		// No run will take it (step 6).
 		return
 	}
-	trig := CalleeTrigger(lt.callID, lt.task.ID())
-	trig.Source = lt.tool
-	if trig.Extra == nil {
-		trig.Extra = map[string]any{}
-	}
-	trig.Extra["status"] = string(st.Status)
-	late := LateResult{CallID: lt.callID, Tool: lt.tool, State: st, Trigger: trig, Trust: lt.trust.clone()}
-	late.Item = ts.frame(late)
+	late := LateResult{CallID: lt.callID, Tool: lt.tool, State: st, Trigger: lateTrigger(lt.callID, lt.tool, st.ID, lateStatus(st)), Trust: lt.trust.clone()}
+	ts.keep(late)
+	trig := late.Trigger
+	// The item delivered is the true result, marked late; the frame the
+	// model reads is an offer made when a request carries it.
+	late.Item = lateItem(late)
 	ctx := ContextWithTrigger(ts.a.hostContext(), trig)
 	if quiet {
 		// Queued for the next run, starting none.
@@ -435,48 +477,157 @@ func (a *Agent) hostContext() context.Context {
 	return context.Background()
 }
 
-// frame is the item a late result is delivered as: the host's
-// [Config.FrameLateResult], or [LateResultItem]. Whatever the host
-// returns, the agent keeps the two rules of agenttool RFC 0002 Part III:
-// the item names its call, its source being the callee trigger when the
-// host set none, and it is no more trusted than the call's output, the
-// tool's flow labels merged into the trust the host set and untrusted
-// when it set none. A hook that fails, or returns nil, gets the default,
-// so a late result is never lost to it.
-func (ts *agentTasks) frame(late LateResult) openresponses.Item {
-	ts.a.mu.Lock()
-	hook := ts.a.cfg.FrameLateResult
-	ts.a.mu.Unlock()
-	if hook != nil {
-		if item, err := hook(late); err == nil && item != nil {
-			if item, err = floorProvenance(item, late); err == nil {
-				return item
-			}
-		}
+// lateTrigger is the trigger a late result is delivered under: the
+// call's callee trigger with the tool as its source and the task's
+// status as the Extra member "status".
+func lateTrigger(callID, tool, task, status string) Trigger {
+	trig := CalleeTrigger(callID, task)
+	trig.Source = tool
+	if trig.Extra == nil {
+		trig.Extra = map[string]any{}
 	}
-	item, err := LateResultItem(late)
+	trig.Extra["status"] = status
+	return trig
+}
+
+// keep remembers what the late output does not say of late's task.
+func (ts *agentTasks) keep(late LateResult) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.kept == nil {
+		ts.kept = map[string]lateKept{}
+	}
+	st := late.State
+	k := lateKept{id: st.ID, err: st.Err, created: st.Created, updated: st.Updated, ttl: st.TTL, questions: st.Questions, trust: late.Trust.clone()}
+	if st.Result != nil {
+		r := *st.Result
+		r.Output, r.Task = openresponses.FunctionCallOutputData{}, nil
+		k.result = &r
+	}
+	ts.kept[late.CallID] = k
+}
+
+// lateItem is the late output of late as the agent delivers it: the
+// true item, [LateOutput], with the source the callee trigger and no
+// more trust than the call's own output (agenttool RFC 0002, Part III):
+// untrusted, with every label the call's output carried.
+func lateItem(late LateResult) openresponses.Item {
+	item, err := WithProvenance(LateOutput(late), Provenance{Source: late.Trigger, Trust: lateTrust(late.Trust)})
 	if err != nil {
 		// Only a source WithProvenance refuses; the item is still
 		// marked untrusted.
-		item, _ = WithProvenance(lateResultMessage(late), Provenance{Trust: lateTrust(late.Trust)})
+		item, _ = WithProvenance(LateOutput(late), Provenance{Trust: lateTrust(late.Trust)})
 	}
 	return item
 }
 
-// floorProvenance raises item's provenance to what Part III requires of
-// a late result, keeping what the host set beyond it.
-func floorProvenance(item openresponses.Item, late LateResult) (openresponses.Item, error) {
-	p, _ := ProvenanceOf(item)
-	if p.Source.IsZero() {
-		p.Source = late.Trigger
+// lateStatus is the status a late output of a task in state st carries.
+func lateStatus(st agenttool.TaskState) string {
+	switch st.Status {
+	case agenttool.TaskCompleted:
+		return openresponses.LateCompleted
+	case agenttool.TaskCancelled:
+		return openresponses.LateCancelled
 	}
-	switch {
-	case p.Trust == nil:
-		p.Trust = lateTrust(late.Trust)
-	case late.Trust != nil:
-		p.Trust = &Trust{Reads: mergeLabels(p.Trust.Reads, late.Trust.Reads)}
+	return openresponses.LateFailed
+}
+
+// LateOutput is the call's late output: a function_call_output naming
+// late.CallID, whose output is what the task returned, as the task
+// returned it, text or parts, with no frame, marked late with the status
+// the task ended in and the task's id
+// ([openresponses.MarkLate]). A failed task's output is its error, a
+// cancelled task's the reason it was cancelled, and a completed task
+// with no result has an empty one. The agent delivers it, with the
+// callee trigger as its source, when a task ends, and it stays in the
+// transcript as it is: what a model whose provider takes no second output
+// for a call is sent in its place is the frame ([LateResultItem]), an
+// offer on the request.
+//
+// Experimental: agenttool RFC 0002.
+func LateOutput(late LateResult) *openresponses.FunctionCallOutput {
+	st := late.State
+	out := &openresponses.FunctionCallOutput{CallID: late.CallID}
+	switch st.Status {
+	case agenttool.TaskCompleted:
+		if st.Result != nil {
+			out.Output = st.Result.Output
+		}
+	case agenttool.TaskCancelled:
+		out.Output = openresponses.FunctionCallOutputData{Text: st.Message}
+	default:
+		body := st.Message
+		if st.Err != nil {
+			body = st.Err.Error()
+		}
+		out.Output = openresponses.FunctionCallOutputData{Text: body}
 	}
-	return WithProvenance(item, p)
+	return openresponses.MarkLate(out, lateStatus(st), st.ID)
+}
+
+// lateResultOf is the LateResult of the late output out, which the
+// request holds: its output, status and task come from the item as it
+// stands, a placeholder or a clip a hook or the quarantine made of it
+// included, the tool from the function_call that made the call, and
+// what the item cannot say, the error value, the times, the questions,
+// the rest of the result and the trust, from what the agent kept when the
+// task ended while the process lives. The frame is built from the item
+// alone, so it is the same bytes after a resume.
+func (ts *agentTasks) lateResultOf(out *openresponses.FunctionCallOutput, l openresponses.Late, tool string, flow agenttool.Tool) LateResult {
+	st := agenttool.TaskState{ID: l.Task}
+	switch l.Status {
+	case openresponses.LateCompleted:
+		st.Status = agenttool.TaskCompleted
+		if !emptyOutput(out.Output) {
+			st.Result = &agenttool.Result{Output: out.Output}
+		}
+	case openresponses.LateCancelled:
+		st.Status = agenttool.TaskCancelled
+		st.Message = out.Output.Text
+	default:
+		st.Status = agenttool.TaskFailed
+		st.Message = out.Output.Text
+	}
+	trust := flowTrust(flow)
+	if ts != nil {
+		ts.mu.Lock()
+		k, ok := ts.kept[out.CallID]
+		ts.mu.Unlock()
+		if ok && k.id == l.Task {
+			st.Err, st.Created, st.Updated, st.TTL, st.Questions = k.err, k.created, k.updated, k.ttl, k.questions
+			if k.result != nil && st.Status == agenttool.TaskCompleted {
+				r := *k.result
+				r.Output = out.Output
+				st.Result = &r
+			}
+			trust = k.trust.clone()
+		}
+	}
+	return LateResult{CallID: out.CallID, Tool: tool, State: st, Trigger: lateTrigger(out.CallID, tool, l.Task, string(st.Status)), Trust: trust}
+}
+
+// emptyOutput says an output holds nothing: no text and no parts.
+func emptyOutput(o openresponses.FunctionCallOutputData) bool {
+	return o.Text == "" && o.Parts == nil
+}
+
+// frameLate is the item offered in a late output's place: the host's
+// [Config.FrameLateResult], or [LateResultItem], without the marks they
+// carry, since an offer is a plain item. A hook that fails, or returns
+// nil, gets the default, so a late result is never lost to it.
+func frameLate(cfg Config, late LateResult) openresponses.Item {
+	if hook := cfg.FrameLateResult; hook != nil {
+		if item, err := hook(late); err == nil && item != nil {
+			base, _, _ := marks(item)
+			return base
+		}
+	}
+	item, err := LateResultItem(late)
+	if err != nil {
+		item = lateResultMessage(late)
+	}
+	base, _, _ := marks(item)
+	return base
 }
 
 // LateResultItem is the agent's default frame for a late result: a user
@@ -485,8 +636,13 @@ func floorProvenance(item openresponses.Item, late LateResult) (openresponses.It
 // or the cancellation. Its source is the callee trigger, and its trust
 // is untrusted, with every label the call's own output carried: a late
 // result is data the work produced, not the person's words, and no more
-// trusted for arriving later (agenttool RFC 0002, Part III). A
-// [Config.FrameLateResult] hook may wrap it.
+// trusted for arriving later (agenttool RFC 0002, Part III).
+//
+// It is what the model is sent in place of the late output ([LateOutput])
+// when its provider takes no second output for a call: the agent offers
+// it on each request that carries the late output, as the request's
+// offer for that item ([openresponses.WithOffers]), and the adapter
+// sends it. A [Config.FrameLateResult] hook may wrap it or replace it.
 //
 // Experimental: agenttool RFC 0002.
 func LateResultItem(late LateResult) (openresponses.Item, error) {
@@ -519,9 +675,12 @@ func mergeLabels(a, b []agenttool.Label) []agenttool.Label {
 func lateResultMessage(late LateResult) *openresponses.Message {
 	st := late.State
 	head := fmt.Sprintf("[The late result of your call %s (%s), task %s: %s.]", late.CallID, late.Tool, st.ID, st.Status)
+	if late.Tool == "" {
+		head = fmt.Sprintf("[The late result of your call %s, task %s: %s.]", late.CallID, st.ID, st.Status)
+	}
 	switch st.Status {
 	case agenttool.TaskCompleted:
-		if st.Result == nil {
+		if st.Result == nil || emptyOutput(st.Result.Output) {
 			return openresponses.UserText(head)
 		}
 		out := st.Result.Output
@@ -531,11 +690,10 @@ func lateResultMessage(late LateResult) *openresponses.Message {
 		}
 		return openresponses.UserText(head + "\n" + out.Text)
 	case agenttool.TaskFailed:
-		body := st.Message
-		if st.Err != nil {
-			body = st.Err.Error()
-		}
-		return openresponses.UserText(head + "\n" + body)
+		// The message is the output's text, as the item holds it: the
+		// error value is the host's to read, and may say what the
+		// request no longer does.
+		return openresponses.UserText(head + "\n" + st.Message)
 	case agenttool.TaskCancelled:
 		if st.Message != "" {
 			return openresponses.UserText(head + "\n" + fmt.Sprintf("The task was cancelled (%s) before it produced a result.", st.Message))

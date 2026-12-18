@@ -153,6 +153,9 @@ func TestSplitKeepsCallsWithOutputs(t *testing.T) {
 		return &openresponses.FunctionCall{CallID: id, Name: "f", Arguments: "{}"}
 	}
 	output := func(id string) openresponses.Item { return openresponses.NewFunctionCallOutput(id, "o") }
+	late := func(id string) openresponses.Item {
+		return openresponses.MarkLate(openresponses.NewFunctionCallOutput(id, "o"), openresponses.LateCompleted, "t")
+	}
 	ext := &openresponses.UnknownItem{Type: "x:ext", Raw: json.RawMessage(`{"type":"x:ext"}`)}
 	transcript := agentturn.Transcript{
 		openresponses.UserText("u"),
@@ -174,6 +177,8 @@ func TestSplitKeepsCallsWithOutputs(t *testing.T) {
 		{"an output deeper in the tail", agentturn.Transcript{openresponses.UserText("u"), call("c"), ext, ext, output("c"), openresponses.AssistantText("a")}, 3, 1},
 		{"parallel calls, the first one's output last", agentturn.Transcript{openresponses.UserText("u"), call("a"), call("b"), output("b"), ext, output("a")}, 3, 1},
 		{"a move brings in an output of an earlier call", agentturn.Transcript{openresponses.UserText("u"), call("a"), openresponses.AssistantText("a"), call("b"), output("a"), ext, output("b")}, 1, 1},
+		{"a late output of a call that has its own output stays behind", agentturn.Transcript{openresponses.UserText("u"), call("c"), output("c"), openresponses.AssistantText("a"), openresponses.UserText("u2"), late("c")}, 2, 4},
+		{"a late output that is the only output of its call pulls it in", agentturn.Transcript{openresponses.UserText("u"), call("c"), openresponses.AssistantText("a"), openresponses.UserText("u2"), late("c")}, 2, 1},
 		{"an output whose call is not in the transcript", agentturn.Transcript{openresponses.UserText("u"), ext, output("gone")}, 1, 2},
 	}
 	for _, tc := range cases {
@@ -1670,6 +1675,69 @@ func TestAQuarantineReachesTheFold(t *testing.T) {
 			}
 			if last := s.sent[len(s.sent)-1]; strings.Contains(last, injected) {
 				t.Errorf("the last summary request read the item: %s", last)
+			}
+		})
+	}
+}
+
+// TestTheSummaryIsSentTheFrameOfAnEventNotTheEventItem: an item of an
+// event the agent delivered is a type no adapter knows, so the fold's
+// request holds its frame in its place.
+func TestTheSummaryIsSentTheFrameOfAnEventNotTheEventItem(t *testing.T) {
+	s := &summarizer{reply: "They talked about things."}
+	tr := NewLocal(s, WithBudget(5), WithKeepLast(1), WithEstimator(count), WithModel("small"))
+	tail := items(6)
+	tail = append(tail, agenttool.EventItem(agenttool.EventOccurrence{ID: "e1", Name: "file.changed", Data: json.RawMessage(`{"path":"a.go"}`)}), agenttool.EventGapItem(agenttool.EventGap{Dropped: 2}))
+	if _, err := tr.Transform(context.Background(), append(tail, openresponses.UserText("latest"))); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.reqs) != 1 {
+		t.Fatalf("summary calls = %d", len(s.reqs))
+	}
+	var frames int
+	for _, item := range s.reqs[0].Input {
+		if strings.Contains(item.ItemType(), ":") {
+			t.Errorf("the summary request holds a %s item", item.ItemType())
+		}
+		if m, ok := item.(*openresponses.Message); ok && (strings.Contains(m.Text(), "[Event from") || strings.Contains(m.Text(), "earlier event(s)")) {
+			frames++
+		}
+	}
+	if frames != 2 {
+		t.Errorf("frames in the summary request = %d, want the event's and the gap's", frames)
+	}
+}
+
+// TestAHostsEventFrameIsTheFoldsWhenCalledOutsideTheLoop: a Transform the
+// host calls itself sends the event as the frame WithEventFrame gives, and
+// the default without it.
+func TestAHostsEventFrameIsTheFoldsWhenCalledOutsideTheLoop(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []Option
+		want string
+	}{
+		{"the default", nil, "[Event from"},
+		{"the host's", []Option{WithEventFrame(func(de agentturn.DeliveredEvent) (openresponses.Item, error) {
+			return openresponses.UserText("custom " + de.Event.ID), nil
+		})}, "custom e1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &summarizer{reply: "They talked about things."}
+			opts := append([]Option{WithBudget(5), WithKeepLast(1), WithEstimator(count), WithModel("small")}, tc.opts...)
+			tr := NewLocal(s, opts...)
+			tail := append(items(6), agenttool.EventItem(agenttool.EventOccurrence{ID: "e1", Name: "file.changed"}), openresponses.UserText("latest"))
+			if _, err := tr.Transform(context.Background(), tail); err != nil {
+				t.Fatal(err)
+			}
+			var found bool
+			for _, item := range s.reqs[0].Input {
+				if m, ok := item.(*openresponses.Message); ok && strings.Contains(m.Text(), tc.want) {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("the summary request holds no %q", tc.want)
 			}
 		})
 	}

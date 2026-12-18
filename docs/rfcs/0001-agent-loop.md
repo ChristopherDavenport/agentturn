@@ -1517,6 +1517,26 @@ An item MAY be queued with a trigger of its own, what brought it in,
 which rides on its `queued` event: the run's trigger names what started
 the run, and an input that joins it has a provenance of its own.
 
+An **event** an agent takes in, one a tool emitted or a watched source
+reported (agenttool RFC 0002, Part II), is a follow-up whose item is the
+occurrence itself, an item of type `agenttool:event`, delivered whole
+under a trigger of kind `tool-event` or `source-event` that names where
+it came from, and untrusted. Events dropped for want of room, or lost
+before a cursor, are an item of type `agenttool:event_gap` of their own,
+queued before the event they were told with, or alone, under the same
+producer's trigger. Neither is what the model reads: a request that
+carries one carries, for the adapter, an offer (`openresponses`,
+docs/extensions.md section 9) at the item's position, the **frame**, a
+user message the agent derives from the item and from where it knows the
+item came from. The frame is the same bytes on every request, and is
+where an event's payload is cut. The origin is not on the item: it is the
+trigger the item arrived under, which a session records as the entry's
+source and gives back to an agent it resumes, so that the frame is the
+same bytes after a restart where the source was recorded; an item with no
+recorded source is framed as one of an origin the agent no longer knows. A filter that keeps the context from the model MUST keep
+both item types, and a transform that sends items to a model of its own
+sends their frames.
+
 Accepting an item MUST NOT block on the delivery barrier, so steering
 from inside a subscriber is safe. Each accepted item is reported as a
 `queued` event, with which queue it went into and the run that was in
@@ -1979,7 +1999,19 @@ An agent stands in four places inside another system:
   detached does: its callee is the call's own, and a task it leaves is
   stopped. The final result
   reaches the parent through the agent's delivery, as a detached
-  child's does, under a trigger of kind `callee` whose ref is the
+  child's does, as the call's late output: a `function_call_output`
+  with the call's ID whose output is what the task returned, as it
+  returned it, unframed, marked with Open Responses's
+  `openresponses-experimental.late` (`status` completed, failed or
+  cancelled, and the `task`), while the call's own output in its turn
+  carries `openresponses-experimental.interim` with the task. What the
+  model reads in the late output's place, for a provider that takes one
+  output per call, is not in the transcript: the loop offers a frame
+  with each request that carries it, an offer
+  (`openresponses-experimental.offers`) at the item's position, derived
+  from the transcript each time and the same bytes on every request
+  while the process lives, and the adapter reports what it sent. The
+  delivery is made under a trigger of kind `callee` whose ref is the
   call's ID and whose `task` member names the callee's task, and a
   recorder writes the delivered item with agentsession RFC 0001's
   `from_link` naming the latest `peer` link of that call, to that task

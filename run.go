@@ -113,7 +113,8 @@ func failNow(err error) iter.Seq[Event] {
 }
 
 // CanContinue reports whether the model has something to answer: the
-// transcript ends with a user message or a function call output.
+// transcript ends with a user message, a function call output, or an
+// event or event gap item, which the model is sent as its frame.
 func CanContinue(t Transcript) bool {
 	if len(t) == 0 {
 		return false
@@ -123,8 +124,9 @@ func CanContinue(t Transcript) bool {
 		return v.Role != openresponses.RoleAssistant
 	case *openresponses.FunctionCallOutput:
 		return true
+	default:
+		return isEventItem(v)
 	}
-	return false
 }
 
 // unansweredCalls returns the function calls anywhere in the transcript
@@ -692,6 +694,9 @@ type runner struct {
 	// inputsDropped runs instead when the append failed: the cursors
 	// taken with the items are not saved. nil for the low-level loop.
 	inputsDropped func()
+	// eventOrigins is where the event items of the transcript came from,
+	// the agent's; the low-level loop makes its own on first use.
+	eventOrigins *itemOrigins
 	// resuming is set for a run Agent.Resume started, whose leading
 	// outputs answer pending calls rather than carry what the trigger
 	// sent.
@@ -1747,6 +1752,12 @@ func (r *runner) appendOne(item openresponses.Item, mode InputMode, trigger, end
 	if err := r.emit(&ItemStart{RunID: r.runID, Turn: r.turn, Item: item, Hidden: hidden, Copied: copied, Provenance: prov}); err != nil {
 		return err
 	}
+	if isEventItem(item) {
+		if r.eventOrigins == nil {
+			r.eventOrigins = &itemOrigins{}
+		}
+		r.eventOrigins.put(item, trigger)
+	}
 	r.transcript = append(r.transcript, item)
 	r.added = append(r.added, item)
 	r.arrived = append(r.arrived, TurnInput{Item: item, Mode: mode, Trigger: trigger, Provenance: prov.clone()})
@@ -1806,6 +1817,7 @@ func (r *runner) build(ctx context.Context, tools agenttool.Set, settings *openr
 		// The transform reads which items are the person's own
 		// messages, which no hook or tool does (#298).
 		tctx := context.WithValue(ContextWithRequest(ctx, weighed), personsKey{}, r.persons)
+		tctx = context.WithValue(tctx, eventFramerKey{}, func(it openresponses.Item) openresponses.Item { return r.frameOfEvent(it) })
 		input, err = r.cfg.Transform(tctx, input)
 		if err != nil {
 			return openresponses.Request{}, built{}, fmt.Errorf("agentturn: transform: %w", err)
@@ -1847,7 +1859,150 @@ func (r *runner) build(ctx context.Context, tools agenttool.Set, settings *openr
 			b.input = req.Input
 		}
 	}
-	return req, b, nil
+	// The input is final: the late outputs in it are offered with their
+	// frames, at the positions they hold in what is sent.
+	return r.presented(outer, r.offerLate(req, &b, tools)), b, nil
+}
+
+// presented runs the host's PresentRequest on req, the request about to
+// be sent, and returns it. The hook may not change the input: a
+// request whose input it changed is returned as it was given.
+func (r *runner) presented(ctx context.Context, req openresponses.Request) openresponses.Request {
+	if r.cfg.PresentRequest == nil {
+		return req
+	}
+	asked := req.Input
+	r.cfg.PresentRequest(r.attributed(ctx), &req)
+	if !sameSlice(req.Input, asked) {
+		req.Input = asked
+	}
+	return req
+}
+
+// offerLate returns req with, for every late output its input holds,
+// the offer of what to send in its place when the adapter's provider
+// takes no second output for a call: the frame ([Config.FrameLateResult]
+// or [LateResultItem]) of the [LateResult] the item and the transcript
+// give, at the item's position in req.Input
+// ([openresponses.WithOffers]). The offers are made from the transcript
+// each time a request is built and stored nowhere, and the frame is
+// built from the item alone, so the same item is offered the same bytes
+// on every request.
+//
+// The offers a hook set are the member as it stands when the request is
+// built, after BeforeModelCall, before the loop adds its own: the first
+// call for a built request takes them as the hook's, and the loop's are
+// the entries it puts before them. The loop never tells its own entries
+// from the hook's by comparing them. A request revised or built anew for
+// a retry or a fold is offered again from the hook's offers of its
+// build, each kept only if every position it names is in the new input
+// and the loop's fresh offers do not take it, or, when the revision
+// left the member in the form WithOffers wrote it, from the entries that
+// follow the loop's own; a revision that returned a decoded copy, or
+// cut the list, is read from the build's list. An entry whose positions
+// exceed the new input, or overlap a position the loop offers, is
+// dropped, and the loop's offers are made again.
+func (r *runner) offerLate(req openresponses.Request, b *built, tools agenttool.Set) openresponses.Request {
+	ours := r.frameOffers(req.Input, tools)
+	var hook []openresponses.Presentation
+	if !b.offerMade {
+		// The member as BeforeModelCall left it.
+		list, isList := req.Extra[openresponses.MemberOffers].([]openresponses.Presentation)
+		if !isList {
+			var err error
+			if list, err = openresponses.RequestOffers(req); err != nil {
+				// A member the loop cannot read is the hook's; the
+				// adapter refuses it as it would any malformed member.
+				return req
+			}
+		}
+		b.hook, b.offerMade = list, true
+		hook = list
+	} else {
+		hook = b.hook
+		if list, ok := req.Extra[openresponses.MemberOffers].([]openresponses.Presentation); ok && len(list) >= b.own {
+			hook = list[b.own:]
+		}
+		hook = slices.DeleteFunc(slices.Clone(hook), func(p openresponses.Presentation) bool {
+			return slices.ContainsFunc(p.Of, func(pos int) bool { return pos >= len(req.Input) })
+		})
+	}
+	merged := slices.Clone(ours)
+	for _, p := range hook {
+		if !slices.ContainsFunc(ours, func(o openresponses.Presentation) bool {
+			return slices.ContainsFunc(p.Of, func(pos int) bool { return slices.Contains(o.Of, pos) })
+		}) {
+			merged = append(merged, p)
+		}
+	}
+	b.own = len(ours)
+	if len(merged) == 0 && req.Extra[openresponses.MemberOffers] == nil {
+		return req
+	}
+	return openresponses.WithOffers(req, merged)
+}
+
+// frameOffers is the offer for each late output, event item and event
+// gap item in input, by position: what the model is sent in its place.
+func (r *runner) frameOffers(input openresponses.Items, tools agenttool.Set) []openresponses.Presentation {
+	var offers []openresponses.Presentation
+	for i, item := range input {
+		if isEventItem(item) {
+			offers = append(offers, openresponses.Presentation{Of: []int{i}, Items: openresponses.Items{r.frameOfEvent(item)}})
+			continue
+		}
+		out, ok := item.(*openresponses.FunctionCallOutput)
+		if !ok || out == nil {
+			continue
+		}
+		l, ok := openresponses.ItemLate(out)
+		if !ok {
+			continue
+		}
+		tool := r.callName(out.CallID, input)
+		late := r.tasks.lateResultOf(out, l, tool, toolNamed(tools, tool))
+		offers = append(offers, openresponses.Presentation{Of: []int{i}, Items: openresponses.Items{frameLate(r.cfg, late)}})
+	}
+	return offers
+}
+
+// frameOfEvent is the frame of an event item or an event gap item: what
+// the model reads in its place, built from the item and from where the
+// agent remembers it came from. An item that does not decode is framed
+// as an event of an unknown origin, never left without one.
+func (r *runner) frameOfEvent(item openresponses.Item) openresponses.Item {
+	origin, _ := r.eventOrigins.originOfItem(item)
+	if occ, ok := agenttool.EventOf(item); ok {
+		return frameEvent(r.cfg.FrameEvent, DeliveredEvent{Origin: origin, Event: occ, Trigger: origin.trigger(occ)})
+	}
+	gap, _ := agenttool.EventGapOf(item)
+	return frameEvent(r.cfg.FrameEvent, DeliveredEvent{Origin: origin, Note: gapNote(origin, gap), Trigger: origin.trigger(agenttool.EventOccurrence{})})
+}
+
+// callName is the name of the function call with call id callID, the
+// last one before its output in input, or else in the transcript.
+func (r *runner) callName(callID string, input openresponses.Items) string {
+	for _, items := range []openresponses.Items{input, openresponses.Items(r.transcript)} {
+		for i := len(items) - 1; i >= 0; i-- {
+			if c, ok := items[i].(*openresponses.FunctionCall); ok && c != nil && c.CallID == callID {
+				return c.Name
+			}
+		}
+	}
+	return ""
+}
+
+// toolNamed is the tool of tools called name, nil when it has none.
+func toolNamed(tools agenttool.Set, name string) agenttool.Tool {
+	if name == "" {
+		return nil
+	}
+	for _, t := range tools {
+		if t.Name() == name {
+			return t
+		}
+	}
+	return nil
 }
 
 // foldedAway reports whether an item of transcript the quarantine holds
@@ -1874,6 +2029,13 @@ func foldedAway(q *quarantine, transcript, sent Transcript) bool {
 type built struct {
 	filtered Transcript
 	input    openresponses.Items
+	// hook is the offers a hook set on the request when it was built, and
+	// own how many entries the loop put before them ([runner.offerLate]),
+	// so a request revised is offered again from them; offerMade says the
+	// request was offered once.
+	hook      []openresponses.Presentation
+	own       int
+	offerMade bool
 }
 
 // forModel returns req with its input rebuilt for model when req still
@@ -2030,6 +2192,10 @@ func (r *runner) modelTurn(ctx context.Context, tools agenttool.Set) (*openrespo
 				}
 				next = req
 				next.Input = input
+				// The input is the revision's own: the offers made for
+				// it are the loop's to make again.
+				next = r.presented(ctx, r.offerLate(next, &b, tools))
+				nb.hook, nb.own, nb.offerMade = b.hook, b.own, true
 			}
 			if !sameItems(next.Input, req.Input) {
 				if err := r.emit(&ModelRetry{RunID: r.runID, Turn: r.turn, Attempt: call, Err: err, Request: next, Quarantined: r.quarantined()}); err != nil {
@@ -2052,7 +2218,7 @@ func (r *runner) modelTurn(ctx context.Context, tools agenttool.Set) (*openrespo
 			}
 			// The model a request names is the model its input is built
 			// for: a move to another model rebuilds the loop's input.
-			req, revised = b.forModel(r, req, next), true
+			req, revised = r.presented(ctx, r.offerLate(b.forModel(r, req, next), &b, tools)), true
 		}
 		if err := r.emit(&ModelRetry{RunID: r.runID, Turn: r.turn, Attempt: call, Err: err, Delay: delay, Request: req, Quarantined: r.quarantined()}); err != nil {
 			return nil, err
@@ -2963,6 +3129,9 @@ type callState struct {
 	// 0002), kept apart from result so an after-call hook that replaces
 	// the immediate result does not orphan the work.
 	task agenttool.Task
+	// handed is set when the agent took the task: its late result will
+	// be delivered, so the call's output is marked interim.
+	handed bool
 	// inbox is the call's own event producer, kept open past the call
 	// because the call handed back a task of another owner: set on the
 	// call's goroutine by callTool, taken by [agentTasks.returned], which
@@ -3023,6 +3192,7 @@ func (r *runner) toolContext(ctx context.Context, tools agenttool.Set) context.C
 	// A tool reads the conversation as a request carries it: what the
 	// quarantine leaves out is not there (#281).
 	ctx = ContextWithTranscript(ctx, Transcript(r.quarantine.apply(append(openresponses.Items(nil), r.transcript...))))
+	ctx = context.WithValue(ctx, itemTriggersKey{}, r.eventOrigins)
 	ctx = r.attributed(ctx)
 	// [Ask] says a person's accept note through the run whose hook or
 	// tool asked.
@@ -3716,6 +3886,10 @@ func (r *runner) finish(p *callState) error {
 				rc = agenttool.ContextWithRecorder(rc, stampConsentFor(r.cfg.ToolRecorder, p.call.CallID, p.consent))
 			}
 			r.tasks.returned(rc, r.runID, p)
+			// A call that was cut has no output in the transcript to
+			// mark and is still pending, so it is not marked: its task
+			// goes on, as it always did, and its end is delivered.
+			p.handed = !p.cut
 		} else {
 			// A task this loop gave no consent for, a nested call's or
 			// one of a tool that ignored its context: nothing would
@@ -3723,7 +3897,7 @@ func (r *runner) finish(p *callState) error {
 			_ = p.task.Cancel(context.WithoutCancel(r.runCtx))
 		}
 	}
-	return r.emit(&ToolEnd{RunID: r.runID, Turn: p.turn, CallID: p.call.CallID, Name: p.call.Name, Result: p.result, Err: p.err, Blocked: p.blocked, Reason: p.reason, Parent: p.parent, Withdrawn: p.dispatchErr != nil, Cut: p.cut, Trust: p.trust.clone()})
+	return r.emit(&ToolEnd{RunID: r.runID, Turn: p.turn, CallID: p.call.CallID, Name: p.call.Name, Result: p.result, Err: p.err, Blocked: p.blocked, Reason: p.reason, Parent: p.parent, Withdrawn: p.dispatchErr != nil, Cut: p.cut, Trust: p.trust.clone(), Task: p.handedTask()})
 }
 
 // flowTrust is the trust the flow t states gives its output, nil when
@@ -3741,11 +3915,26 @@ func flowTrust(t agenttool.Tool) *Trust {
 	return &Trust{Reads: append([]agenttool.Label{}, flow.Reads...)}
 }
 
+// handedTask is the ID of the task the agent took for the call, empty
+// when it took none.
+func (p *callState) handedTask() string {
+	if p.handed && p.task != nil {
+		return p.task.ID()
+	}
+	return ""
+}
+
 // output is the call's output as the batch appends it, marked with the
 // trust its tool's flow gives it, which its item events carry and a
 // recorder writes on its entry.
 func (p *callState) output() openresponses.Item {
 	out := &openresponses.FunctionCallOutput{CallID: p.call.CallID, Output: p.result.Output}
+	if p.handed && p.task != nil {
+		// The call's work goes on as a task, and its end will be
+		// delivered as the call's late output: this one is the interim
+		// one (openresponses docs/extensions.md, section 9).
+		out = openresponses.MarkInterim(out, p.task.ID())
+	}
 	if p.trust == nil {
 		return out
 	}

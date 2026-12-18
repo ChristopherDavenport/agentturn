@@ -35,6 +35,10 @@ func (m *worksOnce) CreateStream(_ context.Context, req openresponses.Request, s
 			}
 		case *openresponses.FunctionCallOutput:
 			answered = true
+			// A late output is read as its text, as a late message was.
+			if _, late := openresponses.ItemLate(v); late {
+				users = append(users, v.Output.Text)
+			}
 		}
 	}
 	m.mu.Lock()

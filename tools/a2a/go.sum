@@ -1,7 +1,7 @@
-github.com/ChristopherDavenport/agenttool v0.0.36 h1:9WMHObb2AjcINstG/H8Z6YObb1AQ7l/xKLgPcs6eqRE=
-github.com/ChristopherDavenport/agenttool v0.0.36/go.mod h1:yDT8aE6vbb4UNONucpjfa0hiarMSaCr8eXa3baDg/jo=
-github.com/ChristopherDavenport/openresponses v0.0.23 h1:uJ1sjZBbZx725yu/mV0esCuCQeCl/m552+R/c132C1E=
-github.com/ChristopherDavenport/openresponses v0.0.23/go.mod h1:oZT6GCySXw3+vL5LzrJrRI5qagBumqvwDZdp6Kr++a8=
+github.com/ChristopherDavenport/agenttool v0.0.39 h1:T0DC3yS8Pc5sNluSlSWnAUDbl+a/dA9zCTxlsa3i7Qg=
+github.com/ChristopherDavenport/agenttool v0.0.39/go.mod h1:1WlPeLpFgYhIAOqOfEGucI5OiCsxv0EnFvRNgfr19oQ=
+github.com/ChristopherDavenport/openresponses v0.0.26 h1:x+hJTMoxVXCt10dJrNqzyufUsoTZcvGfks3sROhNlr4=
+github.com/ChristopherDavenport/openresponses v0.0.26/go.mod h1:oZT6GCySXw3+vL5LzrJrRI5qagBumqvwDZdp6Kr++a8=
 github.com/a2aproject/a2a-go v0.3.15 h1:h5YpCiPq3jxQ5rIns7oDjPag3ivP8u817AzdA4F+NiI=
 github.com/a2aproject/a2a-go v0.3.15/go.mod h1:I7Cm+a1oL+UT6zMoP+roaRE5vdfUa1iQGVN8aSOuZ0I=
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=

@@ -54,12 +54,13 @@ type Config struct {
 	// provider's slug such as anthropic.redacted_thinking included, for
 	// whichever model is configured: leaving out another provider's is
 	// the adapter's (openresponses docs/extensions.md section 1.6). The
-	// provider adapters do so. An openresponses.ClientAdapter forwards
-	// every item unless it was built with openresponses.WithProviderSlugs
-	// naming the providers its upstream accepts, so a host whose model
-	// is a provider's own Open Responses API, OpenAI's or a router's,
-	// builds it with WithProviderSlugs() and none, or a conversation
-	// that moves to it from Claude or Gemini is refused (#285).
+	// provider adapters do so, by the issuer each record is stamped
+	// with. An openresponses.ClientAdapter forwards every item unless it
+	// was built with openresponses.WithIssuer (and
+	// WithAcceptedIssuers), so a host whose model is a provider's own
+	// Open Responses API, OpenAI's or a router's, builds it with
+	// WithIssuer naming it, or a conversation that moves to it from
+	// Claude or Gemini is refused (#285).
 	Model Model
 	// ModelName is the model field of every request.
 	ModelName string
@@ -172,6 +173,20 @@ type Config struct {
 	// edits the request before one that inspects it.
 	BeforeModelCall func(context.Context, *openresponses.Request) error
 
+	// PresentRequest runs last on each request the loop builds, after
+	// BeforeModelCall, the quarantine and the loop's own offers for late
+	// outputs ([Config.FrameLateResult]), and again on a request the loop
+	// revises or builds anew for a retry or a fold, so the request it
+	// sees is the one the model call will send. It lets a session
+	// recorder hand back what the adapter sent in place of items on
+	// earlier requests ([openresponses.WithPresentations]), so an item
+	// presented once is sent the same way on every later request: it
+	// reads req.Input, whose positions the presentations name, and sets
+	// request members. It MUST NOT change Input, and cannot fail the
+	// call. agentturn/session's Recorder.PresentRequest is the one a host
+	// that records sets. Join more than one with [ChainPresentRequest].
+	PresentRequest func(context.Context, *openresponses.Request)
+
 	// OutputGuard runs on each assistant message as the stream completes
 	// it, after output_item.done and before the message is appended to
 	// the transcript and delivered as item_end, and may replace it with
@@ -221,8 +236,16 @@ type Config struct {
 	// on as a task. The call's output is that immediate result; the
 	// agent waits on the task, off the run, writes its ended record and
 	// delivers its end as the call's late result, an input naming the
-	// call ([LateResult]), as [Agent.Accept] delivers ([InputDeliver]):
-	// it joins the run in flight, or starts one when the agent is idle.
+	// call, as [Agent.Accept] delivers ([InputDeliver]): the call's late
+	// output ([LateOutput]), a function_call_output naming the call
+	// whose output is what the task returned, unframed, marked late
+	// ([openresponses.MarkLate]) with how the task ended. The call's own
+	// output, in its turn, is marked interim ([openresponses.MarkInterim])
+	// with the task. A late output joins the run in flight, or starts
+	// one when the agent is idle. What the model reads in the late
+	// output's place, for a provider that takes one output per call, is
+	// the frame ([FrameLateResult]), offered with each request that
+	// carries the item ([openresponses.WithOffers]).
 	// [Agent.Tasks] lists the tasks still running, [Agent.CloseTasks]
 	// ends them, and [Agent.ResumeTask] finds one again after a
 	// restart. A nested call is given no Tasks, since its result goes to
@@ -244,13 +267,25 @@ type Config struct {
 	//
 	// Experimental: agenttool RFC 0002, The harness's part, step 5.
 	KeepTasksOnAbort bool
-	// FrameLateResult, when set, makes the item a task's end is
-	// delivered as, from the [LateResult] with Item nil. [LateResultItem]
-	// is the default, which the hook may wrap. Whatever it returns, the
-	// agent keeps the RFC's floor: an item with no source gets the
-	// call's callee trigger, one with no trust is marked untrusted, and
-	// the call's own flow labels are merged into any trust it sets. An
-	// error or a nil item delivers the default.
+	// FrameLateResult, when set, makes the frame of a late output: the
+	// item offered to the adapter in the late output's place
+	// ([openresponses.WithOffers]), which an adapter whose provider takes
+	// no second output for a call sends instead of it, from the
+	// [LateResult] with Item nil. [LateResultItem] is the default, which
+	// the hook may wrap. The late output itself is delivered as it is
+	// ([LateOutput]), under the call's callee trigger, untrusted with the
+	// call's own flow labels, whatever the hook says (agenttool RFC
+	// 0002, Part III).
+	//
+	// The loop builds the frame each time it builds a request that
+	// carries the late output, from the transcript, so the hook is
+	// called again for it on every such request, and must return the same
+	// item for the same LateResult: a provider's cache of the prefix
+	// holds only if it does. The LateResult is made from the item and the
+	// transcript; its doc says which members the agent keeps in memory
+	// and leaves zero after a resume. Provenance and other marks on the
+	// returned item are dropped, since an offer is a plain item. An error
+	// or a nil item offers the default.
 	//
 	// Experimental: agenttool RFC 0002, Part III.
 	FrameLateResult func(LateResult) (openresponses.Item, error)
@@ -294,7 +329,11 @@ type Config struct {
 	// a tool). The agent stamps each event's origin, deduplicates by
 	// event ID and bounds what waits per producer ([EventBound]), and
 	// delivers each event as untrusted input under a trigger of kind
-	// [TriggerToolEvent], framed by [Config.FrameEvent]. An event never
+	// [TriggerToolEvent]: an item of type agenttool:event holding the
+	// occurrence whole, and, where events were dropped or lost, an
+	// agenttool:event_gap item before it. What the model is sent in their
+	// place is their frame, [Config.FrameEvent], offered with each
+	// request that carries them. An event never
 	// steers: it joins a run in flight as a follow-up, and with no run
 	// going it waits for the next run's first turn, or starts that run
 	// itself when the producer's consent is not empty ([Config.Consent]).
@@ -310,12 +349,34 @@ type Config struct {
 	//
 	// Experimental: agenttool RFC 0002.
 	Events bool
-	// FrameEvent, when set, makes the item an event, or a note that
-	// events were lost, is delivered as, from the [DeliveredEvent].
-	// [EventItem] is the default, which the hook may wrap. Whatever it
-	// returns, the agent keeps the RFC's floor: an item with no source
-	// gets the event's trigger, and one with no trust is marked
-	// untrusted. An error or a nil item delivers the default.
+	// EventDataBytes is the most bytes of an event's data the agent takes
+	// ([EventDataBytesDefault], 256 KiB, when zero; none when negative):
+	// an event with more is refused with an [*EventTooLargeError], which
+	// names the size and the bound, and nothing is queued or recorded for
+	// it, so the emitter learns and may send less. A watched source's
+	// event is refused the same, told to [Config.OnWatchError] and said to
+	// the model as a gap, since the source would send it again. It is the
+	// size the record holds; what the model reads is cut by the event's
+	// frame at [EventPayloadBytes], and the count of events by
+	// [EventBound].
+	//
+	// Experimental: agenttool RFC 0002, Part II.
+	EventDataBytes int
+	// FrameEvent, when set, makes the frame of an event, or of a note
+	// that events were lost: the item offered to the adapter in the place
+	// of the event item or the event gap item
+	// ([openresponses.WithOffers]), from the [DeliveredEvent]. The event
+	// is delivered whole as agenttool's event item, under the event's
+	// trigger and untrusted, whatever the hook says; the hook shapes
+	// what the model reads of it, and its payload cut. [EventItem] is the
+	// default frame, which the hook may wrap. The hook is called each time
+	// a request carrying the item is built, from the item and from where
+	// the agent knows it came from ([Agent.EventOrigin]; zero for an item
+	// whose source no record gave it), and must return the same
+	// item for the same event, or a provider's cache of the prefix does
+	// not hold. A note's DeliveredEvent has no Event and its text as Note.
+	// Marks on the returned item are dropped, since an offer is a plain
+	// item. An error or a nil item offers the default.
 	//
 	// Experimental: agenttool RFC 0002, Part II.
 	FrameEvent func(DeliveredEvent) (openresponses.Item, error)
@@ -364,7 +425,12 @@ type Config struct {
 	MaxTurns int
 
 	// Filter drops app-only items before each model call and returns
-	// the conversation the model sees. nil means [DefaultFilter].
+	// the conversation the model sees. nil means [DefaultFilter]. A
+	// filter of the host's own must keep the items of type
+	// agenttool:event and agenttool:event_gap, which [VisibleFilter] and
+	// [DefaultFilter] keep: one that drops them keeps every event from the
+	// model, which never reads one, and the session recorder writes them
+	// as app-only entries, outside the context the path builds.
 	Filter func(Transcript) Transcript
 	// Transform runs before each model call on the whole transcript and
 	// may return a shorter or otherwise edited one for that call only:
@@ -801,7 +867,9 @@ func DefaultFilter(t Transcript) Transcript {
 // VisibleFilter returns a filter like [DefaultFilter] that keeps the
 // listed extension item types.
 func VisibleFilter(visible ...string) func(Transcript) Transcript {
-	keep := make(map[string]bool, len(visible))
+	// The items of events the agent delivers are the model's context: an
+	// adapter is offered what it sends in their place.
+	keep := map[string]bool{agenttool.EventItemType: true, agenttool.EventGapItemType: true}
 	for _, v := range visible {
 		keep[v] = true
 	}

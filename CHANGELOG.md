@@ -5,6 +5,143 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Changed (breaking, experimental, agenttool RFC 0002): an event is
+  delivered whole as an item. A host that reads the delivered events, a
+  renderer, a recorder, a front, gets an item of type `agenttool:event`
+  (`agenttool.EventItem`, read back with `agenttool.EventOf`) where it
+  got a user message, the occurrence uncut, under the same trigger,
+  source and untrusted trust; a dropped count or a gap is its own
+  `agenttool:event_gap` item queued before the event it was glued to, or
+  alone. What the model reads is the frame, an offer
+  (`openresponses.WithOffers`) made when a request is built, from the
+  item and from where the agent knows it came from: the default is
+  `agentturn.EventItem` as before, minus the note, which is the gap's
+  frame, and the payload cut is the frame's alone. `Config.FrameEvent`
+  keeps its signature and now frames the offer; it is called whenever a
+  request carries the item and must be stable. `DefaultFilter` and
+  `VisibleFilter` keep both item types, `CanContinue` accepts a
+  transcript ending in one, `agentturn.FrameEvents` gives a transform
+  that sends items to a model of its own the frames (compact's fold does),
+  and `Agent.EventOrigin` says where an item came from. The origin is
+  not on the item: the agent keeps the trigger each item arrived under,
+  and a resumed agent is given them from the record by the session's
+  `AgentOptions` (new `agentturn.WithItemTriggers`, `Agent.SetItemTriggers`,
+  `ItemTriggers`; a tool reads the caller's with `ItemTriggersFromContext`,
+  as `tools/agent` does to seed a sub-agent), so a frame built after a
+  restart is the bytes it was before when the entry recorded its source
+  and the event's ID is not ambiguous (two producers number their events
+  alone, so an ID two origins used names no origin for a copy of an
+  item, and an agent finds an item itself by identity); a transcript
+  seeded without triggers names the origin of an event as one the agent
+  no longer knows. The session recorder writes both types as item
+  entries with the producer's trigger as source and maps them by the
+  event's ID. Needs agenttool v0.0.39.
+- Added: `Config.EventDataBytes` (default `EventDataBytesDefault`, 256
+  KiB) bounds an event's data: `emitEvent` refuses a larger one with an
+  `*EventTooLargeError` (`ErrEventTooLarge`) naming the size and the
+  bound, queueing and recording nothing; a watched source's is told to
+  `OnWatchError` and said to the model as a gap. `FrameEvents` takes
+  `FrameWith(hook)` and compact `WithEventFrame` for a host's own call
+  outside the loop; a host's own `Config.Filter` must keep the two event
+  item types.
+- Fixed (events): a watched source's event over `EventDataBytes` is
+  passed by its cursor, saved as the source's position, so a restarted
+  watch does not replay it; it counts as progress only when it had a
+  cursor. An ID an evicted item held is never told by ID to another
+  producer's origin. An `agent.report` over the bound is always sent: its
+  structure is described by size where it does not fit.
+- Fixed (events): an event ID two producers used is ambiguous, so a copy
+  of an item finds no other producer's origin, the origin map holds each
+  item once and evicts only what the evicted item owns, and the session
+  recorder maps an event to its entry by the event's bytes, not its ID.
+- Changed (breaking, tools/a2a): the `agent.report` event's data is the
+  report whole and structured: `agent`, `task` and `text` first and uncut (cut to fit, with `text_cut`
+  right after it, only when the agent takes less than the report holds)
+  (`ReportTextBytes` is gone; the cut is the frame's), `context_id`,
+  `state`, `message_id` and the `artifacts` that gained something, their
+  parts as text (the count of bytes it gave, the text being `text`), files
+  (media type, name, the uri as the peer sent it or a byte count, never
+  the bytes) and data parts as they are; an artifact an update replaced
+  is carried again whole.
+- Dependencies: every module requires agenttool v0.0.39, up from
+  v0.0.36, which brings the event item types (`agenttool:event` and
+  `agenttool:event_gap`, `EventItem`, `EventGapItem`).
+- Dependencies: every module requires openresponses v0.0.26, up from
+  v0.0.23, which brings late outputs and presentations and the issuer
+  rule of v0.0.24 (`WithProviderSlugs` is now `WithIssuer` and
+  `WithAcceptedIssuers`; another provider's records must carry their
+  issuer). `session` requires agentsession v0.0.47, up from v0.0.45,
+  which brings format 0.26.
+- Changed (breaking, experimental, agenttool RFC 0002): a task's late
+  result is delivered as the call's late output, no longer as a framed
+  user message. The item delivered ([Agent.Accept], `RedeliverLate`,
+  `Redeliver`, the `delivered` input) is a `function_call_output` with
+  the call's ID whose output is the task's result as it returned it, text
+  or parts, unframed (a failed task's error, a cancelled task's reason),
+  marked `openresponses-experimental.late` with the status (completed,
+  failed or cancelled) and the task, under the same callee trigger,
+  source and trust as before. New: `LateOutput(LateResult)`. The call's
+  own output in its turn is marked `openresponses-experimental.interim`
+  with the task id when the call handed back a task the agent took.
+  A host that reads delivered items, a recorder, a renderer, a front,
+  must handle a function_call_output where it expected a message, and a
+  second output for a call, one of which is late, in the transcript;
+  `unansweredCalls` and pending-call logic count a call answered by any
+  output, and a late output for a call with no output yet answers it.
+- Changed (breaking, experimental): the frame is an offer.
+  `LateResultItem` and `Config.FrameLateResult` keep their signatures but
+  now frame what a request offers an adapter in the late output's place
+  (`openresponses.WithOffers`, at the item's position in the input, made
+  when the request is built and after `BeforeModelCall` has run), not the
+  item delivered. The `LateResult` the frame is given is made from the
+  late output and the transcript: what they do not hold (`State.Err`,
+  the rest of `State` and `Trust`, besides the tool's flow) the agent
+  keeps in memory while the process lives and leaves zero after a resume.
+  Marks a hook puts on its item are dropped from the offer; `LateResult.Item`
+  is the late output as delivered, and nil in the frame's call. The
+  loop does not hand presentations back or record them.
+  Needs an openresponses with late outputs (docs/extensions.md, section
+  9).
+
+- Added (session, format 0.26): the recorder records the presentations
+  an adapter reports (`openresponses.ResponsePresentations`) as
+  `presentation` entries naming the item entries they stand for, before
+  the response entry of the request they were made for, and hands the
+  ones in force back with each request:
+  `Recorder.PresentRequest`, set as the new `Config.PresentRequest`
+  (also `ChainPresentRequest`), which the loop calls last on every
+  request it builds or revises. The positions come from the same
+  matching of the input against the path that gives the request its
+  hash; an item no entry stands for (a hook's insertion, a placeholder)
+  is named by none, and a presentation that names one is not recorded
+  and is logged, never failing the run. A request hashes the same with
+  and without the offers and presentations members (`Canonical`,
+  `RequestHash`). A late output after the call's own is recorded as an
+  item entry under the callee trigger without a decision; the interim
+  output carries the same mark on the call's result entry
+  (`ToolEnd.Task`), and the answer `ReplayAnswers` gives a started task
+  is marked interim and no longer says its result follows "as a
+  message". A host that records sets `cfg.PresentRequest =
+  rec.PresentRequest`. A response cut off before it arrives records no
+  presentation for its request; the next request's response records what
+  its adapter sent then.
+- Changed: the offer for a late output is built from the item as the
+  request holds it, so a placeholder or a clip a hook, a transform or the
+  quarantine made of it is what the frame says; what the agent keeps of
+  a task's end no longer holds its output, and the default frame reads
+  the item alone, the same bytes after a resume (a status other than
+  completed, failed or cancelled is delivered as failed). A late output
+  of a call that has its own output no longer pulls the compaction tail
+  back to the call. A call cut off (its after-call hook failed) is
+  marked neither interim nor with a task on its tool_end. The loop no
+  longer compares offers to tell its own from a hook's: it offers again
+  from the hook's list. The session recorder hands a request the
+  presentations of the writer of its own run, finds outputs by call when
+  a hook changed the input, and logs a late output no entry stands for
+  at debug level.
+
 ## v0.0.55 - 2026-12-16
 
 - Fixed (front/a2a): under `WithDeliverWhileBusy` an answer sent the

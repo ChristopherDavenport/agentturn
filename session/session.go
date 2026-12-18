@@ -35,11 +35,41 @@
 //
 // A call that handed its work to a task (experimental, agenttool RFC
 // 0002) is not run again: [ReplayAnswers] answers it with an output
-// saying the task's result follows as a message, and [OpenTasks] lists
-// the tasks the path leaves open, which the host resumes or ends as
-// lost. A host that records passes [Recorder.Redeliver] as the agent's
-// Config.RedeliverLate, so a task's end queued for a later run is
-// written before the agent holds it.
+// saying the task's result follows when the task ends, marked interim,
+// and [OpenTasks] lists the tasks the path leaves open, which the host
+// resumes or ends as lost. A host that records passes
+// [Recorder.Redeliver] as the agent's Config.RedeliverLate, so a task's
+// end queued for a later run is written before the agent holds it.
+//
+// An event the agent takes in (agenttool RFC 0002, Part II) is an item
+// entry of type agenttool:event, and a gap in the events one of type
+// agenttool:event_gap, each with the producer's trigger as its source,
+// so a presentation names them and the context the path builds holds
+// them. What the model reads of them is their frame, which an adapter
+// reports as a presentation, recorded and handed back as any other; the
+// agent derives the frame from where it knows the item came from, which
+// is the trigger the entry holds as its source, so [AgentOptions] gives
+// it to a resumed agent (agentturn.WithItemTriggers) and a frame built
+// after a restart is the bytes it was before, when the entry recorded its
+// source and the event's ID is not one two producers used.
+//
+// The task's end is the call's late output (agentsession RFC 0001,
+// format 0.26): an item entry holding the function_call_output, marked
+// late, whose source is the call's callee trigger, on the same path as
+// the call's interim output. What the model was sent in its place, for
+// an adapter whose provider takes one output per call, is a presentation
+// entry: the recorder writes the presentations a response reports
+// before that response's entry, and a host passes
+// [Recorder.PresentRequest] as the agent's Config.PresentRequest so each
+// request carries the ones in force back to the adapter
+// ([openresponses.WithPresentations]), at the positions their entries
+// stand at in it. A presentation is a record entry: it is outside the
+// context the path builds and outside the request hash, and
+// [agentsession.Presented] rebuilds what was sent. A response cut off
+// before it arrives (a stream that failed, or a run aborted mid-call)
+// reports no presentations, so none is recorded for that request: the
+// next request of the item carries the presentation in force, or none,
+// and its response records what its adapter sent then.
 //
 // The package is named session, not agentsession, because a consumer
 // imports both side by side: agentsession to open a store, session to
@@ -1105,6 +1135,24 @@ type writer struct {
 	pending    string
 	started    time.Time
 	inFlightID string
+	// sentIDs is the ID of the item entry each position of the input of
+	// the request in flight stands for, "" for one that stands for none:
+	// the entries a presentation the response reports names, from the
+	// positions it names. hashes is the last request's hashing, kept for
+	// the request the loop built once: the hand-back and turn_start take
+	// the same one.
+	sentIDs []string
+	// sentItems is that input, which says what stands at a position that
+	// stands for no entry.
+	sentItems openresponses.Items
+	hashes    *hashMemo
+	// appends counts the entries the writer appended, which a memo of
+	// the path's state is good only until.
+	appends int
+	// forced holds the presentations in force on the path, each with the
+	// items as the agent sends them: written by this writer, or found
+	// by a seed, the path's own order.
+	forced []*forcedPresentation
 	// unhashed is why the request in flight has no hash, nil when it
 	// has one; noted is the cause the last [UnhashedNS] entry named,
 	// nil once a response carried a hash, so the entry is written once
@@ -2110,6 +2158,23 @@ func New(store agentsession.Store, sessionID string, opts ...Option) *Recorder {
 	return r
 }
 
+// forcedPresentation is a presentation in force: its entry, and the
+// items it sent in the form the agent holds them, with media resolved.
+type forcedPresentation struct {
+	entry *agentsession.PresentationEntry
+	items openresponses.Items
+}
+
+// hashMemo is the hashing of one request: valid for the same input, the
+// same settings and the same state of the path.
+type hashMemo struct {
+	first    *openresponses.Item
+	n        int
+	settings []byte
+	appends  int
+	res      hashResult
+}
+
 func newWriter(r *Recorder, id string) *writer {
 	return &writer{rec: r, id: id, calls: map[string]*callRecord{}, linked: map[string]bool{}, cancelled: map[string]bool{}, parents: map[string]string{}, appOnly: map[string]bool{}, copied: map[string]bool{}}
 }
@@ -2699,11 +2764,11 @@ func callAt(s *agentsession.Session, d *agentsession.DispatchEntry, callEntry st
 // [Recorder.ReadOptions] carries, and it fails with [ErrNoBlobReader]
 // for one it has no reader to resolve.
 func AgentOptions(s *agentsession.Session, opts ...ReadOption) ([]agentturn.Option, error) {
-	items, models, persons, pending, owed, ids, err := agentState(s, opts)
+	items, models, persons, triggers, pending, owed, ids, err := agentState(s, opts)
 	if err != nil {
 		return nil, err
 	}
-	return []agentturn.Option{agentturn.WithTranscript(items), agentturn.WithReasoningModels(models), agentturn.WithPersonMessages(persons), agentturn.WithPending(pending), agentturn.WithNotes(owed), agentturn.WithReservedCallIDs(ids)}, nil
+	return []agentturn.Option{agentturn.WithTranscript(items), agentturn.WithReasoningModels(models), agentturn.WithPersonMessages(persons), agentturn.WithItemTriggers(triggers), agentturn.WithPending(pending), agentturn.WithNotes(owed), agentturn.WithReservedCallIDs(ids)}, nil
 }
 
 // Transcript returns the agent's transcript at the session's leaf: the
@@ -2775,9 +2840,18 @@ func TranscriptModels(s *agentsession.Session, opts ...ReadOption) (openresponse
 // the person's too. A record whose writer stamped human on what it
 // composed, as one before format 0.21 may have, is read as written.
 func TranscriptMarks(s *agentsession.Session, opts ...ReadOption) (openresponses.Items, agentturn.ReasoningModels, agentturn.PersonMessages, error) {
+	items, models, persons, _, err := transcriptMarks(s, opts)
+	return items, models, persons, err
+}
+
+// transcriptMarks is [TranscriptMarks] with, beside the marks, the
+// trigger each item arrived under, read from the source of its entry,
+// keyed to those very items for agentturn.WithItemTriggers: the origin
+// of an event the frame names.
+func transcriptMarks(s *agentsession.Session, opts []ReadOption) (openresponses.Items, agentturn.ReasoningModels, agentturn.PersonMessages, agentturn.ItemTriggers, error) {
 	cx, err := s.Context()
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("session: context at leaf: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("session: context at leaf: %w", err)
 	}
 	items, entries := agentTranscriptOf(cx)
 	path := s.Path(s.Leaf())
@@ -2785,12 +2859,24 @@ func TranscriptMarks(s *agentsession.Session, opts ...ReadOption) (openresponses
 	// them, before a sidecar's media is resolved.
 	theirs := personsOf(path, items, entries)
 	if err := resolverFor(s, opts).items(s.ID(), items); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	produced := producedModels(path)
 	models := agentturn.ReasoningModels{}
 	persons := agentturn.PersonMessages{}
+	triggers := agentturn.ItemTriggers{}
+	byID := make(map[string]*agentsession.ItemEntry)
+	for _, e := range path {
+		if ie, ok := e.(*agentsession.ItemEntry); ok && ie.Source != nil {
+			byID[ie.ID] = ie
+		}
+	}
 	for i, item := range items {
+		if ie := byID[entries[i]]; ie != nil && strings.Contains(item.ItemType(), ":") {
+			// The source an entry holds says where the item came from,
+			// which the item alone does not: an event's origin.
+			triggers[item] = agentTrigger(ie.Source)
+		}
 		if m, ok := item.(*openresponses.Message); ok && theirs[i] {
 			persons[m] = true
 		}
@@ -2802,7 +2888,7 @@ func TranscriptMarks(s *agentsession.Session, opts ...ReadOption) (openresponses
 			models[r] = model
 		}
 	}
-	return items, models, persons, nil
+	return items, models, persons, triggers, nil
 }
 
 // personsOf reports, for each of items, which entries names, whether
@@ -4523,6 +4609,7 @@ func (w *writer) reset() {
 
 // seed sets the writer's state from the session at its leaf.
 func (w *writer) seed(ctx context.Context, s *agentsession.Session, owed bool) error {
+	w.forced, w.hashes = nil, nil
 	if s.Leaf() == "" {
 		return nil
 	}
@@ -4597,6 +4684,7 @@ func (w *writer) seed(ctx context.Context, s *agentsession.Session, owed bool) e
 		return err
 	}
 	w.appOnly = appOnlyCalls(s.Path(s.Leaf()))
+	w.seedPresentations(s, s.Path(s.Leaf()), resolverFor(s, append(w.rec.ReadOptions(), WithContext(ctx))))
 	return nil
 }
 
@@ -6282,9 +6370,14 @@ func runID(ev agentturn.Event) string {
 // transport rather than what the model received. Streaming flags and
 // background are cleared, previous_response_id is dropped and store is
 // false, which is what Settings.Request rebuilds from a stored path.
+// The offers and the presentations members ([openresponses.MemberOffers],
+// [openresponses.MemberPresentations]) are dropped too: they say what an
+// adapter may send in the place of items, not what the model was given,
+// which is the input, so a request hashes the same with and without
+// them and a config entry never records them.
 func Canonical(req openresponses.Request) openresponses.Request {
 	store := false
-	out := req
+	out := withoutPresentation(req)
 	out.Stream = false
 	out.StreamOptions = nil
 	out.Background = false
@@ -6463,7 +6556,13 @@ func (w *writer) toolEnd(ctx context.Context, e *agentturn.ToolEnd) error {
 			// settled, and others still run: what the tool returned is
 			// durable before this event returns, so a process that
 			// dies before the batch is in does not run it again.
-			out, err := w.sidecar(ctx, &openresponses.FunctionCallOutput{CallID: e.CallID, Output: e.Result.Output})
+			result := &openresponses.FunctionCallOutput{CallID: e.CallID, Output: e.Result.Output}
+			if e.Task != "" {
+				// The output that follows is the call's interim one, and
+				// holds the result's item member for member.
+				agentsession.MarkInterim(result, e.Task)
+			}
+			out, err := w.sidecar(ctx, result)
 			if err != nil {
 				return err
 			}
@@ -6806,13 +6905,15 @@ func (w *writer) turnStart(ctx context.Context, e *agentturn.TurnStart) error {
 		return err
 	}
 	req := Canonical(e.Request)
-	hash, omit, unhashed, err := w.hash(req)
+	res, err := w.hashedOnce(req)
 	if err != nil {
 		return err
 	}
+	hash, omit, unhashed := res.hash, res.omit, res.unhashed
 	if unhashed != nil {
 		omit = w.quarantineOver(omit, e.Quarantined, req.Model)
 	}
+	w.sentIDs, w.sentItems = res.ids, req.Input
 	w.settleReq, w.settleOmit = &req, omit
 	if w.attempt, err = settingsJSON(req); err != nil {
 		return err
@@ -6869,13 +6970,15 @@ func (w *writer) attempts() int {
 // that answered.
 func (w *writer) retry(ctx context.Context, e *agentturn.ModelRetry) error {
 	req := Canonical(e.Request)
-	hash, omit, unhashed, err := w.hash(req)
+	res, err := w.hashedOnce(req)
 	if err != nil {
 		return err
 	}
+	hash, omit, unhashed := res.hash, res.omit, res.unhashed
 	if unhashed != nil {
 		omit = w.quarantineOver(omit, e.Quarantined, req.Model)
 	}
+	w.sentIDs, w.sentItems = res.ids, req.Input
 	next, err := settingsJSON(req)
 	if err != nil {
 		return err
@@ -6941,29 +7044,171 @@ func (w *writer) name(ctx context.Context, responseID string) (bool, error) {
 // that describes how the input differs from what the path holds, when
 // the format can describe it (#233).
 func (w *writer) hash(req openresponses.Request) (string, agentsession.Omit, *Unhashed, error) {
+	h, err := w.hashed(req)
+	return h.hash, h.omit, h.unhashed, err
+}
+
+// hashResult is what [writer.hashed] found for a request: its hash, or
+// why it has none, the omit setting it is hashed under and the ID of the
+// item entry each position of its input stands for, "" for a position
+// that holds no item entry of the path, such as a hook's insertion, a
+// placeholder or a fold's summary.
+type hashResult struct {
+	hash     string
+	omit     agentsession.Omit
+	unhashed *Unhashed
+	ids      []string
+}
+
+// hashed is [writer.hash] with the entry each position stands for. The
+// positions are the ones a presentation names, so the recorder takes
+// them at the same time as the hash: the input is matched against the
+// path once.
+func (w *writer) hashed(req openresponses.Request) (hashResult, error) {
 	omit := w.omitFor(req.Model)
 	expected, ok := w.rebuild(req.Model, omit)
 	if !ok {
-		return "", omit, &Unhashed{Reason: "the last fold recorded keeps more items than the recorder holds"}, nil
+		return hashResult{omit: omit, unhashed: &Unhashed{Reason: "the last fold recorded keeps more items than the recorder holds"}}, nil
 	}
 	sent := newSentInput(req.Input)
-	if !w.matches(sent, expected) {
-		described, _, ok := w.describe(sent, req.Model)
+	var ids []string
+	if w.matches(sent, expected) {
+		ids = w.entryIDs(expected)
+	} else {
+		described, got, ok := w.describe(sent, req.Model)
 		if !ok {
 			items := make(openresponses.Items, len(expected))
 			for k, r := range expected {
 				items[k] = r.item
 			}
-			return "", omit, divergence(req.Input, items), nil
+			// What the path does not rebuild is a hook's: the positions
+			// that hold an item of it, in order, are still told.
+			return hashResult{omit: omit, unhashed: divergence(req.Input, items), ids: w.align(sent, expected)}, nil
 		}
-		omit = described
+		omit, ids = described, w.entryIDs(got)
 	}
 	// The input matches the one the path rebuilds, so the request is
 	// hashed with that input, item for item as the path holds it: in a
 	// sidecar session with each sidecar: URL as the item records it,
 	// which is the form a reader rebuilds (#284).
 	hash, err := w.hashOf(req, sent)
-	return hash, omit, nil, err
+	return hashResult{hash: hash, omit: omit, ids: ids}, err
+}
+
+// entryIDs is the ID of the item entry each of rebuilt stands for, "" for
+// the fold's summary and pins and for an item a compaction contributes.
+func (w *writer) entryIDs(rebuilt []rebuiltItem) []string {
+	ids := make([]string, len(rebuilt))
+	for k, r := range rebuilt {
+		if r.at >= 0 && !w.meta[r.at].folded {
+			ids[k] = w.items[r.at]
+		}
+	}
+	return ids
+}
+
+// agentIsEvent says item is an event item.
+func agentIsEvent(item openresponses.Item) bool {
+	return item != nil && item.ItemType() == agenttool.EventItemType
+}
+
+// align is the ID of the item entry each item of sent stands for when
+// sent is not the input the path rebuilds. An event stands for the entry
+// of the event of the same bytes, its ID alone not telling producers
+// apart. A function call output stands
+// for the entry of the output of its call, a late output apart from the
+// call's own, wherever it stands in the input and whatever a hook made
+// of its content, so an item a hook inserted cannot unmap the outputs
+// after it. Any other item takes the first item of rebuilt after the one
+// before it that encodes as it does, and an item that finds none stands
+// for no entry.
+func (w *writer) align(sent *sentInput, rebuilt []rebuiltItem) []string {
+	ids := make([]string, len(sent.items))
+	type outKey struct {
+		call string
+		late bool
+	}
+	outs := map[outKey][]int{}
+	events := map[string][]int{}
+	// eventKey is an event item's own bytes: its ID is unique within its
+	// producer only, so two events of one ID are told apart by what they
+	// hold, and two of the same bytes are matched in order.
+	eventKey := func(item openresponses.Item) (string, bool) {
+		if !agentIsEvent(item) {
+			return "", false
+		}
+		raw, err := json.Marshal(item)
+		return string(raw), err == nil
+	}
+	for m, r := range rebuilt {
+		if o, ok := r.item.(*openresponses.FunctionCallOutput); ok {
+			_, late := agentsession.LateOf(o)
+			outs[outKey{o.CallID, late}] = append(outs[outKey{o.CallID, late}], m)
+		}
+		if key, ok := eventKey(r.item); ok {
+			events[key] = append(events[key], m)
+		}
+	}
+	j := 0
+	for k := range sent.items {
+		if key, ok := eventKey(sent.items[k]); ok {
+			// An event stands for the entry of the event of the same
+			// bytes.
+			if list := events[key]; len(list) > 0 {
+				if r := rebuilt[list[0]]; r.at >= 0 && !w.meta[r.at].folded {
+					ids[k] = w.items[r.at]
+				}
+				events[key] = list[1:]
+			}
+			continue
+		}
+		if o, ok := sent.items[k].(*openresponses.FunctionCallOutput); ok {
+			_, late := agentsession.LateOf(o)
+			key := outKey{o.CallID, late}
+			if list := outs[key]; len(list) > 0 {
+				if r := rebuilt[list[0]]; r.at >= 0 && !w.meta[r.at].folded {
+					ids[k] = w.items[r.at]
+				}
+				outs[key] = list[1:]
+			}
+			continue
+		}
+		for m := j; m < len(rebuilt); m++ {
+			if w.same(sent, k, rebuilt[m]) {
+				if r := rebuilt[m]; r.at >= 0 && !w.meta[r.at].folded {
+					ids[k] = w.items[r.at]
+				}
+				j = m + 1
+				break
+			}
+		}
+	}
+	return ids
+}
+
+// hashedOnce is [writer.hashed] for the request the loop built, taken
+// once however many times it is asked: the recorder asks when it hands
+// back the presentations in force, before turn_start, and again at
+// turn_start. A request with another input or other settings, or asked
+// after the path changed, is hashed afresh.
+func (w *writer) hashedOnce(req openresponses.Request) (hashResult, error) {
+	settings, err := settingsJSON(req)
+	if err != nil {
+		return hashResult{}, err
+	}
+	var first *openresponses.Item
+	if len(req.Input) > 0 {
+		first = &req.Input[0]
+	}
+	if m := w.hashes; m != nil && m.first == first && m.n == len(req.Input) && m.appends == w.appends && bytes.Equal(m.settings, settings) {
+		return m.res, nil
+	}
+	res, err := w.hashed(req)
+	if err != nil {
+		return res, err
+	}
+	w.hashes = &hashMemo{first: first, n: len(req.Input), settings: settings, appends: w.appends, res: res}
+	return res, nil
 }
 
 // divergence names the first item at which sent, a request's input,
@@ -7512,7 +7757,13 @@ func (w *writer) itemFrom(ctx context.Context, item openresponses.Item, response
 	var resultTrust *agentsession.Trust
 	if out, ok := item.(*openresponses.FunctionCallOutput); ok && !w.replay && !w.copied[out.CallID] {
 		c := w.calls[out.CallID]
+		_, late := agentsession.LateOf(out)
 		switch {
+		case late && c != nil && c.answered:
+			// The call's late output: its turn answered the call with
+			// the interim output, and this is what the work returned
+			// after. It answers nothing and decides nothing; the
+			// callee trigger it arrived under is its source.
 		case c != nil && c.answered:
 			// The path has the call's output, which ended it; a second
 			// one is a harness that lost track of the call, and would
@@ -8053,6 +8304,11 @@ func (w *writer) response(ctx context.Context, e *agentturn.ResponseEnd) error {
 	if err != nil {
 		return err
 	}
+	// What the adapter sent in place of items of the request is on the
+	// record before the response of that request.
+	if err := w.recordPresentations(ctx, resp); err != nil {
+		return err
+	}
 	entry := &agentsession.ResponseEntry{
 		ResponseID:  resp.ID,
 		Model:       resp.Model,
@@ -8075,7 +8331,7 @@ func (w *writer) response(ctx context.Context, e *agentturn.ResponseEnd) error {
 	} else if err := w.noteUnhashed(ctx, w.unhashed); err != nil {
 		return err
 	}
-	w.inFlight, w.pending, w.started, w.inFlightID, w.retries, w.unhashed = false, "", time.Time{}, "", 0, nil
+	w.inFlight, w.pending, w.started, w.inFlightID, w.retries, w.unhashed, w.sentIDs, w.sentItems = false, "", time.Time{}, "", 0, nil, nil, nil
 	w.responses++
 	w.lastCalls = len(resp.FunctionCalls()) > 0
 	// A response an OutputGuard withheld a message of is incomplete
@@ -8190,7 +8446,7 @@ func (w *writer) endInFlight(ctx context.Context, cause error) error {
 	// The items the call completed before it was cut off go first, as
 	// its output, named by the response the stream named, if any.
 	unnamed, err := w.name(ctx, responseID)
-	w.inFlight, w.pending, w.started, w.inFlightID, w.retries, w.unhashed = false, "", time.Time{}, "", 0, nil
+	w.inFlight, w.pending, w.started, w.inFlightID, w.retries, w.unhashed, w.sentIDs, w.sentItems = false, "", time.Time{}, "", 0, nil, nil, nil
 	if err != nil {
 		return err
 	}
@@ -8655,6 +8911,7 @@ func (w *writer) append(ctx context.Context, e agentsession.Entry) (string, erro
 		return "", fmt.Errorf("session: append %s: %w", e.EntryType(), err)
 	}
 	id := res.ID
+	w.appends++
 	if res.Reopen {
 		// The append happened; a failed reopen is the next entry's.
 		w.reopenOwed = true
@@ -8672,11 +8929,22 @@ func (w *writer) append(ctx context.Context, e agentsession.Entry) (string, erro
 			w.answeredCall = true
 		}
 	case *agentsession.ItemEntry:
-		if _, ok := v.Item.(*openresponses.FunctionCallOutput); ok {
-			w.answeredCall = true
+		if out, ok := v.Item.(*openresponses.FunctionCallOutput); ok {
+			// A late output after the call's own answers nothing.
+			if _, late := agentsession.LateOf(out); !late || !w.answeredBefore(out.CallID) {
+				w.answeredCall = true
+			}
 		}
 	}
 	return id, nil
+}
+
+// answeredBefore reports whether the path held an output of the call
+// before the entry being appended: the call record is updated after the
+// append, so it still says what the path held before it.
+func (w *writer) answeredBefore(callID string) bool {
+	c := w.calls[callID]
+	return c != nil && c.answered
 }
 
 // reopen opens the session again when an append left it owed, and

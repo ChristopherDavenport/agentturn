@@ -18,8 +18,8 @@ import (
 )
 
 // relays calls its tool with a user message's text, answers a call's
-// output with "first: " and the output, and a late result with "late: "
-// and the result's last line.
+// output with "first: " and the output, and a late output with "late: "
+// and its last line.
 type relays struct{ tool string }
 
 func (m relays) CreateStream(_ context.Context, req openresponses.Request, sink openresponses.EventSink) error {
@@ -39,12 +39,12 @@ func (m relays) CreateStream(_ context.Context, req openresponses.Request, sink 
 	}
 	switch it := req.Input[len(req.Input)-1].(type) {
 	case *openresponses.FunctionCallOutput:
+		if _, late := openresponses.ItemLate(it); late {
+			return say("late: " + it.Output.Text[strings.LastIndex(it.Output.Text, "\n")+1:])
+		}
 		return say("first: " + it.Output.Text)
 	case *openresponses.Message:
 		text := it.Text()
-		if strings.Contains(text, "late result") {
-			return say("late: " + text[strings.LastIndex(text, "\n")+1:])
-		}
 		w, err := em.FunctionCall("", m.tool)
 		if err != nil {
 			return err

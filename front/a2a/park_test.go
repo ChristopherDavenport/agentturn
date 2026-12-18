@@ -20,8 +20,9 @@ import (
 // worksThenAsks calls the tools of calls in order, one a response, each
 // once the one before has its output (work starts background work, and
 // the calls after it are the ones the caller is asked about), then
-// answers with what it read: the user messages it was sent, a late
-// result among them. It keeps every request's user texts.
+// answers with what it read: the user messages it was sent, and the
+// late outputs among its input, which it reads as the result's text. It
+// keeps every request's reads.
 type worksThenAsks struct {
 	calls    []string
 	mu       sync.Mutex
@@ -45,6 +46,9 @@ func (m *worksThenAsks) CreateStream(_ context.Context, req openresponses.Reques
 			names[v.CallID] = v.Name
 		case *openresponses.FunctionCallOutput:
 			done[names[v.CallID]] = true
+			if _, late := openresponses.ItemLate(v); late {
+				users = append(users, v.Output.Text)
+			}
 		}
 	}
 	var tools []string
@@ -361,8 +365,8 @@ func TestAnApprovalLeavesTheAgentsBackgroundWorkRunning(t *testing.T) {
 				t.Errorf("the task's answer = %q, want the run the late result started", text)
 			}
 			stored, _ := rig.store.Load(context.Background(), task.ContextID)
-			if users := userTexts(stored); len(users) != 2 || !strings.Contains(users[1], "the answer is 42") {
-				t.Errorf("the stored conversation's user messages = %q, want the prompt and the late result once", users)
+			if users, late := userTexts(stored), lateTexts(stored); len(users) != 1 || len(late) != 1 || !strings.Contains(late[0], "the answer is 42") {
+				t.Errorf("the stored conversation's user messages = %q and late outputs = %q, want the prompt, and the late result once", users, late)
 			}
 			rig.noParks(t)
 			if attached, detached, most := log.counts(); attached != 1 || detached != 1 || most != 1 {
@@ -1192,17 +1196,50 @@ func TestAParkThatCannotBeKeptEndsWithTheConversationHeld(t *testing.T) {
 	}
 }
 
+// gatedTask is a task handle that holds back its terminal state: the
+// agent reads it when the task ends, and reading closes reading and then
+// waits for gate.
+type gatedTask struct {
+	agenttool.Task
+	reading chan<- struct{}
+	gate    <-chan struct{}
+	once    sync.Once
+}
+
+func (g *gatedTask) State(ctx context.Context) (agenttool.TaskState, error) {
+	st, err := g.Task.State(ctx)
+	if err == nil && st.Status == agenttool.TaskCompleted {
+		g.once.Do(func() { close(g.reading) })
+		<-g.gate
+	}
+	return st, err
+}
+
+// gatedWork is tool with the handle of the task it hands back gated.
+func gatedWork(tool agenttool.Tool, reading chan<- struct{}, gate <-chan struct{}) agenttool.Tool {
+	return agenttool.NewFunc(tool.Name(), tool.Description(), nil, func(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
+		res, err := tool.Execute(ctx, call)
+		if res.Task != nil {
+			res.Task = &gatedTask{Task: res.Task, reading: reading, gate: gate}
+		}
+		return res, err
+	})
+}
+
 // TestALateResultOnItsWayParksTheAgent: the background task has ended and
 // left the agent's tasks, and its late result is not queued yet, when the
 // run stops for the caller: the agent is parked, and the answer's run
 // reads the result.
 func TestALateResultOnItsWayParksTheAgent(t *testing.T) {
 	rig := asksForARefund(t)
+	// The window is held open at the agent's reading of the task's end,
+	// which is after the task left the agent's tasks and before its late
+	// output is queued: the task's handle holds its state back.
 	framing, frame := make(chan struct{}), make(chan struct{})
-	rig.exec.cfg.FrameLateResult = func(agentturn.LateResult) (openresponses.Item, error) {
-		close(framing)
-		<-frame
-		return nil, nil
+	for i, tool := range rig.exec.cfg.Tools {
+		if tool.Name() == "work" {
+			rig.exec.cfg.Tools[i] = gatedWork(tool, framing, frame)
+		}
 	}
 	asks := rig.exec.cfg.BeforeToolCall
 	var once sync.Once

@@ -217,6 +217,18 @@ answers, _ := session.ReplayAnswers(ctx, s, cfg.ResolveTools(ctx), rec.ReadOptio
 end, err := a.Resume(ctx, answers...)
 ```
 
+A task's end is recorded as the call's late output, an item entry
+beside the call's interim output, and what an adapter sent in its place
+as a `presentation` entry (format 0.26). The recorder writes the
+presentations a response reports, and `rec.PresentRequest`, set as
+`cfg.PresentRequest`, hands the ones in force back with each request, so
+an item presented once is sent the same way on every later request,
+after a restart too:
+
+```go
+cfg.ToolRecorder, cfg.RedeliverLate, cfg.PresentRequest = rec.RecordFunc(), rec.Redeliver, rec.PresentRequest
+```
+
 A live agent moved to another branch of the session keeps what it
 knew of a call pending in both, and learns the rest from the record:
 

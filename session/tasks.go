@@ -359,11 +359,16 @@ const startedTaskReason = "not run again: started as task "
 
 // startedTaskAnswer is the answer [ReplayAnswers] gives the call callID,
 // which may have run and started the task b names: an output saying the
-// task's result follows as a message, since the host resumes the task
-// or ends it as lost, and either delivers its end.
+// task's result follows as the call's late output, since the host
+// resumes the task or ends it as lost, and either delivers its end. The
+// output is the call's interim one, marked with the task
+// ([agentsession.MarkInterim]), as the output of a call that handed back
+// a task is in its turn.
 func startedTaskAnswer(callID string, b agenttool.Background) agentturn.Answer {
-	text := fmt.Sprintf("[task %s was started before the session stopped; its result follows as a message]", b.ID)
-	return agentturn.Output(openresponses.NewFunctionCallOutput(callID, text)).WithReason(startedTaskReason + b.ID)
+	text := fmt.Sprintf("[task %s was started before the session stopped; its result follows when the task ends]", b.ID)
+	out := openresponses.NewFunctionCallOutput(callID, text)
+	agentsession.MarkInterim(out, b.ID)
+	return agentturn.Output(out).WithReason(startedTaskReason + b.ID)
 }
 
 // SeenSourceEvents returns the ids of the last n events of the watched
