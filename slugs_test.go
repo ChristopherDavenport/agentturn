@@ -38,12 +38,14 @@ func (u *strictUpstream) CreateStream(ctx context.Context, req openresponses.Req
 // app-only one, moves to a model behind a provider's own API. The
 // loop sends the item as the transcript holds it, and the adapter leaves
 // it out (openresponses docs/extensions.md section 1.6): a ClientAdapter
-// does so once WithProviderSlugs says what the upstream accepts, so the
+// does so once WithIssuer says who stands behind the upstream, so the
 // run succeeds; one not told forwards it, and the upstream refuses it.
 func TestAnotherProvidersItemIsLeftOutByTheAdapter(t *testing.T) {
 	claude := openresponses.Items{
 		openresponses.UserText("think hard"),
-		&openresponses.UnknownItem{Type: "anthropic.redacted_thinking", Raw: json.RawMessage(`{"type":"anthropic.redacted_thinking","data":"EmwKAhgB"}`)},
+		// Stamped with its issuer, as the provider that wrote it stamps its
+		// records: an unstamped one under another slug is refused.
+		openresponses.StampItem(&openresponses.UnknownItem{Type: "anthropic.redacted_thinking", Raw: json.RawMessage(`{"type":"anthropic.redacted_thinking","data":"EmwKAhgB"}`)}, "anthropic"),
 		openresponses.AssistantText("done"),
 	}
 	for _, tc := range []struct {
@@ -51,7 +53,7 @@ func TestAnotherProvidersItemIsLeftOutByTheAdapter(t *testing.T) {
 		opts []openresponses.AdapterOption
 		want Reason
 	}{
-		{name: "told the upstream accepts no provider's slug", opts: []openresponses.AdapterOption{openresponses.WithProviderSlugs()}, want: ReasonDone},
+		{name: "told the upstream is a provider's own API", opts: []openresponses.AdapterOption{openresponses.WithIssuer("openai")}, want: ReasonDone},
 		{name: "not told", want: ReasonError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -5,7 +5,7 @@ go 1.25.0
 require (
 	github.com/ChristopherDavenport/agenttool v0.0.36
 	github.com/ChristopherDavenport/agentturn v0.0.55
-	github.com/ChristopherDavenport/openresponses v0.0.23
+	github.com/ChristopherDavenport/openresponses v0.0.26
 	github.com/a2aproject/a2a-go v0.3.15
 )
 

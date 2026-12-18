@@ -7,6 +7,12 @@ versions may break the API.
 
 ## Unreleased
 
+- Dependencies: every module requires openresponses v0.0.26, up from
+  v0.0.23, which brings late outputs and presentations and the issuer
+  rule of v0.0.24 (`WithProviderSlugs` is now `WithIssuer` and
+  `WithAcceptedIssuers`; another provider's records must carry their
+  issuer). `session` requires agentsession v0.0.47, up from v0.0.45,
+  which brings format 0.26.
 - Changed (breaking, experimental, agenttool RFC 0002): a task's late
   result is delivered as the call's late output, no longer as a framed
   user message. The item delivered ([Agent.Accept], `RedeliverLate`,
