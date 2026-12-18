@@ -3192,6 +3192,7 @@ func (r *runner) toolContext(ctx context.Context, tools agenttool.Set) context.C
 	// A tool reads the conversation as a request carries it: what the
 	// quarantine leaves out is not there (#281).
 	ctx = ContextWithTranscript(ctx, Transcript(r.quarantine.apply(append(openresponses.Items(nil), r.transcript...))))
+	ctx = context.WithValue(ctx, itemTriggersKey{}, r.eventOrigins)
 	ctx = r.attributed(ctx)
 	// [Ask] says a person's accept note through the run whose hook or
 	// tool asked.

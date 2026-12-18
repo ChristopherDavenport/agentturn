@@ -358,8 +358,8 @@ type Config struct {
 	// what the model reads of it, and its payload cut. [EventItem] is the
 	// default frame, which the hook may wrap. The hook is called each time
 	// a request carrying the item is built, from the item and from where
-	// the agent knows it came from ([Agent.EventOrigin]; an origin it no
-	// longer knows after a resume is zero), and must return the same
+	// the agent knows it came from ([Agent.EventOrigin]; zero for an item
+	// whose source no record gave it), and must return the same
 	// item for the same event, or a provider's cache of the prefix does
 	// not hold. A note's DeliveredEvent has no Event and its text as Note.
 	// Marks on the returned item are dropped, since an offer is a plain

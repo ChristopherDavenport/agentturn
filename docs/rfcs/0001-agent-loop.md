@@ -1528,12 +1528,11 @@ producer's trigger. Neither is what the model reads: a request that
 carries one carries, for the adapter, an offer (`openresponses`,
 docs/extensions.md section 9) at the item's position, the **frame**, a
 user message the agent derives from the item and from where it knows the
-item came from. The frame is the same bytes on every request while the
-agent lives and is where an event's payload is cut. The origin is not on
-the item; an agent whose transcript was seeded from a record does not
-know it, and frames the item as one of an origin it no longer knows,
-unless the record holds a presentation of the item, which is handed back
-as recorded. A filter that keeps the context from the model MUST keep
+item came from. The frame is the same bytes on every request, and is
+where an event's payload is cut. The origin is not on the item: it is the
+trigger the item arrived under, which a session records as the entry's
+source and gives back to an agent it resumes; an item with no recorded
+source is framed as one of an origin the agent no longer knows. A filter that keeps the context from the model MUST keep
 both item types, and a transform that sends items to a model of its own
 sends their frames.
 

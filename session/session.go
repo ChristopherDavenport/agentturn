@@ -47,10 +47,10 @@
 // so a presentation names them and the context the path builds holds
 // them. What the model reads of them is their frame, which an adapter
 // reports as a presentation, recorded and handed back as any other; the
-// agent derives the frame from where it knows the item came from, which a
-// record does not hold, so after a resume it is the recorded presentation
-// that is handed back and a new adapter's frame names an origin the agent
-// no longer knows.
+// agent derives the frame from where it knows the item came from, which
+// is the trigger the entry holds as its source, so [AgentOptions] gives
+// it to a resumed agent (agentturn.WithItemTriggers) and a frame built
+// after a restart is the bytes it was before.
 //
 // The task's end is the call's late output (agentsession RFC 0001,
 // format 0.26): an item entry holding the function_call_output, marked
@@ -2763,11 +2763,11 @@ func callAt(s *agentsession.Session, d *agentsession.DispatchEntry, callEntry st
 // [Recorder.ReadOptions] carries, and it fails with [ErrNoBlobReader]
 // for one it has no reader to resolve.
 func AgentOptions(s *agentsession.Session, opts ...ReadOption) ([]agentturn.Option, error) {
-	items, models, persons, pending, owed, ids, err := agentState(s, opts)
+	items, models, persons, triggers, pending, owed, ids, err := agentState(s, opts)
 	if err != nil {
 		return nil, err
 	}
-	return []agentturn.Option{agentturn.WithTranscript(items), agentturn.WithReasoningModels(models), agentturn.WithPersonMessages(persons), agentturn.WithPending(pending), agentturn.WithNotes(owed), agentturn.WithReservedCallIDs(ids)}, nil
+	return []agentturn.Option{agentturn.WithTranscript(items), agentturn.WithReasoningModels(models), agentturn.WithPersonMessages(persons), agentturn.WithItemTriggers(triggers), agentturn.WithPending(pending), agentturn.WithNotes(owed), agentturn.WithReservedCallIDs(ids)}, nil
 }
 
 // Transcript returns the agent's transcript at the session's leaf: the
@@ -2839,9 +2839,18 @@ func TranscriptModels(s *agentsession.Session, opts ...ReadOption) (openresponse
 // the person's too. A record whose writer stamped human on what it
 // composed, as one before format 0.21 may have, is read as written.
 func TranscriptMarks(s *agentsession.Session, opts ...ReadOption) (openresponses.Items, agentturn.ReasoningModels, agentturn.PersonMessages, error) {
+	items, models, persons, _, err := transcriptMarks(s, opts)
+	return items, models, persons, err
+}
+
+// transcriptMarks is [TranscriptMarks] with, beside the marks, the
+// trigger each item arrived under, read from the source of its entry,
+// keyed to those very items for agentturn.WithItemTriggers: the origin
+// of an event the frame names.
+func transcriptMarks(s *agentsession.Session, opts []ReadOption) (openresponses.Items, agentturn.ReasoningModels, agentturn.PersonMessages, agentturn.ItemTriggers, error) {
 	cx, err := s.Context()
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("session: context at leaf: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("session: context at leaf: %w", err)
 	}
 	items, entries := agentTranscriptOf(cx)
 	path := s.Path(s.Leaf())
@@ -2849,12 +2858,24 @@ func TranscriptMarks(s *agentsession.Session, opts ...ReadOption) (openresponses
 	// them, before a sidecar's media is resolved.
 	theirs := personsOf(path, items, entries)
 	if err := resolverFor(s, opts).items(s.ID(), items); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	produced := producedModels(path)
 	models := agentturn.ReasoningModels{}
 	persons := agentturn.PersonMessages{}
+	triggers := agentturn.ItemTriggers{}
+	byID := make(map[string]*agentsession.ItemEntry)
+	for _, e := range path {
+		if ie, ok := e.(*agentsession.ItemEntry); ok && ie.Source != nil {
+			byID[ie.ID] = ie
+		}
+	}
 	for i, item := range items {
+		if ie := byID[entries[i]]; ie != nil && strings.Contains(item.ItemType(), ":") {
+			// The source an entry holds says where the item came from,
+			// which the item alone does not: an event's origin.
+			triggers[item] = agentTrigger(ie.Source)
+		}
 		if m, ok := item.(*openresponses.Message); ok && theirs[i] {
 			persons[m] = true
 		}
@@ -2866,7 +2887,7 @@ func TranscriptMarks(s *agentsession.Session, opts ...ReadOption) (openresponses
 			models[r] = model
 		}
 	}
-	return items, models, persons, nil
+	return items, models, persons, triggers, nil
 }
 
 // personsOf reports, for each of items, which entries names, whether

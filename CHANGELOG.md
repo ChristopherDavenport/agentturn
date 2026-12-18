@@ -25,10 +25,13 @@ versions may break the API.
   transcript ending in one, `agentturn.FrameEvents` gives a transform
   that sends items to a model of its own the frames (compact's fold does),
   and `Agent.EventOrigin` says where an item came from. The origin is
-  kept in memory: a transcript seeded from a record, after a resume,
-  holds the items without it, and a frame built then names the origin as
-  one the agent no longer knows (a presentation the record holds is handed
-  back as recorded). The session recorder writes both types as item
+  not on the item: the agent keeps the trigger each item arrived under,
+  and a resumed agent is given them from the record by the session's
+  `AgentOptions` (new `agentturn.WithItemTriggers`, `Agent.SetItemTriggers`,
+  `ItemTriggers`; a tool reads the caller's with `ItemTriggersFromContext`,
+  as `tools/agent` does to seed a sub-agent), so a frame built after a
+  restart is the bytes it was before; a transcript seeded without
+  triggers names the origin of an event as one the agent no longer knows. The session recorder writes both types as item
   entries with the producer's trigger as source and maps them by the
   event's ID. Needs agenttool v0.0.39.
 - Changed (breaking, tools/a2a): the `agent.report` event's data is the

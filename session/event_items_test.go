@@ -171,8 +171,7 @@ func TestTheEventsPresentationIsHandedBackAndSurvivesAResume(t *testing.T) {
 	if len(h2) != 1 || len(h2[0]) != 1 || h2[0][0].By != "echo" {
 		t.Fatalf("handed back after the resume = %+v", h2)
 	}
-	// The origin the first frame named is not on the item, so the
-	// agent no longer knows it; the frame handed back is the recorded one.
+	// The frame handed back is the recorded one.
 	if m, ok := s2sent[0][h2[0][0].Of[0]].(*openresponses.Message); !ok || !strings.Contains(m.Text(), `[Event from tool "slow"`) {
 		t.Errorf("after the resume position %d holds %#v, want the recorded frame", h2[0][0].Of[0], s2sent[0][h2[0][0].Of[0]])
 	}
@@ -219,5 +218,58 @@ func TestAnInsertedItemDoesNotUnmapAnEvent(t *testing.T) {
 	ps := presentationsOf(s)
 	if len(ps) != 2 || ps[1].By != "other" || !slices.Equal(ps[1].Of, []string{eventEntry(t, s).ID}) {
 		t.Errorf("presentations = %+v, want other's naming the event's entry after echo's", ps)
+	}
+}
+
+// TestAResumedAgentOffersTheFrameANeverStoppedAgentDoes: after a restart
+// the agent knows from the record where each event came from, so a frame
+// it builds, for an adapter that has presented nothing of it before, is the
+// bytes the agent that took the event in built.
+func TestAResumedAgentOffersTheFrameANeverStoppedAgentDoes(t *testing.T) {
+	g := newEventRig(t, &presenter{issuer: "echo"})
+	g.runEvent(t)
+	_, sent := g.model.requests()
+	var want string
+	for _, in := range sent {
+		for _, item := range in {
+			if m, ok := item.(*openresponses.Message); ok && m.Role == openresponses.RoleUser && strings.Contains(m.Text(), "[Event from") {
+				want = m.Text()
+			}
+		}
+	}
+	if !strings.Contains(want, `[Event from tool "slow"`) || strings.Contains(want, "no longer knows") {
+		t.Fatalf("the never stopped agent's frame = %q", want)
+	}
+
+	ctx := context.Background()
+	for name, issuer := range map[string]string{"another adapter": "other"} {
+		t.Run(name, func(t *testing.T) {
+			rec2, s2, err := Resume(ctx, g.store, g.s.ID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts, err := AgentOptions(s2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			model2 := &presenter{issuer: issuer}
+			cfg := g.cfg
+			cfg.Model, cfg.ToolRecorder, cfg.PresentRequest = model2, rec2.RecordFunc(), rec2.PresentRequest
+			a2 := agentturn.New(cfg, opts...)
+			rec2.Attach(a2)
+			if end, err := a2.Prompt(ctx, openresponses.UserText("after the restart")); err != nil || end.Reason != agentturn.ReasonDone {
+				t.Fatalf("prompt: %v, %+v", err, end)
+			}
+			_, sent2 := model2.requests()
+			var got string
+			for _, item := range sent2[0] {
+				if m, ok := item.(*openresponses.Message); ok && m.Role == openresponses.RoleUser && strings.Contains(m.Text(), "[Event from") {
+					got = m.Text()
+				}
+			}
+			if got != want {
+				t.Errorf("the resumed agent's frame = %q, want %q", got, want)
+			}
+		})
 	}
 }

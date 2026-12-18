@@ -293,3 +293,103 @@ func typesOf(items openresponses.Items) []string {
 	}
 	return out
 }
+
+// TestSeededOriginsGiveTheSameOfferBytes: an agent seeded with the
+// transcript and the triggers its items arrived under offers the frame
+// the agent that took the events in offered, byte for byte, where one
+// seeded with the transcript alone names an origin it no longer knows.
+func TestSeededOriginsGiveTheSameOfferBytes(t *testing.T) {
+	g := newEventRig(t, Config{})
+	_ = g.sink.Gap(context.Background(), "")
+	_ = g.sink.Emit(context.Background(), occurrence("e1"))
+	end := g.prompt(t, "hello")
+	before := lastRequest(g.model)
+	want := offersOf(t, before)
+	if len(want) != 2 {
+		t.Fatalf("offers = %q, want the gap's and the event's", want)
+	}
+	triggers := ItemTriggers{}
+	var transcript Transcript
+	for _, it := range g.a.State().Transcript {
+		bare, _ := Unhide(it)
+		transcript = append(transcript, bare)
+	}
+	// What a record holds of each: the trigger as the session writes it
+	// and reads it back, its members as JSON.
+	for _, it := range end.Items {
+		bare, _ := Unhide(it)
+		if !isEventItem(bare) {
+			continue
+		}
+		origin, ok := g.a.EventOrigin(bare)
+		if !ok {
+			t.Fatalf("the agent does not know the origin of %s", bare.ItemType())
+		}
+		occ, _ := agenttool.EventOf(bare)
+		src := origin.trigger(occ)
+		tr := src
+		tr.Extra = map[string]any{}
+		for k, v := range src.Extra {
+			raw, _ := json.Marshal(v)
+			tr.Extra[k] = json.RawMessage(raw)
+		}
+		triggers[bare] = tr
+	}
+	if len(triggers) != 2 {
+		t.Fatalf("triggers = %d, want the gap's and the event's", len(triggers))
+	}
+	model := &taskModel{present: true}
+	seeded := New(Config{Model: model}, WithTranscript(transcript), WithItemTriggers(triggers))
+	if _, err := seeded.Prompt(context.Background(), openresponses.UserText("again")); err != nil {
+		t.Fatal(err)
+	}
+	got := offersOf(t, lastRequest(model))
+	if len(got) != len(want) {
+		t.Fatalf("seeded offers = %q, want %q", got, want)
+	}
+	for at, text := range want {
+		if got[at] != text {
+			t.Errorf("position %d: seeded offer %q, want %q", at, got[at], text)
+		}
+	}
+	// Without the triggers the origin is one the agent does not know.
+	bare := New(Config{Model: model}, WithTranscript(transcript))
+	if _, err := bare.Prompt(context.Background(), openresponses.UserText("again")); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range offersOf(t, lastRequest(model)) {
+		if strings.Contains(text, `tool "remote"`) {
+			t.Errorf("an agent seeded without triggers names the origin: %q", text)
+		}
+	}
+}
+
+// TestAToolCanSeedAnotherAgentWithTheOrigins: the triggers of the agent's
+// event items are on the context of its tools' calls.
+func TestAToolCanSeedAnotherAgentWithTheOrigins(t *testing.T) {
+	var got ItemTriggers
+	probe := agenttool.NewFunc("probe", "", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+		got = ItemTriggersFromContext(ctx)
+		return agenttool.Text("ok"), nil
+	})
+	model := &taskModel{calls: []string{"probe"}}
+	a := New(Config{Model: model, Events: true, Tools: []agenttool.Tool{probe}, ToolRecorder: noRecord})
+	p := a.openProducer(toolOrigin("remote", "c1", ""), "", nil, nil)
+	_ = p.sink().Emit(context.Background(), occurrence("e1"))
+	// The event is in the transcript once a run took it; the probe is
+	// called in a later run.
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("triggers on the call's context = %d, want the event's", len(got))
+	}
+	for item, tr := range got {
+		if o, ok := originOf(tr); !ok || o.Tool != "remote" || o.CallID != "c1" || !isEventItem(item) {
+			t.Errorf("trigger %+v for %s, want the call's", tr, item.ItemType())
+		}
+	}
+}

@@ -103,9 +103,10 @@ var (
 // emitted it, or the watched source. An event's origin is the agent's
 // to say and never the emitter's (agenttool RFC 0002, Part II, Tracing
 // an event). It is not on the event item, which holds the occurrence
-// alone: the agent keeps the trigger each item arrived under while it
-// lives ([Agent.EventOrigin]), and the item's record names it as the
-// entry's source.
+// alone: the agent keeps the trigger each item arrived under
+// ([Agent.EventOrigin]), and the item's record names it as the entry's
+// source, which a session's AgentOptions hands back to a resumed agent
+// ([WithItemTriggers]).
 //
 // Experimental: agenttool RFC 0002.
 type EventOrigin struct {
@@ -182,7 +183,7 @@ func (o EventOrigin) trigger(ev agenttool.EventOccurrence) Trigger {
 func originOf(t Trigger) (EventOrigin, bool) {
 	switch t.Kind {
 	case TriggerSourceEvent:
-		id, _ := t.Extra["source_id"].(string)
+		id := extraString(t.Extra, "source_id")
 		if id == "" {
 			return EventOrigin{}, false
 		}
@@ -192,10 +193,26 @@ func originOf(t Trigger) (EventOrigin, bool) {
 		}
 		return o, true
 	case TriggerToolEvent:
-		task, _ := t.Extra["task_id"].(string)
+		task := extraString(t.Extra, "task_id")
 		return EventOrigin{Tool: strings.TrimPrefix(t.Source, "tool:"), CallID: t.Ref, TaskID: task}, true
 	}
 	return EventOrigin{}, false
+}
+
+// extraString is the string member name of a trigger's Extra: a string,
+// or the JSON of one, as a trigger read back from a record holds its
+// members.
+func extraString(extra map[string]any, name string) string {
+	switch v := extra[name].(type) {
+	case string:
+		return v
+	case json.RawMessage:
+		var s string
+		if json.Unmarshal(v, &s) == nil {
+			return s
+		}
+	}
+	return ""
 }
 
 // itemOrigins is what the agent remembers of where its event and gap
@@ -247,6 +264,81 @@ func (o *itemOrigins) put(item openresponses.Item, t Trigger) {
 			delete(o.byID, occ.ID)
 		}
 	}
+}
+
+// ItemTriggers are the triggers items arrived under, held by item, as
+// [PersonMessages] holds a message: what a record knows of where each item
+// of a transcript it seeds came from, which the transcript alone does not
+// say. The agent uses the triggers of its event and event gap items, where
+// the frame it offers names the origin ([Agent.EventOrigin]); any other
+// item's is ignored. The session package reads them from the source of
+// each item entry.
+//
+// Experimental: agenttool RFC 0002.
+type ItemTriggers map[openresponses.Item]Trigger
+
+// WithItemTriggers tells the agent where the items of a transcript it is
+// seeded with came from, so the frame of an event after a restart names
+// the origin it named before. It applies whichever of it and
+// [WithTranscript] comes first.
+//
+// Experimental: agenttool RFC 0002.
+func WithItemTriggers(m ItemTriggers) Option {
+	return func(a *Agent) { a.eventOrigins.putAll(m) }
+}
+
+// SetItemTriggers is [WithItemTriggers] for an agent that is not running,
+// as after [Agent.SetTranscript]; it refuses a running one with
+// [ErrRunning].
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) SetItemTriggers(m ItemTriggers) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.running {
+		return ErrRunning
+	}
+	a.eventOrigins.putAll(m)
+	return nil
+}
+
+type itemTriggersKey struct{}
+
+// ItemTriggersFromContext returns the triggers the agent holds for its
+// event items, from the context of a tool's call, for a tool that seeds
+// another agent with the conversation, a sub-agent given the caller's
+// transcript, so its frames name the same origins. It is a copy; nil
+// when the call has none.
+//
+// Experimental: agenttool RFC 0002.
+func ItemTriggersFromContext(ctx context.Context) ItemTriggers {
+	o, _ := ctx.Value(itemTriggersKey{}).(*itemOrigins)
+	return o.snapshot()
+}
+
+// putAll remembers every trigger of m that belongs to an event or gap
+// item.
+func (o *itemOrigins) putAll(m ItemTriggers) {
+	for item, t := range m {
+		o.put(item, t)
+	}
+}
+
+// snapshot is a copy of the triggers held, nil for none.
+func (o *itemOrigins) snapshot() ItemTriggers {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.byPtr) == 0 {
+		return nil
+	}
+	out := make(ItemTriggers, len(o.byPtr))
+	for item, t := range o.byPtr {
+		out[item] = t
+	}
+	return out
 }
 
 // originOfItem is the origin item came from, false when the agent does
@@ -316,8 +408,10 @@ func reflectComparable(item openresponses.Item) bool { return reflect.TypeOf(ite
 // EventOrigin is where the agent knows the event item or event gap item
 // came from, the tool, call and task or the watched source: what the
 // frame it offers for the item names. It knows it from the item's
-// delivery to the agent until the process ends; a transcript seeded from
-// a record holds the items without it, and the agent says false.
+// delivery to the agent, or from the triggers the agent was seeded with
+// ([WithItemTriggers], which a session's AgentOptions gives from the
+// entries' sources); a transcript seeded without them holds the items
+// with no origin, and the agent says false.
 //
 // Experimental: agenttool RFC 0002.
 func (a *Agent) EventOrigin(item openresponses.Item) (EventOrigin, bool) {
