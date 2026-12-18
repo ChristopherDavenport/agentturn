@@ -1208,9 +1208,20 @@ func (t *Transform) join(items agentturn.Transcript, n int) agentturn.Transcript
 // from the end, moved earlier so the tail holds no function call output
 // whose call would be left behind, wherever in the tail the output is.
 // An item between a call and its output, such as an extension item an
-// adapter emits after the call, does not separate them.
+// adapter emits after the call, does not separate them. A late output
+// ([openresponses.ItemLate]) of a call that has another output does not
+// hold its call either: the call's own output answers it, and the
+// adapter frames a late output whose call is not in the request. A late
+// output that is the only output of its call pulls the call in, as any
+// output does.
 func (t *Transform) split(items agentturn.Transcript) int {
 	split := max(len(items)-t.keepLast, 0)
+	outputs := map[string]int{}
+	for _, item := range items {
+		if o, ok := item.(*openresponses.FunctionCallOutput); ok {
+			outputs[o.CallID]++
+		}
+	}
 	calls := map[string]int{}
 	for i, item := range items[:split] {
 		if c, ok := item.(*openresponses.FunctionCall); ok {
@@ -1223,6 +1234,9 @@ func (t *Transform) split(items agentturn.Transcript) int {
 	// ones a move of the split brought into it included.
 	for i := len(items) - 1; i >= split; i-- {
 		if o, ok := items[i].(*openresponses.FunctionCallOutput); ok {
+			if _, late := openresponses.ItemLate(o); late && outputs[o.CallID] > 1 {
+				continue
+			}
 			if at, ok := calls[o.CallID]; ok && at < split {
 				split = at
 			}

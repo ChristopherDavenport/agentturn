@@ -153,6 +153,9 @@ func TestSplitKeepsCallsWithOutputs(t *testing.T) {
 		return &openresponses.FunctionCall{CallID: id, Name: "f", Arguments: "{}"}
 	}
 	output := func(id string) openresponses.Item { return openresponses.NewFunctionCallOutput(id, "o") }
+	late := func(id string) openresponses.Item {
+		return openresponses.MarkLate(openresponses.NewFunctionCallOutput(id, "o"), openresponses.LateCompleted, "t")
+	}
 	ext := &openresponses.UnknownItem{Type: "x:ext", Raw: json.RawMessage(`{"type":"x:ext"}`)}
 	transcript := agentturn.Transcript{
 		openresponses.UserText("u"),
@@ -174,6 +177,8 @@ func TestSplitKeepsCallsWithOutputs(t *testing.T) {
 		{"an output deeper in the tail", agentturn.Transcript{openresponses.UserText("u"), call("c"), ext, ext, output("c"), openresponses.AssistantText("a")}, 3, 1},
 		{"parallel calls, the first one's output last", agentturn.Transcript{openresponses.UserText("u"), call("a"), call("b"), output("b"), ext, output("a")}, 3, 1},
 		{"a move brings in an output of an earlier call", agentturn.Transcript{openresponses.UserText("u"), call("a"), openresponses.AssistantText("a"), call("b"), output("a"), ext, output("b")}, 1, 1},
+		{"a late output of a call that has its own output stays behind", agentturn.Transcript{openresponses.UserText("u"), call("c"), output("c"), openresponses.AssistantText("a"), openresponses.UserText("u2"), late("c")}, 2, 4},
+		{"a late output that is the only output of its call pulls it in", agentturn.Transcript{openresponses.UserText("u"), call("c"), openresponses.AssistantText("a"), openresponses.UserText("u2"), late("c")}, 2, 1},
 		{"an output whose call is not in the transcript", agentturn.Transcript{openresponses.UserText("u"), ext, output("gone")}, 1, 2},
 	}
 	for _, tc := range cases {
