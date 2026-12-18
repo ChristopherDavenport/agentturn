@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.57 - 2026-12-18
 
 - Added (experimental, agenttool RFC 0002): a tool's error result is
   carried on the output item. A function call output the loop appends for
