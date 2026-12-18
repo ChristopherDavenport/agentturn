@@ -1331,3 +1331,122 @@ func TestACutCallsTaskIsNotMarkedInterim(t *testing.T) {
 		t.Errorf("tasks = %d, want the cut call's task left running", n)
 	}
 }
+
+// flakyOnce fails the first request after arm with a retryable error.
+type flakyOnce struct {
+	*taskModel
+	mu    sync.Mutex
+	armed bool
+}
+
+func (m *flakyOnce) CreateStream(ctx context.Context, req openresponses.Request, sink openresponses.EventSink) error {
+	m.mu.Lock()
+	fail := m.armed
+	m.armed = false
+	m.mu.Unlock()
+	if fail {
+		m.taskModel.mu.Lock()
+		m.taskModel.full = append(m.taskModel.full, req)
+		m.taskModel.mu.Unlock()
+		return openresponses.TooManyRequests("rate", "rate limited")
+	}
+	return m.taskModel.CreateStream(ctx, req, sink)
+}
+
+// TestARevisionThatReturnsADecodedCopyLeavesNoStaleOffer: the retry's
+// revision round-trips the request through JSON, so its offers come back
+// decoded, and drops an item from the front of the input, which moves
+// every position. The request sent holds the loop's offer for the late
+// output at its new position and none at the old one.
+func TestARevisionThatReturnsADecodedCopyLeavesNoStaleOffer(t *testing.T) {
+	release := make(chan struct{})
+	model := &flakyOnce{taskModel: &taskModel{}}
+	a := New(Config{Model: model, Tools: []agenttool.Tool{slowTool(release)}, Tasks: true,
+		// A frame with a member that does not come back from JSON as it
+		// went in, so a decoded offer is not equal to the loop's own.
+		FrameLateResult: func(l LateResult) (openresponses.Item, error) {
+			m := openresponses.UserText("framed " + l.CallID)
+			m.Extra = map[string]any{"n": 1}
+			return m, nil
+		},
+		Retry: Retry{MaxAttempts: 2, Backoff: func(int, error) time.Duration { return 0 },
+			Revise: func(_ int, req *openresponses.Request, _ error) *openresponses.Request {
+				data, err := json.Marshal(*req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var cp openresponses.Request
+				if err := json.Unmarshal(data, &cp); err != nil {
+					t.Fatal(err)
+				}
+				cp.Input = cp.Input[1:]
+				return &cp
+			}}})
+	results := lateResults(a)
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	_, _, _ = next(t, results, "the late result").settled(t)
+	model.mu.Lock()
+	model.armed = true
+	model.mu.Unlock()
+	if end, err := a.Prompt(context.Background(), openresponses.UserText("again")); err != nil || end.Reason != ReasonDone {
+		t.Fatalf("prompt: %v, %+v", err, end)
+	}
+	reqs := model.requestsFull()
+	first, sent := reqs[len(reqs)-2], reqs[len(reqs)-1]
+	if len(sent.Input) != len(first.Input)-1 {
+		t.Fatalf("the revision left %d items of %d", len(sent.Input), len(first.Input))
+	}
+	offers, err := openresponses.RequestOffers(sent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := -1
+	for i, item := range sent.Input {
+		if _, late := openresponses.ItemLate(item); late {
+			at = i
+		}
+	}
+	if len(offers) != 1 || len(offers[0].Of) != 1 || offers[0].Of[0] != at {
+		t.Errorf("offers = %+v, want the one for the late output at %d", offers, at)
+	}
+}
+
+// TestAHooksOffersSurviveARevision: an offer BeforeModelCall set for a
+// position of its own stays on a revised request that keeps the member
+// as it was, beside the loop's.
+func TestAHooksOffersSurviveARevision(t *testing.T) {
+	release := make(chan struct{})
+	model := &flakyOnce{taskModel: &taskModel{}}
+	a := New(Config{Model: model, Tools: []agenttool.Tool{slowTool(release)}, Tasks: true,
+		BeforeModelCall: func(_ context.Context, req *openresponses.Request) error {
+			if len(req.Input) > 0 {
+				*req = openresponses.WithOffers(*req, []openresponses.Presentation{{Of: []int{0}, Items: openresponses.Items{openresponses.UserText("hook's")}}})
+			}
+			return nil
+		},
+		Retry: Retry{MaxAttempts: 2, Backoff: func(int, error) time.Duration { return 0 },
+			Revise: func(_ int, req *openresponses.Request, _ error) *openresponses.Request { return nil }}})
+	results := lateResults(a)
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	_, _, _ = next(t, results, "the late result").settled(t)
+	model.mu.Lock()
+	model.armed = true
+	model.mu.Unlock()
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("again")); err != nil {
+		t.Fatal(err)
+	}
+	reqs := model.requestsFull()
+	offers, err := openresponses.RequestOffers(reqs[len(reqs)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(offers) != 2 {
+		t.Errorf("offers = %+v, want the loop's for the late output and the hook's for position 0", offers)
+	}
+}

@@ -1874,40 +1874,58 @@ func (r *runner) presented(ctx context.Context, req openresponses.Request) openr
 // give, at the item's position in req.Input
 // ([openresponses.WithOffers]). The offers are made from the transcript
 // each time a request is built and stored nowhere, and the frame is
-// built from the item alone while the process lives, so the same item
-// is offered the same bytes on every request. An offer the loop made
-// for an earlier input of the request is taken off first; one a hook
-// put there for a position this request offers none for stays.
+// built from the item alone, so the same item is offered the same bytes
+// on every request.
+//
+// The offers a hook set are the member as it stands when the request is
+// built, after BeforeModelCall, before the loop adds its own: the first
+// call for a built request takes them as the hook's, and the loop's are
+// the entries it puts before them. The loop never tells its own entries
+// from the hook's by comparing them. A request revised or built anew for
+// a retry or a fold is offered again from the hook's offers of its
+// build, each kept only if every position it names is in the new input
+// and the loop's fresh offers do not take it, or, when the revision
+// left the member in the form WithOffers wrote it, from the entries that
+// follow the loop's own; a revision that returned a decoded copy, or
+// cut the list, is read from the build's list. An entry whose positions
+// exceed the new input, or overlap a position the loop offers, is
+// dropped, and the loop's offers are made again.
 func (r *runner) offerLate(req openresponses.Request, b *built, tools agenttool.Set) openresponses.Request {
 	ours := r.lateOffers(req.Input, tools)
-	// The member as WithOffers set it holds the loop's own entries as
-	// they were made; one a hook set in another form is decoded.
-	existing, isList := req.Extra[openresponses.MemberOffers].([]openresponses.Presentation)
-	if !isList {
-		var err error
-		if existing, err = openresponses.RequestOffers(req); err != nil {
-			// A member the loop cannot read is the hook's; the adapter
-			// refuses it as it would any malformed member.
-			return req
+	var hook []openresponses.Presentation
+	if !b.offerMade {
+		// The member as BeforeModelCall left it.
+		list, isList := req.Extra[openresponses.MemberOffers].([]openresponses.Presentation)
+		if !isList {
+			var err error
+			if list, err = openresponses.RequestOffers(req); err != nil {
+				// A member the loop cannot read is the hook's; the
+				// adapter refuses it as it would any malformed member.
+				return req
+			}
 		}
-	}
-	var kept []openresponses.Presentation
-	for _, p := range existing {
-		if !slices.ContainsFunc(b.offered, func(o openresponses.Presentation) bool { return reflect.DeepEqual(o, p) }) {
-			kept = append(kept, p)
+		b.hook, b.offerMade = list, true
+		hook = list
+	} else {
+		hook = b.hook
+		if list, ok := req.Extra[openresponses.MemberOffers].([]openresponses.Presentation); ok && len(list) >= b.own {
+			hook = list[b.own:]
 		}
-	}
-	b.offered = ours
-	if len(ours) == 0 && len(kept) == len(existing) {
-		return req
+		hook = slices.DeleteFunc(slices.Clone(hook), func(p openresponses.Presentation) bool {
+			return slices.ContainsFunc(p.Of, func(pos int) bool { return pos >= len(req.Input) })
+		})
 	}
 	merged := slices.Clone(ours)
-	for _, p := range kept {
-		if !slices.ContainsFunc(merged, func(o openresponses.Presentation) bool {
+	for _, p := range hook {
+		if !slices.ContainsFunc(ours, func(o openresponses.Presentation) bool {
 			return slices.ContainsFunc(p.Of, func(pos int) bool { return slices.Contains(o.Of, pos) })
 		}) {
 			merged = append(merged, p)
 		}
+	}
+	b.own = len(ours)
+	if len(merged) == 0 && req.Extra[openresponses.MemberOffers] == nil {
+		return req
 	}
 	return openresponses.WithOffers(req, merged)
 }
@@ -1981,11 +1999,13 @@ func foldedAway(q *quarantine, transcript, sent Transcript) bool {
 type built struct {
 	filtered Transcript
 	input    openresponses.Items
-	// offered is what the loop offered on the request in the place of
-	// its late outputs ([runner.offerLate]), so a request revised takes
-	// its own offers off before it makes them again for the input it
-	// now carries.
-	offered []openresponses.Presentation
+	// hook is the offers a hook set on the request when it was built, and
+	// own how many entries the loop put before them ([runner.offerLate]),
+	// so a request revised is offered again from them; offerMade says the
+	// request was offered once.
+	hook      []openresponses.Presentation
+	own       int
+	offerMade bool
 }
 
 // forModel returns req with its input rebuilt for model when req still
@@ -2145,7 +2165,7 @@ func (r *runner) modelTurn(ctx context.Context, tools agenttool.Set) (*openrespo
 				// The input is the revision's own: the offers made for
 				// it are the loop's to make again.
 				next = r.presented(ctx, r.offerLate(next, &b, tools))
-				nb.offered = b.offered
+				nb.hook, nb.own, nb.offerMade = b.hook, b.own, true
 			}
 			if !sameItems(next.Input, req.Input) {
 				if err := r.emit(&ModelRetry{RunID: r.runID, Turn: r.turn, Attempt: call, Err: err, Request: next, Quarantined: r.quarantined()}); err != nil {
