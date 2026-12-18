@@ -34,9 +34,10 @@
 // (agenttool.EventsFrom), which agentturn keeps open for the task under
 // Config.Events: the calling agent reads each answer at once, and an
 // idle one is woken by it when the call's consent is not empty. The
-// event's data names the agent, the A2A task and the text, cut at
-// [ReportTextBytes] with a line saying how much is shown: what is cut
-// is delivered nowhere, and can be asked of the agent. The task's final
+// event's data is the report whole and structured (see [ReportEvent]):
+// the agent, the A2A task and context, the state, the text and the
+// artifacts that gained something, none of it cut: the frame the model
+// reads cuts the payload, saying so. The task's final
 // result is the answers since the last report, so none is in neither
 // (the final message is not repeated when it ends that text), and a
 // report the emit fails for stays in it. A call that is the work of a
@@ -1076,6 +1077,11 @@ type outcome struct {
 	heldID      string
 	heldNew     bool
 	reportedLen map[a2a.ArtifactID]int
+	// reportedParts is how many parts of each artifact that are not text
+	// a report carried, and gained what the last report took, as the
+	// report's artifacts.
+	reportedParts map[a2a.ArtifactID]int
+	gained        []map[string]any
 	// partial says the call has handed its task back or has reported: the
 	// answers up to the last boundary are with the reports or the call's
 	// first result, so the final result is what came since (result,

@@ -2,6 +2,7 @@ package a2a
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -26,24 +27,30 @@ import (
 // an idle one is woken by it as a local task's event wakes it.
 
 // ReportEvent is the name of the event that carries one of a held remote
-// task's further answers. Its data is a JSON object with the members
-// "agent" (the remote agent's name), "task" (the A2A task's ID) and
-// "text" (the answer), cut at ReportTextBytes with a line saying how much
-// of it is shown. The cut text is delivered nowhere else: the call's final
-// result holds the answers that came after the last report, not this one's
-// rest, which the agent can be asked for.
+// task's further answers. Its data is a JSON object, the report whole:
 //
-// A report is a sub-agent's working answer, so the cut is generous. The
-// agent's default frame for an event, agentturn.EventItem, cuts the
-// event's compact JSON at agentturn.EventPayloadBytes, which is under
-// ReportTextBytes, and says where it cut: a host that wants long reports
-// read whole sets agentturn.Config.FrameEvent.
+//   - "agent": the remote agent's name, and "task": the A2A task's ID;
+//   - "context_id": the A2A context's ID, when the task named one;
+//   - "state": the task's state when the report ended, such as "working";
+//   - "message_id": the ID of the held status's message, when it had one;
+//   - "text": the answer since the last report, whole;
+//   - "artifacts": the artifacts that gained something since the last
+//     report, each {"artifact_id", "name" and "description" when it has
+//     them, "parts"}. A part is {"kind": "text", "text"} for the text
+//     gained (the same text as "text", by artifact), {"kind": "file",
+//     "media_type", "name", and "uri" or "bytes": the byte count, never
+//     the bytes} or {"kind": "data", "data"} for a structured part, kept
+//     as it is.
+//
+// Nothing of it is cut: what the model is sent is the frame's, which
+// agentturn's default frame for an event, agentturn.EventItem, cuts at
+// agentturn.EventPayloadBytes, saying where; a host that wants long
+// reports read whole sets agentturn.Config.FrameEvent. The A2A status of
+// a held task holds no more than its state, message and artifacts: the
+// status message's own text and parts are what the task waits on and are
+// no answer, so they are not carried; neither are an artifact's
+// extensions and metadata, nor the status's timestamp.
 const ReportEvent = "agent.report"
-
-// ReportTextBytes is the most text of one report an event carries, cut at
-// a character with a line saying so; 16 KiB, which agentturn's default
-// event frame shows only the start of (EventPayloadBytes).
-const ReportTextBytes = 16 << 10
 
 // noteHeld applies a held status's message ID: the status is a new one,
 // the end of a report, when its ID is not the last one seen.
@@ -73,7 +80,11 @@ func (o *outcome) sinceReport() string {
 	if o.reportedLen == nil {
 		o.reportedLen = map[a2a.ArtifactID]int{}
 	}
+	if o.reportedParts == nil {
+		o.reportedParts = map[a2a.ArtifactID]int{}
+	}
 	var pieces []string
+	o.gained = nil
 	for _, a := range o.artifacts {
 		text := partsText(a.Parts)
 		from := o.reportedLen[a.ID]
@@ -84,11 +95,70 @@ func (o *outcome) sinceReport() string {
 			from++
 		}
 		o.reportedLen[a.ID] = len(text)
-		if s := strings.TrimSpace(text[from:]); s != "" {
+		var parts []map[string]any
+		s := strings.TrimSpace(text[from:])
+		if s != "" {
 			pieces = append(pieces, s)
+			parts = append(parts, map[string]any{"kind": "text", "text": s})
+		}
+		// The parts that are not text, the ones this report has not
+		// carried: their number is the mark.
+		seen, others := o.reportedParts[a.ID], 0
+		for _, p := range a.Parts {
+			if _, isText := p.(a2a.TextPart); isText {
+				continue
+			}
+			if others++; others > seen {
+				parts = append(parts, reportPart(p))
+			}
+		}
+		o.reportedParts[a.ID] = others
+		if len(parts) > 0 {
+			art := map[string]any{"artifact_id": string(a.ID), "parts": parts}
+			if a.Name != "" {
+				art["name"] = a.Name
+			}
+			if a.Description != "" {
+				art["description"] = a.Description
+			}
+			o.gained = append(o.gained, art)
 		}
 	}
 	return strings.Join(pieces, "\n\n")
+}
+
+// reportPart is a part that is not text in the form a report carries it:
+// a file by its media type, name and uri, or the count of its bytes and
+// never the bytes; a structured part as it is.
+func reportPart(p a2a.Part) map[string]any {
+	switch v := p.(type) {
+	case a2a.FilePart:
+		out := map[string]any{"kind": "file"}
+		switch f := v.File.(type) {
+		case a2a.FileURI:
+			out["uri"] = f.URI
+			setIf(out, "media_type", f.MimeType)
+			setIf(out, "name", f.Name)
+		case a2a.FileBytes:
+			n := len(f.Bytes)
+			if raw, err := base64.StdEncoding.DecodeString(f.Bytes); err == nil {
+				n = len(raw)
+			}
+			out["bytes"] = n
+			setIf(out, "media_type", f.MimeType)
+			setIf(out, "name", f.Name)
+		}
+		return out
+	case a2a.DataPart:
+		return map[string]any{"kind": "data", "data": v.Data}
+	}
+	return map[string]any{"kind": fmt.Sprintf("%T", p)}
+}
+
+func setIf(m map[string]any, k, v string) {
+	if v != "" {
+		m[k] = v
+	}
 }
 
 // reportHeld is told the outcome has absorbed an event of a task the call
@@ -115,24 +185,20 @@ func (c *callState) reportHeld(ctx context.Context, out *outcome) {
 	if !ok {
 		return
 	}
-	before := maps.Clone(out.reportedLen)
+	before, beforeParts := maps.Clone(out.reportedLen), maps.Clone(out.reportedParts)
 	text := out.sinceReport()
-	if text == "" {
+	if text == "" && len(out.gained) == 0 {
 		return
 	}
-	full := len(text)
-	if full > ReportTextBytes {
-		cut := ReportTextBytes
-		for cut > 0 && !utf8.RuneStart(text[cut]) {
-			cut--
-		}
-		text = fmt.Sprintf("%s\n[cut: %d of %d bytes shown; the rest was not delivered and can be asked of the agent]", text[:cut], cut, full)
-	}
 	data, err := json.Marshal(struct {
-		Agent string `json:"agent"`
-		Task  string `json:"task"`
-		Text  string `json:"text"`
-	}{c.remote.agentName(), string(out.taskID), text})
+		Agent     string           `json:"agent"`
+		Task      string           `json:"task"`
+		ContextID string           `json:"context_id,omitempty"`
+		State     string           `json:"state,omitempty"`
+		MessageID string           `json:"message_id,omitempty"`
+		Text      string           `json:"text"`
+		Artifacts []map[string]any `json:"artifacts,omitempty"`
+	}{c.remote.agentName(), string(out.taskID), out.contextID, string(out.state), out.heldID, text, out.gained})
 	if err == nil {
 		c.reports++
 		err = sink.Emit(ctx, agenttool.EventOccurrence{
@@ -145,6 +211,6 @@ func (c *callState) reportHeld(ctx context.Context, out *outcome) {
 	if err != nil {
 		// Nobody was told: the text stays unreported, so the call's final
 		// result holds it.
-		out.reportedLen = before
+		out.reportedLen, out.reportedParts = before, beforeParts
 	}
 }

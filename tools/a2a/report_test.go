@@ -90,16 +90,18 @@ func (callerModel) CreateStream(_ context.Context, req openresponses.Request, si
 		return em.Complete()
 	}
 	switch it := req.Input[len(req.Input)-1].(type) {
+	case *openresponses.UnknownItem:
+		// An event, which the agent delivers as an item of its own.
+		if it.Type == agenttool.EventItemType {
+			return say("event: seen")
+		}
 	case *openresponses.FunctionCallOutput:
+		if _, late := openresponses.ItemLate(it); late {
+			return say("late: " + it.Output.Text[strings.LastIndex(it.Output.Text, "\n")+1:])
+		}
 		return say("first: " + it.Output.Text)
 	case *openresponses.Message:
 		text := it.Text()
-		switch {
-		case strings.Contains(text, "[Event from"):
-			return say("event: seen")
-		case strings.Contains(text, "late result"):
-			return say("late: " + text[strings.LastIndex(text, "\n")+1:])
-		}
 		w, err := em.FunctionCall("", "worker")
 		if err != nil {
 			return err
@@ -192,15 +194,31 @@ func newReportRigWith(t *testing.T, consent string, asWork bool, jobs ...string)
 		Consent: func(context.Context, agentturn.ConsentCall) string { return consent },
 		// No record, no consent.
 		ToolRecorder: func(context.Context, *agenttool.Record) error { return nil },
-		FrameEvent: func(de agentturn.DeliveredEvent) (openresponses.Item, error) {
-			rig.framed <- de
-			return agentturn.EventItem(de)
-		},
 	})
 	t.Cleanup(func() { _, _ = rig.a.CloseTasks(context.Background()) })
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
 	rig.ctx = ctx
+	// The events the agent takes in: the event whole and where the agent
+	// knows it came from, seen as it waits in the agent's queue or is
+	// taken by a run.
+	go func() {
+		seen := map[string]bool{}
+		for ctx.Err() == nil {
+			st := rig.a.State()
+			for _, items := range []openresponses.Items{st.Queued, openresponses.Items(st.Transcript)} {
+				for _, it := range items {
+					bare, _ := agentturn.Unhide(it)
+					if occ, ok := agenttool.EventOf(bare); ok && !seen[occ.ID] {
+						seen[occ.ID] = true
+						origin, _ := rig.a.EventOrigin(bare)
+						rig.framed <- agentturn.DeliveredEvent{Event: occ, Origin: origin}
+					}
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
 	end, err := rig.a.Prompt(ctx, openresponses.UserText("go"))
 	if err != nil {
 		t.Fatal(err)
@@ -225,17 +243,29 @@ func newReportRigWith(t *testing.T, consent string, asWork bool, jobs ...string)
 	return rig
 }
 
+// stringMembers are the members of a report's data that are strings.
+func stringMembers(t *testing.T, raw json.RawMessage) map[string]string {
+	t.Helper()
+	var all map[string]any
+	if err := json.Unmarshal(raw, &all); err != nil {
+		t.Fatalf("event data %s: %v", raw, err)
+	}
+	out := map[string]string{}
+	for k, v := range all {
+		if s, ok := v.(string); ok {
+			out[k] = s
+		}
+	}
+	return out
+}
+
 // report waits for the next event the agent framed and returns it and
 // its data.
 func (r *reportRig) report(t *testing.T) (agentturn.DeliveredEvent, map[string]string) {
 	t.Helper()
 	select {
 	case de := <-r.framed:
-		var data map[string]string
-		if err := json.Unmarshal(de.Event.Data, &data); err != nil {
-			t.Fatalf("event data %s: %v", de.Event.Data, err)
-		}
-		return de, data
+		return de, stringMembers(t, de.Event.Data)
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for a report")
 	}
@@ -260,6 +290,16 @@ func (r *reportRig) texts() []string {
 		}
 	}
 	return out
+}
+
+// hasEventItem says the agent's transcript holds an event item.
+func (r *reportRig) hasEventItem() bool {
+	for _, it := range r.a.State().Transcript {
+		if bare, _ := agentturn.Unhide(it); bare.ItemType() == agenttool.EventItemType {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *reportRig) has(sub string) bool {
@@ -317,7 +357,7 @@ func TestAHeldTasksFurtherAnswerReachesTheCallerAtOnce(t *testing.T) {
 			if _, err := rig.a.Prompt(rig.ctx, openresponses.UserText("hello")); err != nil {
 				t.Fatal(err)
 			}
-			if !rig.has("[Event from") || !rig.has("event: seen") {
+			if !rig.hasEventItem() || !rig.has("event: seen") {
 				t.Errorf("the next run did not take the event: %q", rig.texts())
 			}
 		})
@@ -445,9 +485,9 @@ func TestAResumedTaskReportsFurtherAnswersByPolling(t *testing.T) {
 	close(rig.release["a"])
 	waitFor(t, "the report", func() bool { return len(sink.events()) > 0 })
 	ev := sink.events()[0]
-	var data map[string]string
-	if err := json.Unmarshal(ev.Data, &data); err != nil || ev.Name != ReportEvent || ev.ID != rig.task.ID()+"/report/1" || data["text"] != "late: a done" {
-		t.Errorf("event %+v data %v err %v, want the answer, reported once", ev, data, err)
+	data := stringMembers(t, ev.Data)
+	if ev.Name != ReportEvent || ev.ID != rig.task.ID()+"/report/1" || data["text"] != "late: a done" {
+		t.Errorf("event %+v data %v, want the answer, reported once", ev, data)
 	}
 	time.Sleep(3 * MinPollInterval)
 	if got := sink.events(); len(got) != 1 {
@@ -701,25 +741,24 @@ func TestAnAnswerIsInAReportOrTheFinalResult(t *testing.T) {
 	}
 }
 
-// TestALongReportIsCutAtTheLimitAndTheDefaultFrameCutsItAgain: a report
-// over ReportTextBytes is cut at a character with a line saying so, and
-// agentturn's default frame of the event, which shows only
-// EventPayloadBytes of the compact JSON, cuts it again at a character and
-// says it did, so the model reads the start of the answer and that more
-// exists.
-func TestALongReportIsCutAtTheLimitAndTheDefaultFrameCutsItAgain(t *testing.T) {
+// TestALongReportIsWholeAndTheDefaultFrameCutsIt: a report is carried
+// whole, however long, and agentturn's default frame of the event, which
+// shows only EventPayloadBytes of the compact JSON, cuts it at a
+// character and says it did, so the model reads the start of the answer
+// and that more exists.
+func TestALongReportIsWholeAndTheDefaultFrameCutsIt(t *testing.T) {
 	const task = a2a.TaskID("t1")
 	info := a2a.TaskInfo{TaskID: task, ContextID: "ctx"}
 	held := a2a.NewMessageForTask(a2a.MessageRoleAgent, info, a2a.TextPart{Text: "held"})
 	held.ID = "h1"
 	held.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
 	// Three-byte characters, so a cut a byte early or late splits one.
-	long := strings.Repeat("é€", ReportTextBytes)
+	long := strings.Repeat("é€", 16<<10)
 	short := strings.Repeat("x", 100)
 	for _, tc := range []struct {
 		name    string
 		text    string
-		wantCut bool
+		wantCut bool // the default frame cuts it
 	}{
 		{"under the limit", short, false},
 		{"over the limit", long, true},
@@ -738,11 +777,7 @@ func TestALongReportIsCutAtTheLimitAndTheDefaultFrameCutsItAgain(t *testing.T) {
 			if len(evs) != 1 {
 				t.Fatalf("events = %d, want 1", len(evs))
 			}
-			var data map[string]string
-			if err := json.Unmarshal(evs[0].Data, &data); err != nil {
-				t.Fatal(err)
-			}
-			text := data["text"]
+			text := stringMembers(t, evs[0].Data)["text"]
 			if !utf8.ValidString(text) {
 				t.Fatalf("the report's text is not valid UTF-8")
 			}
@@ -752,15 +787,9 @@ func TestALongReportIsCutAtTheLimitAndTheDefaultFrameCutsItAgain(t *testing.T) {
 				}
 				return
 			}
-			body, note, ok := strings.Cut(text, "\n[cut: ")
-			if !ok || !strings.HasSuffix(note, "bytes shown; the rest was not delivered and can be asked of the agent]") {
-				t.Fatalf("the report carries no cut line: ...%q", text[len(text)-80:])
-			}
-			if len(body) > ReportTextBytes || len(body) < ReportTextBytes-3 || !strings.HasPrefix(long, body) {
-				t.Errorf("the report's text is %d bytes, want the first %d bytes of the answer, cut at a character", len(body), ReportTextBytes)
-			}
-			if !strings.HasPrefix(note, fmt.Sprintf("%d of %d bytes", len(body), len(long))) {
-				t.Errorf("cut line %q, want %d of %d bytes", note, len(body), len(long))
+			// The report is whole: the cut is the frame's.
+			if text != tc.text {
+				t.Fatalf("report text = %d bytes, want the whole %d", len(text), len(tc.text))
 			}
 
 			// The default frame shows the start of it and says it cut.
@@ -791,7 +820,7 @@ func TestALongReportIsCutAtTheLimitAndTheDefaultFrameCutsItAgain(t *testing.T) {
 			if len(payload) > agentturn.EventPayloadBytes || len(payload) < agentturn.EventPayloadBytes-3 {
 				t.Errorf("the frame shows %d bytes of the payload, want %d at a character", len(payload), agentturn.EventPayloadBytes)
 			}
-			if !strings.HasPrefix(payload, `{"agent":"W","task":"t1","text":"é€é€`) {
+			if !strings.HasPrefix(payload, `{"agent":"W","task":"t1","context_id":"ctx","state":"working","message_id":"h1","text":"é€é€`) {
 				t.Errorf("the frame starts %q, want the report's start", payload[:60])
 			}
 			if !strings.HasPrefix(rest, fmt.Sprintf("%d of ", len(payload))) {
@@ -887,4 +916,97 @@ func TestACallThatIsATasksWorkReportsEveryHeldStatus(t *testing.T) {
 			t.Errorf("a call that is no task's reported: %+v", sink.events())
 		}
 	})
+}
+
+// TestAReportCarriesTheWholeStructure: the event's data holds the A2A
+// context, the state, the status message's ID and the artifacts that
+// gained something, with the parts that are not text in a structured
+// form: a file by its media type, name and uri or the count of its bytes,
+// never the bytes, and a data part as it is. A later report carries only
+// what the artifacts gained since.
+func TestAReportCarriesTheWholeStructure(t *testing.T) {
+	const task = a2a.TaskID("t1")
+	info := a2a.TaskInfo{TaskID: task, ContextID: "ctx"}
+	held := func(id string) *a2a.Message {
+		m := a2a.NewMessageForTask(a2a.MessageRoleAgent, info, a2a.TextPart{Text: "held"})
+		m.ID = id
+		m.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+		return m
+	}
+	sink := &fakeSink{}
+	ctx := agenttool.ContextWithEvents(context.Background(), sink)
+	c := &callState{remote: &remote{name: "w", agent: "W"}, handed: true}
+	var out outcome
+	ev := a2a.NewArtifactEvent(info, a2a.TextPart{Text: "the answer"},
+		a2a.FilePart{File: a2a.FileURI{FileMeta: a2a.FileMeta{MimeType: "image/png", Name: "a.png"}, URI: "https://x.example/a.png"}},
+		a2a.FilePart{File: a2a.FileBytes{FileMeta: a2a.FileMeta{MimeType: "text/plain", Name: "b.txt"}, Bytes: "aGVsbG8="}},
+		a2a.DataPart{Data: map[string]any{"rows": float64(3)}})
+	ev.Artifact.ID, ev.Artifact.Name, ev.Artifact.Description = "m1", "result", "the output"
+	out.absorb(ev)
+	out.absorb(a2a.NewStatusUpdateEvent(info, a2a.TaskStateWorking, held("h1")))
+	c.reportHeld(ctx, &out)
+	evs := sink.events()
+	if len(evs) != 1 {
+		t.Fatalf("events = %d, want 1", len(evs))
+	}
+	var data struct {
+		Agent, Task, Text           string
+		ContextID, State, MessageID string
+		Artifacts                   []struct {
+			ArtifactID  string           `json:"artifact_id"`
+			Name        string           `json:"name"`
+			Description string           `json:"description"`
+			Parts       []map[string]any `json:"parts"`
+		} `json:"artifacts"`
+	}
+	raw := strings.NewReplacer(`"context_id"`, `"contextid"`, `"message_id"`, `"messageid"`).Replace(string(evs[0].Data))
+	if err := json.Unmarshal([]byte(raw), &data); err != nil {
+		t.Fatal(err)
+	}
+	if data.Agent != "W" || data.Task != "t1" || data.ContextID != "ctx" || data.State != "working" || data.MessageID != "h1" || data.Text != "the answer" {
+		t.Errorf("report = %+v", data)
+	}
+	if len(data.Artifacts) != 1 || data.Artifacts[0].ArtifactID != "m1" || data.Artifacts[0].Name != "result" || data.Artifacts[0].Description != "the output" {
+		t.Fatalf("artifacts = %+v", data.Artifacts)
+	}
+	parts := data.Artifacts[0].Parts
+	want := []map[string]any{
+		{"kind": "text", "text": "the answer"},
+		{"kind": "file", "uri": "https://x.example/a.png", "media_type": "image/png", "name": "a.png"},
+		{"kind": "file", "bytes": float64(5), "media_type": "text/plain", "name": "b.txt"},
+		{"kind": "data", "data": map[string]any{"rows": float64(3)}},
+	}
+	if len(parts) != len(want) {
+		t.Fatalf("parts = %v, want %v", parts, want)
+	}
+	for i := range want {
+		a, _ := json.Marshal(parts[i])
+		b, _ := json.Marshal(want[i])
+		if string(a) != string(b) {
+			t.Errorf("part %d = %s, want %s", i, a, b)
+		}
+	}
+	if strings.Contains(string(evs[0].Data), "aGVsbG8") {
+		t.Errorf("the report carries the file's bytes: %s", evs[0].Data)
+	}
+
+	// The artifact grows by text; the files and the data are not again.
+	more := a2a.NewArtifactEvent(info, a2a.TextPart{Text: " and more"}, a2a.FilePart{File: a2a.FileURI{URI: "https://x.example/a.png"}},
+		a2a.FilePart{File: a2a.FileBytes{Bytes: "aGVsbG8="}}, a2a.DataPart{Data: map[string]any{"rows": float64(3)}})
+	more.Artifact.ID = "m1"
+	out.absorb(more)
+	out.absorb(a2a.NewStatusUpdateEvent(info, a2a.TaskStateWorking, held("h2")))
+	c.reportHeld(ctx, &out)
+	evs = sink.events()
+	if len(evs) != 2 {
+		t.Fatalf("events = %d, want 2", len(evs))
+	}
+	var second map[string]any
+	if err := json.Unmarshal(evs[1].Data, &second); err != nil {
+		t.Fatal(err)
+	}
+	arts, _ := second["artifacts"].([]any)
+	if second["text"] != "and more" || len(arts) != 1 || len(arts[0].(map[string]any)["parts"].([]any)) != 1 {
+		t.Errorf("second report = %s, want the text gained alone", evs[1].Data)
+	}
 }

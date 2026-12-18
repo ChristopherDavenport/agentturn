@@ -309,6 +309,18 @@ func FrameEvents(ctx context.Context, items openresponses.Items) openresponses.I
 
 func reflectComparable(item openresponses.Item) bool { return reflect.TypeOf(item).Comparable() }
 
+// EventOrigin is where the agent knows the event item or event gap item
+// came from, the tool, call and task or the watched source: what the
+// frame it offers for the item names. It knows it from the item's
+// delivery to the agent until the process ends; a transcript seeded from
+// a record holds the items without it, and the agent says false.
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) EventOrigin(item openresponses.Item) (EventOrigin, bool) {
+	base, _ := Unhide(item)
+	return a.eventOrigins.originOfItem(base)
+}
+
 // producerKeyOf is the producer key a trigger an inbox made names, "" for
 // any other trigger.
 func producerKeyOf(t Trigger) string {
@@ -967,6 +979,8 @@ func (a *Agent) startQueued(p *producer) func() {
 // queueEvent queues item as a follow-up marked as an event producer's;
 // a.mu held.
 func (a *Agent) queueEvent(item openresponses.Item, trig Trigger, mark *eventMark) {
+	base, _, _ := marks(item)
+	a.eventOrigins.put(base, trig)
 	before := len(a.followUp)
 	a.queue(trig, QueueFollowUp, InputFollowUp, true, openresponses.Items{item})
 	for i := before; i < len(a.followUp); i++ {
