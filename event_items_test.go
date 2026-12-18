@@ -3,6 +3,7 @@ package agentturn
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -482,3 +483,39 @@ func TestTheOriginsAreHeldOnceAndEvictedByWhatTheyOwn(t *testing.T) {
 }
 
 func itoa(i int) string { return strconv.Itoa(i) }
+
+// TestAnEventOverTheDataBoundIsRefused: the emitter learns the size and the
+// bound, and nothing is queued or taken for the event.
+func TestAnEventOverTheDataBoundIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		bound int
+		size  int
+		want  int
+	}{
+		{"the configured bound", 100, 101, 100},
+		{"the default bound", 0, EventDataBytesDefault + 1, EventDataBytesDefault},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newEventRig(t, Config{EventDataBytes: tc.bound})
+			ev := occurrence("big")
+			ev.Data = json.RawMessage(`"` + strings.Repeat("x", tc.size-2) + `"`)
+			err := g.sink.Emit(context.Background(), ev)
+			var big *EventTooLargeError
+			if !errors.Is(err, ErrEventTooLarge) || !errors.As(err, &big) || big.Size != tc.size || big.Bound != tc.want {
+				t.Fatalf("err = %v, want the size %d and the bound %d", err, tc.size, tc.want)
+			}
+			if !strings.Contains(err.Error(), strconv.Itoa(tc.size)) || !strings.Contains(err.Error(), strconv.Itoa(tc.want)) {
+				t.Errorf("the error %q does not name the size and the bound", err)
+			}
+			if st := g.a.State(); st.FollowUps != 0 {
+				t.Errorf("%d items queued for the refused event", st.FollowUps)
+			}
+			// At the bound it is taken.
+			ev.Data = json.RawMessage(`"` + strings.Repeat("x", tc.want-2) + `"`)
+			if err := g.sink.Emit(context.Background(), ev); err != nil {
+				t.Errorf("an event at the bound: %v", err)
+			}
+		})
+	}
+}

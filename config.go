@@ -349,6 +349,19 @@ type Config struct {
 	//
 	// Experimental: agenttool RFC 0002.
 	Events bool
+	// EventDataBytes is the most bytes of an event's data the agent takes
+	// ([EventDataBytesDefault], 256 KiB, when zero; none when negative):
+	// an event with more is refused with an [*EventTooLargeError], which
+	// names the size and the bound, and nothing is queued or recorded for
+	// it, so the emitter learns and may send less. A watched source's
+	// event is refused the same, told to [Config.OnWatchError] and said to
+	// the model as a gap, since the source would send it again. It is the
+	// size the record holds; what the model reads is cut by the event's
+	// frame at [EventPayloadBytes], and the count of events by
+	// [EventBound].
+	//
+	// Experimental: agenttool RFC 0002, Part II.
+	EventDataBytes int
 	// FrameEvent, when set, makes the frame of an event, or of a note
 	// that events were lost: the item offered to the adapter in the place
 	// of the event item or the event gap item
@@ -412,7 +425,12 @@ type Config struct {
 	MaxTurns int
 
 	// Filter drops app-only items before each model call and returns
-	// the conversation the model sees. nil means [DefaultFilter].
+	// the conversation the model sees. nil means [DefaultFilter]. A
+	// filter of the host's own must keep the items of type
+	// agenttool:event and agenttool:event_gap, which [VisibleFilter] and
+	// [DefaultFilter] keep: one that drops them keeps every event from the
+	// model, which never reads one, and the session recorder writes them
+	// as app-only entries, outside the context the path builds.
 	Filter func(Transcript) Transcript
 	// Transform runs before each model call on the whole transcript and
 	// may return a shorter or otherwise edited one for that call only:

@@ -416,6 +416,20 @@ func (s watchSink) Emit(_ context.Context, ev agenttool.EventOccurrence) error {
 	if errors.Is(err, errSourceFull) {
 		s.w.full.Store(true)
 	}
+	if errors.Is(err, ErrEventTooLarge) {
+		// A source replays from its last cursor: failing on the event
+		// would fail on it again. It is told to the host, and said to
+		// the model as a gap, and the watch goes on.
+		s.a.mu.Lock()
+		s.w.p.gaps++
+		hook := s.a.cfg.OnWatchError
+		s.a.mu.Unlock()
+		if hook != nil {
+			hook(s.w.id, fmt.Errorf("agentturn: source %q: %w", s.w.id, err))
+		}
+		s.w.took.Store(true)
+		return nil
+	}
 	if err != nil {
 		return err
 	}

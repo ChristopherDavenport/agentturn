@@ -81,6 +81,35 @@ const EventBound = 8
 // Experimental: agenttool RFC 0002.
 const EventPayloadBytes = 4096
 
+// EventDataBytesDefault is the most bytes of an event's data an agent
+// takes when [Config.EventDataBytes] is zero.
+//
+// Experimental: agenttool RFC 0002.
+const EventDataBytesDefault = 256 << 10
+
+// ErrEventTooLarge is the error of an event whose data is over
+// [Config.EventDataBytes]; it is an [*EventTooLargeError].
+//
+// Experimental: agenttool RFC 0002.
+var ErrEventTooLarge = errors.New("agentturn: the event's data is over the bound")
+
+// EventTooLargeError says how large an event's data was and what the
+// bound is, so an emitter may cut what it sends and emit again. Nothing
+// was queued or recorded for the event.
+//
+// Experimental: agenttool RFC 0002.
+type EventTooLargeError struct {
+	// Size is the bytes of the event's data, Bound the most the agent
+	// takes.
+	Size, Bound int
+}
+
+func (e *EventTooLargeError) Error() string {
+	return fmt.Sprintf("%s: %d bytes, at most %d (Config.EventDataBytes)", ErrEventTooLarge.Error(), e.Size, e.Bound)
+}
+
+func (e *EventTooLargeError) Is(target error) bool { return target == ErrEventTooLarge }
+
 // eventSeen is how many event IDs, and how many calls made while
 // handling its events, a producer remembers.
 const eventSeen = 256
@@ -422,18 +451,43 @@ func (o *itemOrigins) originOfItem(item openresponses.Item) (EventOrigin, bool) 
 
 type eventFramerKey struct{}
 
-// FrameEvents returns items with each event and event gap item replaced
-// by its frame ([EventItem], or [Config.FrameEvent]'s), as the model is
-// sent them, for a transform that sends items to a model of its own, a
-// compaction's summary among them: an adapter refuses an item of a type
-// it does not know, and the loop's offers cover the request it builds,
-// not the one a transform makes. On the context of the loop's call to
-// the transform the frame names where the agent knows each came from; on
-// any other it is the default frame of an event of an origin that is not
-// known. Other items are returned as they are.
+// FrameOption configures [FrameEvents].
 //
 // Experimental: agenttool RFC 0002.
-func FrameEvents(ctx context.Context, items openresponses.Items) openresponses.Items {
+type FrameOption func(*frameOptions)
+
+type frameOptions struct {
+	hook func(DeliveredEvent) (openresponses.Item, error)
+}
+
+// FrameWith gives [FrameEvents] the host's frame, a [Config.FrameEvent],
+// for a call outside the loop's transform, where it has no configuration
+// to read it from.
+//
+// Experimental: agenttool RFC 0002.
+func FrameWith(hook func(DeliveredEvent) (openresponses.Item, error)) FrameOption {
+	return func(o *frameOptions) { o.hook = hook }
+}
+
+// FrameEvents returns items with each event and event gap item replaced
+// by its frame, as the model is sent them, for a transform that sends
+// items to a model of its own, a compaction's summary among them: an
+// adapter refuses an item of a type it does not know, and the loop's
+// offers cover the request it builds, not the one a transform makes.
+// Other items are returned as they are.
+//
+// On the context of the loop's call to the transform the frame is the
+// loop's own, [Config.FrameEvent] included, naming where the agent knows
+// each item came from. On any other context it is the default frame
+// ([EventItem]), or the one [FrameWith] gives, of an origin that is not
+// known, and not the configuration's FrameEvent.
+//
+// Experimental: agenttool RFC 0002.
+func FrameEvents(ctx context.Context, items openresponses.Items, opts ...FrameOption) openresponses.Items {
+	var o frameOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	frame, _ := ctx.Value(eventFramerKey{}).(func(openresponses.Item) openresponses.Item)
 	var out openresponses.Items
 	for i, item := range items {
@@ -449,7 +503,7 @@ func FrameEvents(ctx context.Context, items openresponses.Items) openresponses.I
 		if frame != nil {
 			out = append(out, frame(item))
 		} else {
-			r := &runner{}
+			r := &runner{cfg: Config{FrameEvent: o.hook}}
 			out = append(out, r.frameOfEvent(item))
 		}
 	}
@@ -960,8 +1014,17 @@ func (a *Agent) emitEvent(p *producer, ev agenttool.EventOccurrence) error {
 		return p.refuse
 	}
 	a.mu.Lock()
+	bound := a.cfg.EventDataBytes
+	if bound == 0 {
+		bound = EventDataBytesDefault
+	}
 	h := a.hub()
 	switch {
+	case bound > 0 && len(ev.Data) > bound:
+		// Refused whole: nothing is queued or recorded, and the emitter
+		// learns what was too much.
+		a.mu.Unlock()
+		return &EventTooLargeError{Size: len(ev.Data), Bound: bound}
 	case h.closed:
 		a.mu.Unlock()
 		return ErrEventsClosed
