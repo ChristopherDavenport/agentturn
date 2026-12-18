@@ -7075,7 +7075,8 @@ func (w *writer) entryIDs(rebuilt []rebuiltItem) []string {
 }
 
 // align is the ID of the item entry each item of sent stands for when
-// sent is not the input the path rebuilds. A function call output stands
+// sent is not the input the path rebuilds. An event stands for the entry
+// of the event of its ID. A function call output stands
 // for the entry of the output of its call, a late output apart from the
 // call's own, wherever it stands in the input and whatever a hook made
 // of its content, so an item a hook inserted cannot unmap the outputs
@@ -7089,14 +7090,28 @@ func (w *writer) align(sent *sentInput, rebuilt []rebuiltItem) []string {
 		late bool
 	}
 	outs := map[outKey][]int{}
+	events := map[string][]int{}
 	for m, r := range rebuilt {
 		if o, ok := r.item.(*openresponses.FunctionCallOutput); ok {
 			_, late := agentsession.LateOf(o)
 			outs[outKey{o.CallID, late}] = append(outs[outKey{o.CallID, late}], m)
 		}
+		if occ, ok := agenttool.EventOf(r.item); ok {
+			events[occ.ID] = append(events[occ.ID], m)
+		}
 	}
 	j := 0
 	for k := range sent.items {
+		if occ, ok := agenttool.EventOf(sent.items[k]); ok {
+			// An event stands for the entry of the event of its ID.
+			if list := events[occ.ID]; len(list) > 0 {
+				if r := rebuilt[list[0]]; r.at >= 0 && !w.meta[r.at].folded {
+					ids[k] = w.items[r.at]
+				}
+				events[occ.ID] = list[1:]
+			}
+			continue
+		}
 		if o, ok := sent.items[k].(*openresponses.FunctionCallOutput); ok {
 			_, late := agentsession.LateOf(o)
 			key := outKey{o.CallID, late}
