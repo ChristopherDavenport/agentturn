@@ -562,7 +562,14 @@ func LateOutput(late LateResult) *openresponses.FunctionCallOutput {
 		}
 		out.Output = openresponses.FunctionCallOutputData{Text: body}
 	}
-	return openresponses.MarkLate(out, lateStatus(st), st.ID)
+	marked := openresponses.MarkLate(out, lateStatus(st), st.ID)
+	if st.Status == agenttool.TaskCompleted && st.Result != nil && st.Result.IsError {
+		// The task ran and its result says it failed (MCP's isError): a
+		// completed task, an error result. A failed or cancelled task is
+		// not marked, its late status says it.
+		marked = openresponses.MarkError(marked)
+	}
+	return marked
 }
 
 // lateResultOf is the LateResult of the late output out, which the
@@ -578,8 +585,8 @@ func (ts *agentTasks) lateResultOf(out *openresponses.FunctionCallOutput, l open
 	switch l.Status {
 	case openresponses.LateCompleted:
 		st.Status = agenttool.TaskCompleted
-		if !emptyOutput(out.Output) {
-			st.Result = &agenttool.Result{Output: out.Output}
+		if !emptyOutput(out.Output) || openresponses.ItemIsError(out) {
+			st.Result = &agenttool.Result{Output: out.Output, IsError: openresponses.ItemIsError(out)}
 		}
 	case openresponses.LateCancelled:
 		st.Status = agenttool.TaskCancelled
@@ -597,7 +604,7 @@ func (ts *agentTasks) lateResultOf(out *openresponses.FunctionCallOutput, l open
 			st.Err, st.Created, st.Updated, st.TTL, st.Questions = k.err, k.created, k.updated, k.ttl, k.questions
 			if k.result != nil && st.Status == agenttool.TaskCompleted {
 				r := *k.result
-				r.Output = out.Output
+				r.Output, r.IsError = out.Output, openresponses.ItemIsError(out)
 				st.Result = &r
 			}
 			trust = k.trust.clone()
@@ -674,9 +681,13 @@ func mergeLabels(a, b []agenttool.Label) []agenttool.Label {
 // call, then gives the result's parts as they are, or its text.
 func lateResultMessage(late LateResult) *openresponses.Message {
 	st := late.State
-	head := fmt.Sprintf("[The late result of your call %s (%s), task %s: %s.]", late.CallID, late.Tool, st.ID, st.Status)
+	status := string(st.Status)
+	if st.Status == agenttool.TaskCompleted && st.Result != nil && st.Result.IsError {
+		status += ", with an error"
+	}
+	head := fmt.Sprintf("[The late result of your call %s (%s), task %s: %s.]", late.CallID, late.Tool, st.ID, status)
 	if late.Tool == "" {
-		head = fmt.Sprintf("[The late result of your call %s, task %s: %s.]", late.CallID, st.ID, st.Status)
+		head = fmt.Sprintf("[The late result of your call %s, task %s: %s.]", late.CallID, st.ID, status)
 	}
 	switch st.Status {
 	case agenttool.TaskCompleted:

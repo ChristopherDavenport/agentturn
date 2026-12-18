@@ -32,7 +32,7 @@ func sampleEvents(t *testing.T) map[string]agentturn.Event {
 	resp := openresponses.NewResponse(openresponses.Request{Model: "m"})
 	resp.Output = openresponses.Items{call}
 	req := openresponses.Request{Model: "m", Input: openresponses.Items{openresponses.UserText("hi")}}
-	result := agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "A"}, Details: map[string]any{"k": "v"}, Terminate: true}
+	result := agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "A"}, Details: map[string]any{"k": "v"}, Terminate: true, IsError: true}
 	stream, err := openresponses.DecodeEvent([]byte(`{"type":"response.output_text.delta","item_id":"m1","output_index":0,"content_index":0,"delta":"he","sequence_number":3}`))
 	if err != nil {
 		t.Fatal(err)
@@ -209,6 +209,9 @@ func TestWhatTravelsAsADescription(t *testing.T) {
 	te := decode(samples["ToolEnd"]).(*agentturn.ToolEnd)
 	if d, ok := te.Result.Details.(json.RawMessage); !ok || string(d) != `{"k":"v"}` {
 		t.Errorf("details = %#v", te.Result.Details)
+	}
+	if !te.Result.IsError {
+		t.Errorf("tool_end result lost its is_error flag: %+v", te.Result)
 	}
 	if te.Trust == nil || !slices.Equal(te.Trust.Reads, []agenttool.Label{agenttool.LabelUntrusted}) {
 		t.Errorf("tool_end trust = %+v, want untrusted", te.Trust)

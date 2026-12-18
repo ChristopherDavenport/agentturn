@@ -230,7 +230,7 @@ func (e *Executor) settle(ctx context.Context, reqCtx *a2asrv.RequestContext, pr
 	refused := make(map[string]bool, len(pending))
 	for _, fc := range pending {
 		refused[fc.CallID] = true
-		answers = append(answers, agentturn.Refuse(&openresponses.FunctionCallOutput{CallID: fc.CallID, Output: openresponses.FunctionCallOutputData{Text: text}}).WithReason(text))
+		answers = append(answers, agentturn.Refuse(openresponses.MarkError(&openresponses.FunctionCallOutput{CallID: fc.CallID, Output: openresponses.FunctionCallOutputData{Text: text}})).WithReason(text))
 	}
 	// A message that was refused leaves another task's agent parked,
 	// with its record on the session, and the calls it waits on are the

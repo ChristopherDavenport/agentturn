@@ -269,7 +269,7 @@ func (l *askLog) releases(pending []agentturn.PendingCall) ([]agentturn.Answer, 
 			if text == "" {
 				text = "not run: the turn was stopped by the answer to the call this one was held beside"
 			}
-			answers = append(answers, agentturn.Output(&openresponses.FunctionCallOutput{CallID: p.Call.CallID, Output: openresponses.FunctionCallOutputData{Text: text}}).WithBy(agenttool.ByPolicy).WithReason(text))
+			answers = append(answers, agentturn.Output(openresponses.MarkError(&openresponses.FunctionCallOutput{CallID: p.Call.CallID, Output: openresponses.FunctionCallOutputData{Text: text}})).WithBy(agenttool.ByPolicy).WithReason(text))
 			continue
 		}
 		ans := agentturn.Approve(p.Call.CallID)

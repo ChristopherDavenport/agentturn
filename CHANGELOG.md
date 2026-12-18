@@ -5,6 +5,35 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (experimental, agenttool RFC 0002): a tool's error result is
+  carried on the output item. A function call output the loop appends for
+  a result whose `IsError` is true (agenttool v0.0.40: a tool's Go error,
+  a refusal or an unknown tool included, and an MCP tool's `isError`) is
+  marked `openresponses.MarkError` (`openresponses-experimental.is_error`),
+  in the request, the transcript and the record alike, so an adapter can
+  send it natively. `OutcomeUnknown`'s output and the outputs that close
+  the calls of a withheld or refused response are marked too.
+  `LateOutput` marks the late output of a task that completed with an
+  error result; a task that ended failed or cancelled is not marked, its
+  late status says it, and `lateStatus` is unchanged. The default late
+  frame (`LateResultItem`) says ", with an error" after the status of a
+  marked one, as `openresponses.DefaultLateFrame` does, and an unmarked one
+  is as before. A late result read back from the item takes the flag
+  from the item alone. The control wire's result carries `is_error`, so a
+  recorder fed decoded events writes the item that was sent. A refusal
+  answered after a resume (`ReplayAnswers`, a cancelled A2A task, a held
+  call's decline, an escalation's refusal) is marked as the live refusal
+  is, and so is the output a resume sends for a result that returned.
+- Changed (session): the recorder writes the same item the loop sent, and
+  an item entry holding an output marked is_error, or a late output whose
+  status is `failed`, is written `failed` (a refusal written as a reject
+  still is not). A copy of an output (a child's copy of its parent's
+  conversation, a fork's) is failed as the origin entry is, where one is
+  named, and a replayed child transcript keeps its earlier behaviour. Requires agentsession v0.0.48 (format 0.27) and agenttool
+  v0.0.40, openresponses v0.0.27.
+
 ## v0.0.56 - 2026-12-17
 
 - Changed (breaking, experimental, agenttool RFC 0002): an event is

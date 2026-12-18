@@ -2238,7 +2238,7 @@ func (r *runner) modelTurn(ctx context.Context, tools agenttool.Set) (*openrespo
 func (r *runner) closeCalls(items Transcript, text string) error {
 	var outputs openresponses.Items
 	for _, call := range unansweredCalls(items) {
-		outputs = append(outputs, &openresponses.FunctionCallOutput{CallID: call.CallID, Output: openresponses.FunctionCallOutputData{Text: text}})
+		outputs = append(outputs, openresponses.MarkError(&openresponses.FunctionCallOutput{CallID: call.CallID, Output: openresponses.FunctionCallOutputData{Text: text}}))
 	}
 	return r.appendItems(outputs, InputTool)
 }
@@ -3934,6 +3934,10 @@ func (p *callState) output() openresponses.Item {
 		// delivered as the call's late output: this one is the interim
 		// one (openresponses docs/extensions.md, section 9).
 		out = openresponses.MarkInterim(out, p.task.ID())
+	}
+	if p.result.IsError {
+		// The tool ran and its answer says it failed (MCP's isError).
+		out = openresponses.MarkError(out)
 	}
 	if p.trust == nil {
 		return out

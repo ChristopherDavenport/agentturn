@@ -3142,12 +3142,18 @@ func ReplayAnswers(ctx context.Context, s *agentsession.Session, tools []agentto
 			ans = agentturn.OutcomeUnknown(id)
 		case agentturn.PendingReturned:
 			// The result is the call's outcome; see the default case.
-			ans = agentturn.Output(&openresponses.FunctionCallOutput{CallID: id, Status: p.Ran.Status, Output: p.Ran.Output}).WithReason(p.RanWhere).WithOrigin(ranAt[id].entry)
+			out := &openresponses.FunctionCallOutput{CallID: id, Status: p.Ran.Status, Output: p.Ran.Output}
+			if openresponses.ItemIsError(p.Ran) {
+				// The output the run sent said it was an error result.
+				out = openresponses.MarkError(out)
+			}
+			ans = agentturn.Output(out).WithReason(p.RanWhere).WithOrigin(ranAt[id].entry)
 			if ranAt[id].failed {
 				ans = ans.WithFailed()
 			}
 		case agentturn.PendingRejected:
-			ans = agentturn.Output(&openresponses.FunctionCallOutput{CallID: id, Output: openresponses.FunctionCallOutputData{Text: p.Refused}})
+			// Marked as the live refusal is, an error result.
+			ans = agentturn.Output(openresponses.MarkError(&openresponses.FunctionCallOutput{CallID: id, Output: openresponses.FunctionCallOutputData{Text: p.Refused}}))
 		default:
 			if p.Ran != nil {
 				// The call ran on the branch its dispatch is on, and the
@@ -3156,6 +3162,9 @@ func ReplayAnswers(ctx context.Context, s *agentsession.Session, tools []agentto
 				// its item ID and members of its own included, since the
 				// fork's recorder writes it as a copy of that entry.
 				out := &openresponses.FunctionCallOutput{CallID: id, Status: p.Ran.Status, Output: p.Ran.Output}
+				if openresponses.ItemIsError(p.Ran) {
+					out = openresponses.MarkError(out)
+				}
 				if p.RanWhere == ranInOriginReason {
 					whole := *p.Ran
 					out = &whole
@@ -6550,7 +6559,7 @@ func (w *writer) toolEnd(ctx context.Context, e *agentturn.ToolEnd) error {
 		// The tool reported failure, after a hand-off of this run that
 		// stood: a block and the loop's own refusals are rejects.
 		ran := !e.Blocked && !e.Deferred && !e.Withdrawn && !e.Cut && c.dispatched && c.dispatchRun == w.run
-		c.failed = ran && e.Err != nil
+		c.failed = ran && (e.Err != nil || e.Result.IsError)
 		if ran && len(w.unsettled) > 0 {
 			// The batch appends the outputs once every call has
 			// settled, and others still run: what the tool returned is
@@ -6561,6 +6570,11 @@ func (w *writer) toolEnd(ctx context.Context, e *agentturn.ToolEnd) error {
 				// The output that follows is the call's interim one, and
 				// holds the result's item member for member.
 				agentsession.MarkInterim(result, e.Task)
+			}
+			if e.Result.IsError {
+				// Marked as the loop marks the output it appends, so the
+				// two are the same item.
+				agentsession.MarkError(result)
 			}
 			out, err := w.sidecar(ctx, result)
 			if err != nil {
@@ -7653,6 +7667,9 @@ type copySource struct {
 	// that item unchanged.
 	pathTrust *agentsession.Trust
 	item      openresponses.Item
+	// failed is the failed member of the entry named, when there is
+	// one at hand: a copy of an output is failed as its origin is.
+	failed bool
 }
 
 // entryFor is the copied_from and the trust an entry holding recorded,
@@ -7707,7 +7724,7 @@ func (w *writer) copiedFrom(ctx context.Context, item openresponses.Item) (*copy
 			}
 		}
 		if ie, ok := e.(*agentsession.ItemEntry); ok {
-			src.from.Entry, src.trust, src.item = p.items[i], ie.Trust, ie.Item
+			src.from.Entry, src.trust, src.item, src.failed = p.items[i], ie.Trust, ie.Item, ie.Failed
 		}
 		break
 	}
@@ -7752,9 +7769,20 @@ func (w *writer) itemFrom(ctx context.Context, item openresponses.Item, response
 	// as one whose outcome is unknown. A refusal, written as a reject,
 	// is not a failure.
 	failed := false
+	// refused marks an output that answers a reject: a refusal is not a
+	// failure, whatever flag its output carries.
+	refused := false
+	// derived says failed may be read from the output's own marks: an
+	// output the recorder watched the run write. A copied or replayed
+	// one is failed as its origin entry is, where that is at hand.
+	derived := true
 	// resultTrust is the trust of the result an output appends, which
 	// its entry carries too.
 	var resultTrust *agentsession.Trust
+	if out, ok := item.(*openresponses.FunctionCallOutput); ok && (w.replay || w.copied[out.CallID]) {
+		derived = false
+		failed = from != nil && from.failed && from.item != nil && equalJSON(from.item, item)
+	}
 	if out, ok := item.(*openresponses.FunctionCallOutput); ok && !w.replay && !w.copied[out.CallID] {
 		c := w.calls[out.CallID]
 		_, late := agentsession.LateOf(out)
@@ -7776,6 +7804,7 @@ func (w *writer) itemFrom(ctx context.Context, item openresponses.Item, response
 		case c.rejected:
 			// The call's reject is on the path: only its output, the
 			// refusal, may follow.
+			refused = true
 		case c.result != nil && equalJSON(c.result.Item, w.recordForm(out)):
 			// The tool returned before the record stopped, and this is
 			// what it returned: the result is the record, and the
@@ -7875,7 +7904,16 @@ func (w *writer) itemFrom(ctx context.Context, item openresponses.Item, response
 			}
 			w.takeUp(out.CallID)
 			c.held, c.rejected = false, true
+			refused = true
 		}
+	}
+	if derived && !refused && agentsession.IsErrorOf(item) {
+		// An output that says it is an error result is a failure.
+		failed = true
+	}
+	if l, ok := agentsession.LateOf(item); derived && ok && l.Status == agentsession.LateFailed {
+		// A late output of work that failed.
+		failed = true
 	}
 	var entry agentsession.Entry
 	// In a sidecar session the entry names the item's media by

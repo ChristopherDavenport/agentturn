@@ -132,8 +132,9 @@ func TestAnOutcomeUnknownIsMarkedFailed(t *testing.T) {
 // that a prompt opening with outputs for pending calls carries, per
 // output, what a resume's answer can (#305): an output marked with its
 // answer, OutcomeUnknown's, is recorded failed and its decision names
-// who decided and why; a plain output for the same cut call is not
-// marked failed, since nothing says it reports a failure.
+// who decided and why; a plain output for the same cut call is failed
+// too, since the output itself carries is_error (an error result), but
+// has no answer's marks.
 func TestAPromptCarriesAnAnswersMarks(t *testing.T) {
 	for _, marked := range []bool{true, false} {
 		name := "marked"
@@ -189,8 +190,10 @@ func TestAPromptCarriesAnAnswersMarks(t *testing.T) {
 			if c == nil || c.Output == nil {
 				t.Fatalf("no output in %q", entryTypes(s))
 			}
-			if c.Failed() != marked {
-				t.Errorf("failed = %v, want %v", c.Failed(), marked)
+			// OutcomeUnknown's output is an error result: it says so with
+			// is_error, so the entry is failed marks or no marks.
+			if !c.Failed() {
+				t.Errorf("failed = %v, want true", c.Failed())
 			}
 			var answer *agentsession.DecisionEntry
 			for _, d := range c.Decisions {
