@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.56 - 2026-12-17
 
 - Changed (breaking, experimental, agenttool RFC 0002): an event is
   delivered whole as an item. A host that reads the delivered events, a
