@@ -35,7 +35,7 @@ versions may break the API.
   entries with the producer's trigger as source and maps them by the
   event's ID. Needs agenttool v0.0.39.
 - Changed (breaking, tools/a2a): the `agent.report` event's data is the
-  report whole and structured: `agent`, `task`, `text` uncut
+  report whole and structured: `agent`, `task` and `text` first and uncut
   (`ReportTextBytes` is gone; the cut is the frame's), `context_id`,
   `state`, `message_id` and the `artifacts` that gained something, their
   parts as text, files (media type, name, uri or a byte count, never the

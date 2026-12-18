@@ -29,11 +29,13 @@ import (
 // ReportEvent is the name of the event that carries one of a held remote
 // task's further answers. Its data is a JSON object, the report whole:
 //
-//   - "agent": the remote agent's name, and "task": the A2A task's ID;
+//   - "agent": the remote agent's name, "task": the A2A task's ID and
+//     "text": the answer since the last report, whole, first in that
+//     order, so that the default frame's cut at a fixed size costs the
+//     text nothing of what the structure after it adds;
 //   - "context_id": the A2A context's ID, when the task named one;
 //   - "state": the task's state when the report ended, such as "working";
 //   - "message_id": the ID of the held status's message, when it had one;
-//   - "text": the answer since the last report, whole;
 //   - "artifacts": the artifacts that gained something since the last
 //     report, each {"artifact_id", "name" and "description" when it has
 //     them, "parts"}. A part is {"kind": "text", "text"} for the text
@@ -191,14 +193,17 @@ func (c *callState) reportHeld(ctx context.Context, out *outcome) {
 		return
 	}
 	data, err := json.Marshal(struct {
+		// agent, task and text come first: the default frame cuts the
+		// compact JSON at a fixed size, and what is cut is the end, so
+		// the structure after the text costs the text none of it.
 		Agent     string           `json:"agent"`
 		Task      string           `json:"task"`
+		Text      string           `json:"text"`
 		ContextID string           `json:"context_id,omitempty"`
 		State     string           `json:"state,omitempty"`
 		MessageID string           `json:"message_id,omitempty"`
-		Text      string           `json:"text"`
 		Artifacts []map[string]any `json:"artifacts,omitempty"`
-	}{c.remote.agentName(), string(out.taskID), out.contextID, string(out.state), out.heldID, text, out.gained})
+	}{c.remote.agentName(), string(out.taskID), text, out.contextID, string(out.state), out.heldID, out.gained})
 	if err == nil {
 		c.reports++
 		err = sink.Emit(ctx, agenttool.EventOccurrence{

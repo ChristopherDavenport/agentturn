@@ -820,7 +820,7 @@ func TestALongReportIsWholeAndTheDefaultFrameCutsIt(t *testing.T) {
 			if len(payload) > agentturn.EventPayloadBytes || len(payload) < agentturn.EventPayloadBytes-3 {
 				t.Errorf("the frame shows %d bytes of the payload, want %d at a character", len(payload), agentturn.EventPayloadBytes)
 			}
-			if !strings.HasPrefix(payload, `{"agent":"W","task":"t1","context_id":"ctx","state":"working","message_id":"h1","text":"é€é€`) {
+			if !strings.HasPrefix(payload, `{"agent":"W","task":"t1","text":"é€é€`) {
 				t.Errorf("the frame starts %q, want the report's start", payload[:60])
 			}
 			if !strings.HasPrefix(rest, fmt.Sprintf("%d of ", len(payload))) {
@@ -1008,5 +1008,58 @@ func TestAReportCarriesTheWholeStructure(t *testing.T) {
 	arts, _ := second["artifacts"].([]any)
 	if second["text"] != "and more" || len(arts) != 1 || len(arts[0].(map[string]any)["parts"].([]any)) != 1 {
 		t.Errorf("second report = %s, want the text gained alone", evs[1].Data)
+	}
+}
+
+// TestTheStructureAfterTheTextCostsTheDefaultFrameNoText: the report's
+// members agent, task and text come first, so the default frame, which
+// cuts the compact JSON at a fixed size, shows the same leading text it
+// would of {agent, task, text} alone.
+func TestTheStructureAfterTheTextCostsTheDefaultFrameNoText(t *testing.T) {
+	const task = a2a.TaskID("t1")
+	info := a2a.TaskInfo{TaskID: task, ContextID: "ctx"}
+	held := a2a.NewMessageForTask(a2a.MessageRoleAgent, info, a2a.TextPart{Text: "held"})
+	held.ID = "h1"
+	held.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+	long := strings.Repeat("0123456789", 1000)
+	sink := &fakeSink{}
+	ctx := agenttool.ContextWithEvents(context.Background(), sink)
+	c := &callState{remote: &remote{name: "w", agent: "W"}, handed: true}
+	var out outcome
+	ev := a2a.NewArtifactEvent(info, a2a.TextPart{Text: long}, a2a.DataPart{Data: map[string]any{"rows": float64(3)}})
+	ev.Artifact.ID = "m1"
+	out.absorb(ev)
+	out.absorb(a2a.NewStatusUpdateEvent(info, a2a.TaskStateWorking, held))
+	c.reportHeld(ctx, &out)
+	evs := sink.events()
+	if len(evs) != 1 {
+		t.Fatalf("events = %d, want 1", len(evs))
+	}
+	frame := func(data json.RawMessage) string {
+		item, err := agentturn.EventItem(agentturn.DeliveredEvent{Event: agenttool.EventOccurrence{ID: "x", Name: ReportEvent, Data: data}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(item)
+		var msg struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(raw, &msg); err != nil || len(msg.Content) != 1 {
+			t.Fatalf("framed %s: %v", raw, err)
+		}
+		body := strings.SplitN(msg.Content[0].Text, "<<<event-data\n", 2)[1]
+		body, _, _ = strings.Cut(body, "\n[cut: ")
+		return body
+	}
+	bare, _ := json.Marshal(struct {
+		Agent string `json:"agent"`
+		Task  string `json:"task"`
+		Text  string `json:"text"`
+	}{"W", "t1", long})
+	got, want := frame(evs[0].Data), frame(bare)
+	if got != want {
+		t.Errorf("the frame shows %d bytes of the report, want the %d of {agent, task, text} alone", len(got), len(want))
 	}
 }
