@@ -1126,7 +1126,10 @@ type writer struct {
 	// the request the loop built once: the hand-back and turn_start take
 	// the same one.
 	sentIDs []string
-	hashes  *hashMemo
+	// sentItems is that input, which says what stands at a position that
+	// stands for no entry.
+	sentItems openresponses.Items
+	hashes    *hashMemo
 	// appends counts the entries the writer appended, which a memo of
 	// the path's state is good only until.
 	appends int
@@ -6873,7 +6876,7 @@ func (w *writer) turnStart(ctx context.Context, e *agentturn.TurnStart) error {
 	if unhashed != nil {
 		omit = w.quarantineOver(omit, e.Quarantined, req.Model)
 	}
-	w.sentIDs = res.ids
+	w.sentIDs, w.sentItems = res.ids, req.Input
 	w.settleReq, w.settleOmit = &req, omit
 	if w.attempt, err = settingsJSON(req); err != nil {
 		return err
@@ -6938,7 +6941,7 @@ func (w *writer) retry(ctx context.Context, e *agentturn.ModelRetry) error {
 	if unhashed != nil {
 		omit = w.quarantineOver(omit, e.Quarantined, req.Model)
 	}
-	w.sentIDs = res.ids
+	w.sentIDs, w.sentItems = res.ids, req.Input
 	next, err := settingsJSON(req)
 	if err != nil {
 		return err
@@ -7068,13 +7071,39 @@ func (w *writer) entryIDs(rebuilt []rebuiltItem) []string {
 }
 
 // align is the ID of the item entry each item of sent stands for when
-// sent is not the input the path rebuilds: each item takes the first
-// item of rebuilt after the one before it that encodes as it does, and
-// an item that finds none stands for no entry.
+// sent is not the input the path rebuilds. A function call output stands
+// for the entry of the output of its call, a late output apart from the
+// call's own, wherever it stands in the input and whatever a hook made
+// of its content, so an item a hook inserted cannot unmap the outputs
+// after it. Any other item takes the first item of rebuilt after the one
+// before it that encodes as it does, and an item that finds none stands
+// for no entry.
 func (w *writer) align(sent *sentInput, rebuilt []rebuiltItem) []string {
 	ids := make([]string, len(sent.items))
+	type outKey struct {
+		call string
+		late bool
+	}
+	outs := map[outKey][]int{}
+	for m, r := range rebuilt {
+		if o, ok := r.item.(*openresponses.FunctionCallOutput); ok {
+			_, late := agentsession.LateOf(o)
+			outs[outKey{o.CallID, late}] = append(outs[outKey{o.CallID, late}], m)
+		}
+	}
 	j := 0
 	for k := range sent.items {
+		if o, ok := sent.items[k].(*openresponses.FunctionCallOutput); ok {
+			_, late := agentsession.LateOf(o)
+			key := outKey{o.CallID, late}
+			if list := outs[key]; len(list) > 0 {
+				if r := rebuilt[list[0]]; r.at >= 0 && !w.meta[r.at].folded {
+					ids[k] = w.items[r.at]
+				}
+				outs[key] = list[1:]
+			}
+			continue
+		}
 		for m := j; m < len(rebuilt); m++ {
 			if w.same(sent, k, rebuilt[m]) {
 				if r := rebuilt[m]; r.at >= 0 && !w.meta[r.at].folded {
@@ -8233,7 +8262,7 @@ func (w *writer) response(ctx context.Context, e *agentturn.ResponseEnd) error {
 	} else if err := w.noteUnhashed(ctx, w.unhashed); err != nil {
 		return err
 	}
-	w.inFlight, w.pending, w.started, w.inFlightID, w.retries, w.unhashed, w.sentIDs = false, "", time.Time{}, "", 0, nil, nil
+	w.inFlight, w.pending, w.started, w.inFlightID, w.retries, w.unhashed, w.sentIDs, w.sentItems = false, "", time.Time{}, "", 0, nil, nil, nil
 	w.responses++
 	w.lastCalls = len(resp.FunctionCalls()) > 0
 	// A response an OutputGuard withheld a message of is incomplete
@@ -8348,7 +8377,7 @@ func (w *writer) endInFlight(ctx context.Context, cause error) error {
 	// The items the call completed before it was cut off go first, as
 	// its output, named by the response the stream named, if any.
 	unnamed, err := w.name(ctx, responseID)
-	w.inFlight, w.pending, w.started, w.inFlightID, w.retries, w.unhashed, w.sentIDs = false, "", time.Time{}, "", 0, nil, nil
+	w.inFlight, w.pending, w.started, w.inFlightID, w.retries, w.unhashed, w.sentIDs, w.sentItems = false, "", time.Time{}, "", 0, nil, nil, nil
 	if err != nil {
 		return err
 	}

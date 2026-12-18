@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -120,8 +121,13 @@ type presentedRig struct {
 
 func newPresentedRig(t *testing.T, model *presenter) *presentedRig {
 	t.Helper()
+	return newPresentedRigIn(t, agentsession.NewMemoryStore(), model)
+}
+
+// newPresentedRigIn is newPresentedRig writing to store.
+func newPresentedRigIn(t *testing.T, store agentsession.Store, model *presenter) *presentedRig {
+	t.Helper()
 	ctx := context.Background()
-	store := agentsession.NewMemoryStore()
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -521,4 +527,144 @@ func TestALateOutputQueuedBeforeAStopIsRecordedAfterIt(t *testing.T) {
 		t.Errorf("presentation entries = %d, want one for the request that carried it", got)
 	}
 	verifyAll(t, s)
+}
+
+// TestAChildsRequestIsHandedTheChildsPresentation: the hook takes the
+// writer of the run on the context, so a request of a child run is
+// matched against the child's path and handed the child's presentation,
+// not the root's, and the root's memo of hashes is left alone.
+func TestAChildsRequestIsHandedTheChildsPresentation(t *testing.T) {
+	root := newPresentedRig(t, &presenter{issuer: "echo"})
+	root.finish(t)
+	if len(root.rec.root.forced) != 1 {
+		t.Fatalf("the root holds %d presentations in force", len(root.rec.root.forced))
+	}
+	// Another session of the same store, run by an adapter of another
+	// issuer, stands for the child's: the recorder writes it as it
+	// writes a child run, with a writer of its own.
+	ctx := context.Background()
+	childRig := newPresentedRigIn(t, root.store, &presenter{issuer: "other"})
+	childRig.finish(t)
+	cs, err := root.store.Open(ctx, childRig.s.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cw := newWriter(root.rec, cs.ID())
+	if err := cw.seed(ctx, cs, false); err != nil {
+		t.Fatal(err)
+	}
+	if len(cw.forced) != 1 || cw.forced[0].entry.By != "other" {
+		t.Fatalf("the child's writer holds %+v", cw.forced)
+	}
+	root.rec.runs["child-run"] = cw
+	memo := root.rec.root.hashes
+	cx, err := cs.Context()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := openresponses.Request{Model: "m", Input: append(slices.Clone(cx.Items), openresponses.UserText("next"))}
+	root.rec.PresentRequest(agentturn.ContextWithRunID(ctx, "child-run"), &req)
+	handed, err := openresponses.RequestPresentations(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(handed) != 1 || handed[0].By != "other" || handed[0].Of[0] != lateIndex(req.Input) {
+		t.Errorf("handed to the child = %+v, want the child's presentation at the late output (%d)", handed, lateIndex(req.Input))
+	}
+	if root.rec.root.hashes != memo {
+		t.Errorf("the root's memo of hashes was replaced by the child's request")
+	}
+	if cw.hashes == nil {
+		t.Errorf("the child's writer took no hash of its request")
+	}
+	// The same request on the root's own run is handed none of them:
+	// the root's presentation names entries the request does not hold.
+	plain := openresponses.Request{Model: "m", Input: append(slices.Clone(cx.Items), openresponses.UserText("next"))}
+	root.rec.PresentRequest(ctx, &plain)
+	if got, _ := openresponses.RequestPresentations(plain); len(got) != 0 {
+		t.Errorf("the root's run was handed %+v for the child's input", got)
+	}
+}
+
+// TestAnInsertedCopyDoesNotUnmapAnEarlierLateOutput: a hook puts a copy
+// of a later message before the late output; the output is still found by
+// its call, handed back at its place in the request, and a presentation
+// another adapter makes of it is recorded for its entry.
+func TestAnInsertedCopyDoesNotUnmapAnEarlierLateOutput(t *testing.T) {
+	model := &presenter{issuer: "echo"}
+	g := newPresentedRig(t, model)
+	g.finish(t)
+	g.cfg.BeforeModelCall = func(_ context.Context, req *openresponses.Request) error {
+		at := lateIndex(req.Input)
+		if at < 0 {
+			return nil
+		}
+		in := slices.Clone(req.Input[:at])
+		in = append(in, openresponses.UserText("again"))
+		req.Input = append(in, req.Input[at:]...)
+		return nil
+	}
+	g.a.SetConfig(g.cfg)
+	model.issuer = "other"
+	if end, err := g.a.Prompt(context.Background(), openresponses.UserText("again")); err != nil || end.Reason != agentturn.ReasonDone {
+		t.Fatalf("prompt: %v, %+v", err, end)
+	}
+	g.wait(t)
+	handed, sent := model.requests()
+	n := len(handed) - 1
+	if len(handed[n]) != 1 || handed[n][0].By != "echo" {
+		t.Fatalf("handed back = %+v, want echo's presentation of the late output", handed[n])
+	}
+	if at := handed[n][0].Of[0]; at != lateIndex(sent[n])+0 && !strings.Contains(sent[n][at].(*openresponses.Message).Text(), "the answer is 42") {
+		t.Errorf("position %d of what was sent is not the late output's frame", at)
+	}
+	late := lateEntry(t, g.s)
+	ps := presentationsOf(g.s)
+	if len(ps) != 2 || ps[1].By != "other" || !slices.Equal(ps[1].Of, []string{late.ID}) {
+		t.Errorf("presentation entries = %+v, want other's naming the late entry after echo's", ps)
+	}
+}
+
+// logs collects what slog writes while a test runs.
+func logs(t *testing.T) *strings.Builder {
+	t.Helper()
+	var b strings.Builder
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&b, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return &b
+}
+
+// TestAPresentationOfAnUnmappedLateOutputIsOnlyDebugged: a late output
+// no entry of the path stands for, as a compaction's pinned copy is, is
+// logged at debug; any other position that stands for none is warned of.
+func TestAPresentationOfAnUnmappedLateOutputIsOnlyDebugged(t *testing.T) {
+	log := logs(t)
+	model := &presenter{issuer: "echo", extra: []openresponses.Presentation{{Of: []int{99}, Items: openresponses.Items{openresponses.UserText("nowhere")}, By: "echo"}}}
+	g := newPresentedRig(t, model)
+	g.cfg.BeforeModelCall = func(_ context.Context, req *openresponses.Request) error {
+		if lateIndex(req.Input) >= 0 {
+			ghost := openresponses.MarkLate(openresponses.NewFunctionCallOutput("ghost", "from nowhere"), openresponses.LateCompleted, "t9")
+			req.Input = append(slices.Clone(req.Input), ghost)
+		}
+		return nil
+	}
+	g.a.SetConfig(g.cfg)
+	g.finish(t)
+	out := log.String()
+	var debugged, warned int
+	for _, line := range strings.Split(out, "\n") {
+		switch {
+		case strings.Contains(line, "level=DEBUG") && strings.Contains(line, "late output"):
+			debugged++
+		case strings.Contains(line, "level=WARN") && strings.Contains(line, "presentation not recorded"):
+			warned++
+			if strings.Contains(line, "of=[5]") {
+				t.Errorf("the unmapped late output was warned of: %s", line)
+			}
+		}
+	}
+	if debugged == 0 || warned == 0 {
+		t.Errorf("debug lines %d, warnings %d; want the late output debugged and the position past the input warned of:\n%s", debugged, warned, out)
+	}
 }

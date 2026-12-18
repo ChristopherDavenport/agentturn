@@ -35,7 +35,9 @@ import (
 func (r *Recorder) PresentRequest(ctx context.Context, req *openresponses.Request) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.root.presentRequest(req)
+	// The writer of the run on the context: a child's request is matched
+	// against the child's path, as the recorder's other hooks do.
+	r.writerOf(ctx).presentRequest(req)
 }
 
 // presentRequest is [Recorder.PresentRequest] for the writer.
@@ -96,6 +98,13 @@ func (w *writer) recordPresentations(ctx context.Context, resp *openresponses.Re
 	for _, p := range made {
 		of, ok := w.entriesOf(p)
 		if !ok {
+			if w.unmappedAreLate(p) {
+				// A late output a compaction pinned a copy of: no
+				// entry of the path stands at its position, and it is
+				// so on every response that follows.
+				slog.Debug("session: presentation not recorded: it names a late output no entry of the path stands for", "session", w.id, "response", resp.ID, "by", p.By, "of", p.Of)
+				continue
+			}
 			slog.Warn("session: presentation not recorded: it names a position that is no item entry of the path", "session", w.id, "response", resp.ID, "by", p.By, "of", p.Of)
 			continue
 		}
@@ -134,6 +143,25 @@ func (w *writer) entriesOf(p openresponses.Presentation) ([]string, bool) {
 		of = append(of, w.sentIDs[k])
 	}
 	return of, true
+}
+
+// unmappedAreLate reports whether every position of p that stands for no
+// entry holds a late output, and p names one such position at least.
+func (w *writer) unmappedAreLate(p openresponses.Presentation) bool {
+	any := false
+	for _, k := range p.Of {
+		if k < 0 || k >= len(w.sentIDs) || k >= len(w.sentItems) {
+			return false
+		}
+		if w.sentIDs[k] != "" {
+			continue
+		}
+		if _, late := agentsession.LateOf(w.sentItems[k]); !late {
+			return false
+		}
+		any = true
+	}
+	return any
 }
 
 // inForce reports whether the presentation in force for the entries of
