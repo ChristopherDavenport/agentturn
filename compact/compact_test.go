@@ -1707,3 +1707,38 @@ func TestTheSummaryIsSentTheFrameOfAnEventNotTheEventItem(t *testing.T) {
 		t.Errorf("frames in the summary request = %d, want the event's and the gap's", frames)
 	}
 }
+
+// TestAHostsEventFrameIsTheFoldsWhenCalledOutsideTheLoop: a Transform the
+// host calls itself sends the event as the frame WithEventFrame gives, and
+// the default without it.
+func TestAHostsEventFrameIsTheFoldsWhenCalledOutsideTheLoop(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []Option
+		want string
+	}{
+		{"the default", nil, "[Event from"},
+		{"the host's", []Option{WithEventFrame(func(de agentturn.DeliveredEvent) (openresponses.Item, error) {
+			return openresponses.UserText("custom " + de.Event.ID), nil
+		})}, "custom e1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &summarizer{reply: "They talked about things."}
+			opts := append([]Option{WithBudget(5), WithKeepLast(1), WithEstimator(count), WithModel("small")}, tc.opts...)
+			tr := NewLocal(s, opts...)
+			tail := append(items(6), agenttool.EventItem(agenttool.EventOccurrence{ID: "e1", Name: "file.changed"}), openresponses.UserText("latest"))
+			if _, err := tr.Transform(context.Background(), tail); err != nil {
+				t.Fatal(err)
+			}
+			var found bool
+			for _, item := range s.reqs[0].Input {
+				if m, ok := item.(*openresponses.Message); ok && strings.Contains(m.Text(), tc.want) {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("the summary request holds no %q", tc.want)
+			}
+		})
+	}
+}

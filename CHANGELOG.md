@@ -30,16 +30,35 @@ versions may break the API.
   `AgentOptions` (new `agentturn.WithItemTriggers`, `Agent.SetItemTriggers`,
   `ItemTriggers`; a tool reads the caller's with `ItemTriggersFromContext`,
   as `tools/agent` does to seed a sub-agent), so a frame built after a
-  restart is the bytes it was before; a transcript seeded without
-  triggers names the origin of an event as one the agent no longer knows. The session recorder writes both types as item
+  restart is the bytes it was before when the entry recorded its source
+  and the event's ID is not ambiguous (two producers number their events
+  alone, so an ID two origins used names no origin for a copy of an
+  item, and an agent finds an item itself by identity); a transcript
+  seeded without triggers names the origin of an event as one the agent
+  no longer knows. The session recorder writes both types as item
   entries with the producer's trigger as source and maps them by the
   event's ID. Needs agenttool v0.0.39.
+- Added: `Config.EventDataBytes` (default `EventDataBytesDefault`, 256
+  KiB) bounds an event's data: `emitEvent` refuses a larger one with an
+  `*EventTooLargeError` (`ErrEventTooLarge`) naming the size and the
+  bound, queueing and recording nothing; a watched source's is told to
+  `OnWatchError` and said to the model as a gap. `FrameEvents` takes
+  `FrameWith(hook)` and compact `WithEventFrame` for a host's own call
+  outside the loop; a host's own `Config.Filter` must keep the two event
+  item types.
+- Fixed (events): an event ID two producers used is ambiguous, so a copy
+  of an item finds no other producer's origin, the origin map holds each
+  item once and evicts only what the evicted item owns, and the session
+  recorder maps an event to its entry by the event's bytes, not its ID.
 - Changed (breaking, tools/a2a): the `agent.report` event's data is the
-  report whole and structured: `agent`, `task` and `text` first and uncut
+  report whole and structured: `agent`, `task` and `text` first and uncut (cut to fit, with `text_cut`
+  right after it, only when the agent takes less than the report holds)
   (`ReportTextBytes` is gone; the cut is the frame's), `context_id`,
   `state`, `message_id` and the `artifacts` that gained something, their
-  parts as text, files (media type, name, uri or a byte count, never the
-  bytes) and data parts as they are.
+  parts as text (the count of bytes it gave, the text being `text`), files
+  (media type, name, the uri as the peer sent it or a byte count, never
+  the bytes) and data parts as they are; an artifact an update replaced
+  is carried again whole.
 - Dependencies: every module requires agenttool v0.0.39, up from
   v0.0.36, which brings the event item types (`agenttool:event` and
   `agenttool:event_gap`, `EventItem`, `EventGapItem`).

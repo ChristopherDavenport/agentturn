@@ -2,8 +2,11 @@ package a2a
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -11,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ChristopherDavenport/agenttool"
+	"github.com/ChristopherDavenport/agentturn"
 	"github.com/a2aproject/a2a-go/a2a"
 )
 
@@ -38,13 +42,20 @@ import (
 //   - "message_id": the ID of the held status's message, when it had one;
 //   - "artifacts": the artifacts that gained something since the last
 //     report, each {"artifact_id", "name" and "description" when it has
-//     them, "parts"}. A part is {"kind": "text", "text"} for the text
-//     gained (the same text as "text", by artifact), {"kind": "file",
-//     "media_type", "name", and "uri" or "bytes": the byte count, never
-//     the bytes} or {"kind": "data", "data"} for a structured part, kept
-//     as it is.
+//     them, "parts"}. A part is {"kind": "text", "bytes": n}, the count
+//     of the text it gave, which "text" holds (the text is carried
+//     once), {"kind": "file", "media_type", "name", and "uri" or "bytes":
+//     the byte count, never the bytes} or {"kind": "data", "data"} for a
+//     structured part, kept as it is. A report records a file part's URI
+//     as the peer sent it. An artifact an update replaced, one whose text
+//     or parts are no longer what a report carried, is carried again
+//     whole;
+//   - "text_cut": {"shown_bytes", "of_bytes"}, right after "text", only
+//     when the agent takes events of less than the report held
+//     (agentturn.Config.EventDataBytes): the text is then cut at a
+//     character to fit, and this says how much is shown of how much.
 //
-// Nothing of it is cut: what the model is sent is the frame's, which
+// Nothing else of it is cut: what the model is sent is the frame's, which
 // agentturn's default frame for an event, agentturn.EventItem, cuts at
 // agentturn.EventPayloadBytes, saying where; a host that wants long
 // reports read whole sets agentturn.Config.FrameEvent. The A2A status of
@@ -74,10 +85,14 @@ func (o *outcome) markReported() {
 }
 
 // sinceReport returns the text the artifacts gained since the last call,
-// one message to an artifact, and takes it as reported. The marks are
-// byte counts per artifact: text appended to an artifact, or an artifact
-// a snapshot adds, is new; one a snapshot replaces with shorter text is
-// new whole.
+// one message to an artifact, and takes it as reported, leaving in
+// o.gained what each artifact gained, for the report's artifacts. The
+// marks are, per artifact, how much text and how many parts that are not
+// text a report carried, and a fingerprint of them: text appended to an
+// artifact, or an artifact a snapshot adds, is new; one whose carried
+// text or parts are no longer what its fingerprint says, because an
+// update replaced them (append false) or a snapshot did, is new whole,
+// the replacement as long as the original or shorter or not.
 func (o *outcome) sinceReport() string {
 	if o.reportedLen == nil {
 		o.reportedLen = map[a2a.ArtifactID]int{}
@@ -85,36 +100,45 @@ func (o *outcome) sinceReport() string {
 	if o.reportedParts == nil {
 		o.reportedParts = map[a2a.ArtifactID]int{}
 	}
+	if o.reportedSig == nil {
+		o.reportedSig = map[a2a.ArtifactID]string{}
+	}
 	var pieces []string
 	o.gained = nil
 	for _, a := range o.artifacts {
 		text := partsText(a.Parts)
 		from := o.reportedLen[a.ID]
-		if from > len(text) {
+		if from > len(text) || from > 0 && sigOf([]byte(text[:from])) != o.reportedSig[a.ID+"/text"] {
 			from = 0
 		}
 		for from < len(text) && !utf8.RuneStart(text[from]) {
 			from++
 		}
 		o.reportedLen[a.ID] = len(text)
+		o.reportedSig[a.ID+"/text"] = sigOf([]byte(text))
 		var parts []map[string]any
 		s := strings.TrimSpace(text[from:])
 		if s != "" {
 			pieces = append(pieces, s)
-			parts = append(parts, map[string]any{"kind": "text", "text": s})
+			// The text itself is the report's text; the part says how
+			// much of it this artifact gave.
+			parts = append(parts, map[string]any{"kind": "text", "bytes": len(s)})
 		}
 		// The parts that are not text, the ones this report has not
-		// carried: their number is the mark.
-		seen, others := o.reportedParts[a.ID], 0
+		// carried.
+		var others []map[string]any
 		for _, p := range a.Parts {
-			if _, isText := p.(a2a.TextPart); isText {
-				continue
-			}
-			if others++; others > seen {
-				parts = append(parts, reportPart(p))
+			if _, isText := p.(a2a.TextPart); !isText {
+				others = append(others, reportPart(p))
 			}
 		}
-		o.reportedParts[a.ID] = others
+		seen := o.reportedParts[a.ID]
+		if seen > len(others) || seen > 0 && sigOf(jsonOf(others[:seen])) != o.reportedSig[a.ID+"/parts"] {
+			seen = 0
+		}
+		parts = append(parts, others[seen:]...)
+		o.reportedParts[a.ID] = len(others)
+		o.reportedSig[a.ID+"/parts"] = sigOf(jsonOf(others))
 		if len(parts) > 0 {
 			art := map[string]any{"artifact_id": string(a.ID), "parts": parts}
 			if a.Name != "" {
@@ -127,6 +151,24 @@ func (o *outcome) sinceReport() string {
 		}
 	}
 	return strings.Join(pieces, "\n\n")
+}
+
+// sigOf is a short fingerprint of b.
+func sigOf(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:8])
+}
+
+func jsonOf(v any) []byte {
+	b, _ := json.Marshal(v)
+	return b
+}
+
+// textCut says a report's text was cut to fit what the agent takes of an
+// event: the bytes shown, and the bytes the answer held.
+type textCut struct {
+	ShownBytes int `json:"shown_bytes"`
+	OfBytes    int `json:"of_bytes"`
 }
 
 // reportPart is a part that is not text in the form a report carries it:
@@ -187,35 +229,67 @@ func (c *callState) reportHeld(ctx context.Context, out *outcome) {
 	if !ok {
 		return
 	}
-	before, beforeParts := maps.Clone(out.reportedLen), maps.Clone(out.reportedParts)
+	before, beforeParts, beforeSig := maps.Clone(out.reportedLen), maps.Clone(out.reportedParts), maps.Clone(out.reportedSig)
 	text := out.sinceReport()
 	if text == "" && len(out.gained) == 0 {
 		return
 	}
-	data, err := json.Marshal(struct {
-		// agent, task and text come first: the default frame cuts the
-		// compact JSON at a fixed size, and what is cut is the end, so
-		// the structure after the text costs the text none of it.
-		Agent     string           `json:"agent"`
-		Task      string           `json:"task"`
-		Text      string           `json:"text"`
-		ContextID string           `json:"context_id,omitempty"`
-		State     string           `json:"state,omitempty"`
-		MessageID string           `json:"message_id,omitempty"`
-		Artifacts []map[string]any `json:"artifacts,omitempty"`
-	}{c.remote.agentName(), string(out.taskID), text, out.contextID, string(out.state), out.heldID, out.gained})
+	// agent, task and text come first: the default frame cuts the compact
+	// JSON at a fixed size, and what is cut is the end, so the structure
+	// after the text costs the text none of it.
+	build := func(text string, cut *textCut) ([]byte, error) {
+		return json.Marshal(struct {
+			Agent     string           `json:"agent"`
+			Task      string           `json:"task"`
+			Text      string           `json:"text"`
+			TextCut   *textCut         `json:"text_cut,omitempty"`
+			ContextID string           `json:"context_id,omitempty"`
+			State     string           `json:"state,omitempty"`
+			MessageID string           `json:"message_id,omitempty"`
+			Artifacts []map[string]any `json:"artifacts,omitempty"`
+		}{c.remote.agentName(), string(out.taskID), text, cut, out.contextID, string(out.state), out.heldID, out.gained})
+	}
+	data, err := build(text, nil)
 	if err == nil {
 		c.reports++
-		err = sink.Emit(ctx, agenttool.EventOccurrence{
-			ID:   fmt.Sprintf("%s/report/%d", out.taskID, c.reports),
-			Name: ReportEvent,
-			Time: time.Now(),
-			Data: data,
-		})
+		id := fmt.Sprintf("%s/report/%d", out.taskID, c.reports)
+		emit := func(data []byte) error {
+			return sink.Emit(ctx, agenttool.EventOccurrence{ID: id, Name: ReportEvent, Time: time.Now(), Data: data})
+		}
+		err = emit(data)
+		var big *agentturn.EventTooLargeError
+		if errors.As(err, &big) {
+			// The agent takes less than the report holds: the text is cut
+			// to fit, and says so, rather than the report being lost. The
+			// most text that fits is found by bisection, since JSON
+			// escaping makes a byte of text cost more than a byte.
+			fits := func(keep int) ([]byte, bool) {
+				d, merr := build(text[:keep], &textCut{ShownBytes: keep, OfBytes: len(text)})
+				return d, merr == nil && len(d) <= big.Bound
+			}
+			lo, hi := 0, len(text)
+			for lo < hi {
+				mid := (lo + hi + 1) / 2
+				for mid > lo && !utf8.RuneStart(text[mid]) {
+					mid--
+				}
+				if _, ok := fits(mid); ok && mid > lo {
+					lo = mid
+				} else {
+					hi = max(mid-1, lo)
+					if mid == lo {
+						break
+					}
+				}
+			}
+			if cut, ok := fits(lo); ok {
+				err = emit(cut)
+			}
+		}
 	}
 	if err != nil {
 		// Nobody was told: the text stays unreported, so the call's final
 		// result holds it.
-		out.reportedLen, out.reportedParts = before, beforeParts
+		out.reportedLen, out.reportedParts, out.reportedSig = before, beforeParts, beforeSig
 	}
 }

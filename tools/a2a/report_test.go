@@ -971,7 +971,7 @@ func TestAReportCarriesTheWholeStructure(t *testing.T) {
 	}
 	parts := data.Artifacts[0].Parts
 	want := []map[string]any{
-		{"kind": "text", "text": "the answer"},
+		{"kind": "text", "bytes": float64(10)},
 		{"kind": "file", "uri": "https://x.example/a.png", "media_type": "image/png", "name": "a.png"},
 		{"kind": "file", "bytes": float64(5), "media_type": "text/plain", "name": "b.txt"},
 		{"kind": "data", "data": map[string]any{"rows": float64(3)}},
@@ -990,10 +990,10 @@ func TestAReportCarriesTheWholeStructure(t *testing.T) {
 		t.Errorf("the report carries the file's bytes: %s", evs[0].Data)
 	}
 
-	// The artifact grows by text; the files and the data are not again.
-	more := a2a.NewArtifactEvent(info, a2a.TextPart{Text: " and more"}, a2a.FilePart{File: a2a.FileURI{URI: "https://x.example/a.png"}},
-		a2a.FilePart{File: a2a.FileBytes{Bytes: "aGVsbG8="}}, a2a.DataPart{Data: map[string]any{"rows": float64(3)}})
-	more.Artifact.ID = "m1"
+	// The artifact grows by text, appended; the files and the data are
+	// not carried again.
+	more := a2a.NewArtifactEvent(info, a2a.TextPart{Text: " and more"})
+	more.Artifact.ID, more.Append = "m1", true
 	out.absorb(more)
 	out.absorb(a2a.NewStatusUpdateEvent(info, a2a.TaskStateWorking, held("h2")))
 	c.reportHeld(ctx, &out)
@@ -1008,6 +1008,42 @@ func TestAReportCarriesTheWholeStructure(t *testing.T) {
 	arts, _ := second["artifacts"].([]any)
 	if second["text"] != "and more" || len(arts) != 1 || len(arts[0].(map[string]any)["parts"].([]any)) != 1 {
 		t.Errorf("second report = %s, want the text gained alone", evs[1].Data)
+	}
+
+	// An update that replaces the artifact (append false) is carried whole
+	// again, however many parts it has: its parts are no longer what the
+	// reports carried. A replacement with as many parts, and one with
+	// fewer, both.
+	for i, replacement := range []a2a.ContentParts{
+		{a2a.TextPart{Text: "new"}, a2a.FilePart{File: a2a.FileURI{URI: "https://x.example/other.png"}}, a2a.FilePart{File: a2a.FileURI{URI: "https://x.example/b.png"}}, a2a.DataPart{Data: map[string]any{"rows": float64(4)}}},
+		{a2a.FilePart{File: a2a.FileURI{URI: "https://x.example/c.png"}}},
+	} {
+		repl := a2a.NewArtifactEvent(info, replacement...)
+		repl.Artifact.ID = "m1"
+		out.absorb(repl)
+		out.absorb(a2a.NewStatusUpdateEvent(info, a2a.TaskStateWorking, held("h"+string(rune('3'+i)))))
+		c.reportHeld(ctx, &out)
+		evs = sink.events()
+		if len(evs) != 3+i {
+			t.Fatalf("events = %d, want %d", len(evs), 3+i)
+		}
+		var rep struct {
+			Artifacts []struct {
+				Parts []map[string]any `json:"parts"`
+			} `json:"artifacts"`
+		}
+		if err := json.Unmarshal(evs[2+i].Data, &rep); err != nil {
+			t.Fatal(err)
+		}
+		files := 0
+		for _, p := range rep.Artifacts[0].Parts {
+			if p["kind"] == "file" {
+				files++
+			}
+		}
+		if files != map[int]int{0: 2, 1: 1}[i] {
+			t.Errorf("replacement %d report = %s, want its %d files carried again", i, evs[2+i].Data, map[int]int{0: 2, 1: 1}[i])
+		}
 	}
 }
 
@@ -1061,5 +1097,82 @@ func TestTheStructureAfterTheTextCostsTheDefaultFrameNoText(t *testing.T) {
 	got, want := frame(evs[0].Data), frame(bare)
 	if got != want {
 		t.Errorf("the frame shows %d bytes of the report, want the %d of {agent, task, text} alone", len(got), len(want))
+	}
+}
+
+// boundedSink refuses an event over its bound as the agent does.
+type boundedSink struct {
+	fakeSink
+	bound int
+}
+
+func (s *boundedSink) Emit(ctx context.Context, ev agenttool.EventOccurrence) error {
+	if len(ev.Data) > s.bound {
+		return &agentturn.EventTooLargeError{Size: len(ev.Data), Bound: s.bound}
+	}
+	return s.fakeSink.Emit(ctx, ev)
+}
+
+// TestAReportOverWhatTheAgentTakesIsCutToFitAndSaysSo: the text is cut at a
+// character to keep the event under the bound, with text_cut after it
+// saying how much is shown of how much, instead of the report being lost.
+func TestAReportOverWhatTheAgentTakesIsCutToFitAndSaysSo(t *testing.T) {
+	const task = a2a.TaskID("t1")
+	info := a2a.TaskInfo{TaskID: task, ContextID: "ctx"}
+	held := a2a.NewMessageForTask(a2a.MessageRoleAgent, info, a2a.TextPart{Text: "held"})
+	held.ID = "h1"
+	held.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+	long := strings.Repeat("é\"€", 2000)
+	sink := &boundedSink{bound: 2000}
+	ctx := agenttool.ContextWithEvents(context.Background(), sink)
+	c := &callState{remote: &remote{name: "w", agent: "W"}, handed: true}
+	var out outcome
+	ev := a2a.NewArtifactEvent(info, a2a.TextPart{Text: long}, a2a.FilePart{File: a2a.FileURI{URI: "https://x.example/a.png"}})
+	ev.Artifact.ID = "m1"
+	out.absorb(ev)
+	out.absorb(a2a.NewStatusUpdateEvent(info, a2a.TaskStateWorking, held))
+	c.reportHeld(ctx, &out)
+	evs := sink.events()
+	if len(evs) != 1 {
+		t.Fatalf("events = %d, want the report, cut", len(evs))
+	}
+	if len(evs[0].Data) > sink.bound {
+		t.Errorf("the report is %d bytes, over the bound %d", len(evs[0].Data), sink.bound)
+	}
+	var data struct {
+		Text    string `json:"text"`
+		TextCut struct {
+			Shown int `json:"shown_bytes"`
+			Of    int `json:"of_bytes"`
+		} `json:"text_cut"`
+		Artifacts []struct {
+			Parts []map[string]any `json:"parts"`
+		} `json:"artifacts"`
+	}
+	if err := json.Unmarshal(evs[0].Data, &data); err != nil {
+		t.Fatal(err)
+	}
+	if !utf8.ValidString(data.Text) || data.TextCut.Shown != len(data.Text) || data.TextCut.Of != len(long) || !strings.HasPrefix(long, data.Text) || len(data.Text) == 0 {
+		t.Errorf("text %d bytes, text_cut %+v, want a prefix of the %d bytes at a character", len(data.Text), data.TextCut, len(long))
+	}
+	if len(data.Artifacts) != 1 || len(data.Artifacts[0].Parts) != 2 {
+		t.Errorf("artifacts = %+v, want the parts kept", data.Artifacts)
+	}
+	// text_cut comes right after text.
+	raw := string(evs[0].Data)
+	if i, j := strings.Index(raw, `"text":`), strings.Index(raw, `"text_cut":`); i < 0 || j < i || strings.Contains(raw[i+7:j], `"context_id"`) {
+		t.Errorf("text_cut is not right after text: %.80s...", raw[i:])
+	}
+	// A report that fits is not cut.
+	short := &boundedSink{bound: 2000}
+	ctx = agenttool.ContextWithEvents(context.Background(), short)
+	var out2 outcome
+	e2 := a2a.NewArtifactEvent(info, a2a.TextPart{Text: "short"})
+	e2.Artifact.ID = "m1"
+	out2.absorb(e2)
+	out2.absorb(a2a.NewStatusUpdateEvent(info, a2a.TaskStateWorking, held))
+	(&callState{remote: &remote{name: "w", agent: "W"}, handed: true}).reportHeld(ctx, &out2)
+	if got := short.events(); len(got) != 1 || strings.Contains(string(got[0].Data), "text_cut") {
+		t.Errorf("a report that fits was cut: %v", got)
 	}
 }

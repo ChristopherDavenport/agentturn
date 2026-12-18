@@ -1531,8 +1531,9 @@ user message the agent derives from the item and from where it knows the
 item came from. The frame is the same bytes on every request, and is
 where an event's payload is cut. The origin is not on the item: it is the
 trigger the item arrived under, which a session records as the entry's
-source and gives back to an agent it resumes; an item with no recorded
-source is framed as one of an origin the agent no longer knows. A filter that keeps the context from the model MUST keep
+source and gives back to an agent it resumes, so that the frame is the
+same bytes after a restart where the source was recorded; an item with no
+recorded source is framed as one of an origin the agent no longer knows. A filter that keeps the context from the model MUST keep
 both item types, and a transform that sends items to a model of its own
 sends their frames.
 

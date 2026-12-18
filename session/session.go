@@ -50,7 +50,8 @@
 // agent derives the frame from where it knows the item came from, which
 // is the trigger the entry holds as its source, so [AgentOptions] gives
 // it to a resumed agent (agentturn.WithItemTriggers) and a frame built
-// after a restart is the bytes it was before.
+// after a restart is the bytes it was before, when the entry recorded its
+// source and the event's ID is not one two producers used.
 //
 // The task's end is the call's late output (agentsession RFC 0001,
 // format 0.26): an item entry holding the function_call_output, marked

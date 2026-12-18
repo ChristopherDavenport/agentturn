@@ -1081,7 +1081,12 @@ type outcome struct {
 	// a report carried, and gained what the last report took, as the
 	// report's artifacts.
 	reportedParts map[a2a.ArtifactID]int
-	gained        []map[string]any
+	// reportedSig is a fingerprint of the text and of the parts that are
+	// not text a report carried of each artifact (keyed by its ID and
+	// "/text" or "/parts"), which tells a replaced artifact from a grown
+	// one.
+	reportedSig map[a2a.ArtifactID]string
+	gained      []map[string]any
 	// partial says the call has handed its task back or has reported: the
 	// answers up to the last boundary are with the reports or the call's
 	// first result, so the final result is what came since (result,
