@@ -604,7 +604,7 @@ func (ts *agentTasks) lateResultOf(out *openresponses.FunctionCallOutput, l open
 			st.Err, st.Created, st.Updated, st.TTL, st.Questions = k.err, k.created, k.updated, k.ttl, k.questions
 			if k.result != nil && st.Status == agenttool.TaskCompleted {
 				r := *k.result
-				r.Output = out.Output
+				r.Output, r.IsError = out.Output, openresponses.ItemIsError(out)
 				st.Result = &r
 			}
 			trust = k.trust.clone()

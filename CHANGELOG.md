@@ -20,11 +20,18 @@ versions may break the API.
   late status says it, and `lateStatus` is unchanged. The default late
   frame (`LateResultItem`) says ", with an error" after the status of a
   marked one, as `openresponses.DefaultLateFrame` does, and an unmarked one
-  is as before. A late result read back from the item keeps the flag.
+  is as before. A late result read back from the item takes the flag
+  from the item alone. The control wire's result carries `is_error`, so a
+  recorder fed decoded events writes the item that was sent. A refusal
+  answered after a resume (`ReplayAnswers`, a cancelled A2A task, a held
+  call's decline, an escalation's refusal) is marked as the live refusal
+  is, and so is the output a resume sends for a result that returned.
 - Changed (session): the recorder writes the same item the loop sent, and
   an item entry holding an output marked is_error, or a late output whose
   status is `failed`, is written `failed` (a refusal written as a reject
-  still is not). Requires agentsession v0.0.48 (format 0.27) and agenttool
+  still is not). A copy of an output (a child's copy of its parent's
+  conversation, a fork's) is failed as the origin entry is, where one is
+  named, and a replayed child transcript keeps its earlier behaviour. Requires agentsession v0.0.48 (format 0.27) and agenttool
   v0.0.40, openresponses v0.0.27.
 
 ## v0.0.56 - 2026-12-17

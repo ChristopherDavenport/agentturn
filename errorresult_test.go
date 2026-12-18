@@ -85,3 +85,41 @@ func TestTaskLateOutputIsMarkedAnErrorOnlyForAnErrorResult(t *testing.T) {
 		})
 	}
 }
+
+// TestTheLateFrameIsExactlyAsBefore pins the bytes of the default frame:
+// an unmarked completed result is as it was, a marked one adds the words
+// after the status, and the frame is built from the item alone: a kept
+// result that said it was an error does not mark the frame of an item
+// without the member.
+func TestTheLateFrameIsExactlyAsBefore(t *testing.T) {
+	st := func(text string, isErr bool) agenttool.TaskState {
+		return agenttool.TaskState{ID: "t1", Status: agenttool.TaskCompleted, Result: &agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: text}, IsError: isErr}}
+	}
+	unmarked := LateResult{CallID: "c1", Tool: "slow", State: st("fine", false)}
+	marked := LateResult{CallID: "c1", Tool: "slow", State: st("Error: x", true)}
+	if got, want := lateResultMessage(unmarked).Text(), "[The late result of your call c1 (slow), task t1: completed.]\nfine"; got != want {
+		t.Errorf("unmarked frame = %q, want %q", got, want)
+	}
+	if got, want := lateResultMessage(marked).Text(), "[The late result of your call c1 (slow), task t1: completed, with an error.]\nError: x"; got != want {
+		t.Errorf("marked frame = %q, want %q", got, want)
+	}
+
+	// The agent kept a result that was an error, but the item sent has no
+	// member (a hook cleared it): the frame follows the item.
+	a := New(Config{Tasks: true})
+	ts := a.taskState()
+	ts.keep(marked)
+	item := openresponses.MarkLate(&openresponses.FunctionCallOutput{CallID: "c1", Output: openresponses.FunctionCallOutputData{Text: "Error: x"}}, openresponses.LateCompleted, "t1")
+	if openresponses.ItemIsError(item) {
+		t.Fatal("test item is marked")
+	}
+	back := ts.lateResultOf(item, openresponses.Late{Status: openresponses.LateCompleted, Task: "t1"}, "slow", nil)
+	if got, want := lateResultMessage(back).Text(), "[The late result of your call c1 (slow), task t1: completed.]\nError: x"; got != want {
+		t.Errorf("frame of an unmarked item = %q, want %q", got, want)
+	}
+	// And the marked item's follows its mark.
+	back = ts.lateResultOf(openresponses.MarkError(item), openresponses.Late{Status: openresponses.LateCompleted, Task: "t1"}, "slow", nil)
+	if got, want := lateResultMessage(back).Text(), "[The late result of your call c1 (slow), task t1: completed, with an error.]\nError: x"; got != want {
+		t.Errorf("frame of a marked item = %q, want %q", got, want)
+	}
+}

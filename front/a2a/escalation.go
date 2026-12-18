@@ -235,7 +235,7 @@ func (a Approval) answer(call Escalated, principal string) agentturn.Answer {
 	if a.Note != "" {
 		text += said + a.Note
 	}
-	return agentturn.Output(&openresponses.FunctionCallOutput{CallID: a.CallID, Output: openresponses.FunctionCallOutputData{Text: text}}).WithBy(a.By)
+	return agentturn.Output(openresponses.MarkError(&openresponses.FunctionCallOutput{CallID: a.CallID, Output: openresponses.FunctionCallOutputData{Text: text}})).WithBy(a.By)
 }
 
 // asked reports whether c is put to the caller rather than held beside

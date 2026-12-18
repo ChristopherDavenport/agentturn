@@ -803,10 +803,13 @@ type wireResult struct {
 	Output    openresponses.FunctionCallOutputData `json:"output"`
 	Details   json.RawMessage                      `json:"details,omitempty"`
 	Terminate bool                                 `json:"terminate,omitempty"`
+	// IsError is agenttool.Result's IsError: a decoded event must give a
+	// recorder the result the loop's output was made from.
+	IsError bool `json:"is_error,omitempty"`
 }
 
 func resultOut(r agenttool.Result) (wireResult, error) {
-	w := wireResult{Output: r.Output, Terminate: r.Terminate}
+	w := wireResult{Output: r.Output, Terminate: r.Terminate, IsError: r.IsError}
 	if r.Details != nil {
 		if d, err := json.Marshal(r.Details); err == nil {
 			w.Details = d
@@ -816,7 +819,7 @@ func resultOut(r agenttool.Result) (wireResult, error) {
 }
 
 func resultIn(w wireResult) agenttool.Result {
-	r := agenttool.Result{Output: w.Output, Terminate: w.Terminate}
+	r := agenttool.Result{Output: w.Output, Terminate: w.Terminate, IsError: w.IsError}
 	if !isNull(w.Details) {
 		r.Details = w.Details
 	}
