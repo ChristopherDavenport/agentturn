@@ -41,6 +41,17 @@
 // [Recorder.Redeliver] as the agent's Config.RedeliverLate, so a task's
 // end queued for a later run is written before the agent holds it.
 //
+// An event the agent takes in (agenttool RFC 0002, Part II) is an item
+// entry of type agenttool:event, and a gap in the events one of type
+// agenttool:event_gap, each with the producer's trigger as its source,
+// so a presentation names them and the context the path builds holds
+// them. What the model reads of them is their frame, which an adapter
+// reports as a presentation, recorded and handed back as any other; the
+// agent derives the frame from where it knows the item came from, which a
+// record does not hold, so after a resume it is the recorded presentation
+// that is handed back and a new adapter's frame names an origin the agent
+// no longer knows.
+//
 // The task's end is the call's late output (agentsession RFC 0001,
 // format 0.26): an item entry holding the function_call_output, marked
 // late, whose source is the call's callee trigger, on the same path as

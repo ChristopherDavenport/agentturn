@@ -7,6 +7,36 @@ versions may break the API.
 
 ## Unreleased
 
+- Changed (breaking, experimental, agenttool RFC 0002): an event is
+  delivered whole as an item. A host that reads the delivered events, a
+  renderer, a recorder, a front, gets an item of type `agenttool:event`
+  (`agenttool.EventItem`, read back with `agenttool.EventOf`) where it
+  got a user message, the occurrence uncut, under the same trigger,
+  source and untrusted trust; a dropped count or a gap is its own
+  `agenttool:event_gap` item queued before the event it was glued to, or
+  alone. What the model reads is the frame, an offer
+  (`openresponses.WithOffers`) made when a request is built, from the
+  item and from where the agent knows it came from: the default is
+  `agentturn.EventItem` as before, minus the note, which is the gap's
+  frame, and the payload cut is the frame's alone. `Config.FrameEvent`
+  keeps its signature and now frames the offer; it is called whenever a
+  request carries the item and must be stable. `DefaultFilter` and
+  `VisibleFilter` keep both item types, `CanContinue` accepts a
+  transcript ending in one, `agentturn.FrameEvents` gives a transform
+  that sends items to a model of its own the frames (compact's fold does),
+  and `Agent.EventOrigin` says where an item came from. The origin is
+  kept in memory: a transcript seeded from a record, after a resume,
+  holds the items without it, and a frame built then names the origin as
+  one the agent no longer knows (a presentation the record holds is handed
+  back as recorded). The session recorder writes both types as item
+  entries with the producer's trigger as source and maps them by the
+  event's ID. Needs agenttool v0.0.39.
+- Changed (breaking, tools/a2a): the `agent.report` event's data is the
+  report whole and structured: `agent`, `task`, `text` uncut
+  (`ReportTextBytes` is gone; the cut is the frame's), `context_id`,
+  `state`, `message_id` and the `artifacts` that gained something, their
+  parts as text, files (media type, name, uri or a byte count, never the
+  bytes) and data parts as they are.
 - Dependencies: every module requires agenttool v0.0.39, up from
   v0.0.36, which brings the event item types (`agenttool:event` and
   `agenttool:event_gap`, `EventItem`, `EventGapItem`).

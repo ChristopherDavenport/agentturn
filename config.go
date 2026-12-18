@@ -329,7 +329,11 @@ type Config struct {
 	// a tool). The agent stamps each event's origin, deduplicates by
 	// event ID and bounds what waits per producer ([EventBound]), and
 	// delivers each event as untrusted input under a trigger of kind
-	// [TriggerToolEvent], framed by [Config.FrameEvent]. An event never
+	// [TriggerToolEvent]: an item of type agenttool:event holding the
+	// occurrence whole, and, where events were dropped or lost, an
+	// agenttool:event_gap item before it. What the model is sent in their
+	// place is their frame, [Config.FrameEvent], offered with each
+	// request that carries them. An event never
 	// steers: it joins a run in flight as a follow-up, and with no run
 	// going it waits for the next run's first turn, or starts that run
 	// itself when the producer's consent is not empty ([Config.Consent]).
@@ -345,12 +349,21 @@ type Config struct {
 	//
 	// Experimental: agenttool RFC 0002.
 	Events bool
-	// FrameEvent, when set, makes the item an event, or a note that
-	// events were lost, is delivered as, from the [DeliveredEvent].
-	// [EventItem] is the default, which the hook may wrap. Whatever it
-	// returns, the agent keeps the RFC's floor: an item with no source
-	// gets the event's trigger, and one with no trust is marked
-	// untrusted. An error or a nil item delivers the default.
+	// FrameEvent, when set, makes the frame of an event, or of a note
+	// that events were lost: the item offered to the adapter in the place
+	// of the event item or the event gap item
+	// ([openresponses.WithOffers]), from the [DeliveredEvent]. The event
+	// is delivered whole as agenttool's event item, under the event's
+	// trigger and untrusted, whatever the hook says; the hook shapes
+	// what the model reads of it, and its payload cut. [EventItem] is the
+	// default frame, which the hook may wrap. The hook is called each time
+	// a request carrying the item is built, from the item and from where
+	// the agent knows it came from ([Agent.EventOrigin]; an origin it no
+	// longer knows after a resume is zero), and must return the same
+	// item for the same event, or a provider's cache of the prefix does
+	// not hold. A note's DeliveredEvent has no Event and its text as Note.
+	// Marks on the returned item are dropped, since an offer is a plain
+	// item. An error or a nil item offers the default.
 	//
 	// Experimental: agenttool RFC 0002, Part II.
 	FrameEvent func(DeliveredEvent) (openresponses.Item, error)

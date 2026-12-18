@@ -1517,6 +1517,26 @@ An item MAY be queued with a trigger of its own, what brought it in,
 which rides on its `queued` event: the run's trigger names what started
 the run, and an input that joins it has a provenance of its own.
 
+An **event** an agent takes in, one a tool emitted or a watched source
+reported (agenttool RFC 0002, Part II), is a follow-up whose item is the
+occurrence itself, an item of type `agenttool:event`, delivered whole
+under a trigger of kind `tool-event` or `source-event` that names where
+it came from, and untrusted. Events dropped for want of room, or lost
+before a cursor, are an item of type `agenttool:event_gap` of their own,
+queued before the event they were told with, or alone, under the same
+producer's trigger. Neither is what the model reads: a request that
+carries one carries, for the adapter, an offer (`openresponses`,
+docs/extensions.md section 9) at the item's position, the **frame**, a
+user message the agent derives from the item and from where it knows the
+item came from. The frame is the same bytes on every request while the
+agent lives and is where an event's payload is cut. The origin is not on
+the item; an agent whose transcript was seeded from a record does not
+know it, and frames the item as one of an origin it no longer knows,
+unless the record holds a presentation of the item, which is handed back
+as recorded. A filter that keeps the context from the model MUST keep
+both item types, and a transform that sends items to a model of its own
+sends their frames.
+
 Accepting an item MUST NOT block on the delivery barrier, so steering
 from inside a subscriber is safe. Each accepted item is reported as a
 `queued` event, with which queue it went into and the run that was in

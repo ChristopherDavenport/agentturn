@@ -8,8 +8,9 @@ package agentturn
 // Each producer is bound by the agent to where its events come from,
 // which the agent stamps on them; deduplicated by event ID; bounded,
 // counting what it handed over and no run has taken yet. An event is
-// framed as untrusted data ([Config.FrameEvent]) and queued as a
-// follow-up, never a steer: a run in flight takes it when it would
+// delivered whole as untrusted data, an item of type agenttool:event,
+// its frame ([Config.FrameEvent]) offered when a request carries it, and
+// queued as a follow-up, never a steer: a run in flight takes it when it would
 // otherwise end, and with no run going it waits for the next run, which
 // takes it at its first drain, before its first model call. A task or
 // a watched source whose consent is not empty starts that run itself;
@@ -101,7 +102,10 @@ var (
 // producer: the tool, the call and, for a task's work, the task that
 // emitted it, or the watched source. An event's origin is the agent's
 // to say and never the emitter's (agenttool RFC 0002, Part II, Tracing
-// an event).
+// an event). It is not on the event item, which holds the occurrence
+// alone: the agent keeps the trigger each item arrived under while it
+// lives ([Agent.EventOrigin]), and the item's record names it as the
+// entry's source.
 //
 // Experimental: agenttool RFC 0002.
 type EventOrigin struct {
