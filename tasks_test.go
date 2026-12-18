@@ -22,13 +22,27 @@ type taskModel struct {
 	calls []string
 	mu    sync.Mutex
 	reqs  []openresponses.Items
+	full  []openresponses.Request
+	// present makes the model an adapter that cannot take a second
+	// output for a call: it runs [openresponses.Present] on each request
+	// and reports what it sent in a late output's place on its response.
+	present bool
 }
 
 func (m *taskModel) CreateStream(_ context.Context, req openresponses.Request, sink openresponses.EventSink) error {
 	m.mu.Lock()
 	m.reqs = append(m.reqs, slices.Clone(req.Input))
+	m.full = append(m.full, req)
 	m.mu.Unlock()
-	em := openresponses.NewEmitter(sink, openresponses.NewResponse(req))
+	resp := openresponses.NewResponse(req)
+	if m.present {
+		_, made, err := openresponses.Present(req, "taskmodel")
+		if err != nil {
+			return err
+		}
+		openresponses.SetResponsePresentations(resp, made)
+	}
+	em := openresponses.NewEmitter(sink, resp)
 	call := func(names ...string) error {
 		for _, name := range names {
 			w, err := em.FunctionCall("", name)
@@ -82,6 +96,63 @@ func (m *taskModel) requests() []openresponses.Items {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return slices.Clone(m.reqs)
+}
+
+// requestsFull returns every request the model took, offers included.
+func (m *taskModel) requestsFull() []openresponses.Request {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.full)
+}
+
+// offerAt returns the offer req makes for position pos, and whether it
+// makes one.
+func offerAt(t *testing.T, req openresponses.Request, pos int) (openresponses.Presentation, bool) {
+	t.Helper()
+	offers, err := openresponses.RequestOffers(req)
+	if err != nil {
+		t.Fatalf("offers: %v", err)
+	}
+	for _, o := range offers {
+		if slices.Contains(o.Of, pos) {
+			return o, true
+		}
+	}
+	return openresponses.Presentation{}, false
+}
+
+// lateRequest returns the last request the model took whose input ends
+// with a late output, and the late output.
+func lateRequest(t *testing.T, m *taskModel) (openresponses.Request, *openresponses.FunctionCallOutput) {
+	t.Helper()
+	reqs := m.requestsFull()
+	for i := len(reqs) - 1; i >= 0; i-- {
+		in := reqs[i].Input
+		if len(in) == 0 {
+			continue
+		}
+		if out, ok := in[len(in)-1].(*openresponses.FunctionCallOutput); ok {
+			if _, isLate := openresponses.ItemLate(out); isLate {
+				return reqs[i], out
+			}
+		}
+	}
+	t.Fatalf("no request ends with a late output")
+	return openresponses.Request{}, nil
+}
+
+// offerJSON is the offer req makes for its last input item, as bytes.
+func offerJSON(t *testing.T, req openresponses.Request) string {
+	t.Helper()
+	o, ok := offerAt(t, req, len(req.Input)-1)
+	if !ok {
+		t.Fatalf("the request makes no offer for its last item")
+	}
+	b, err := json.Marshal(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func taskText(s string) agenttool.Result {
@@ -220,12 +291,33 @@ func finalText(items Transcript) string {
 	return ""
 }
 
-func lateMessage(t *testing.T, item openresponses.Item) *openresponses.Message {
+// lateOut returns the late output item is: a function_call_output
+// marked late, with the mark it carries.
+func lateOut(t *testing.T, item openresponses.Item) (*openresponses.FunctionCallOutput, openresponses.Late) {
 	t.Helper()
 	bare, _ := Unhide(item)
-	m, ok := bare.(*openresponses.Message)
+	out, ok := bare.(*openresponses.FunctionCallOutput)
 	if !ok {
-		t.Fatalf("late result item = %T, want a message", bare)
+		t.Fatalf("late result item = %T, want a function_call_output", bare)
+	}
+	l, ok := openresponses.ItemLate(out)
+	if !ok {
+		t.Fatalf("late result item %#v carries no late mark", out)
+	}
+	return out, l
+}
+
+// offered returns the message offered in the late output's place on req.
+func offered(t *testing.T, req openresponses.Request) *openresponses.Message {
+	t.Helper()
+	pos := len(req.Input) - 1
+	o, ok := offerAt(t, req, pos)
+	if !ok || len(o.Of) != 1 || len(o.Items) != 1 {
+		t.Fatalf("offers for position %d = %+v, want one item", pos, o)
+	}
+	m, ok := o.Items[0].(*openresponses.Message)
+	if !ok {
+		t.Fatalf("offered item = %T, want a message", o.Items[0])
 	}
 	return m
 }
@@ -282,10 +374,27 @@ func TestTaskLateResultJoinsTheRunInFlight(t *testing.T) {
 	if tr := inputs[0].Trigger; tr.Source != "slow" || tr.Extra["task"] != l.State.ID || tr.Extra["status"] != "completed" {
 		t.Errorf("trigger = %+v, want the tool, the task and its status", tr)
 	}
-	reqs := model.requests()
-	tail := reqs[len(reqs)-1]
-	if m, ok := tail[len(tail)-1].(*openresponses.Message); !ok || !strings.Contains(m.Text(), "the answer is 42") || !strings.Contains(m.Text(), callID) {
-		t.Errorf("the last request ends with %#v, want the late result naming %s", tail[len(tail)-1], callID)
+	req, tail := lateRequest(t, model)
+	if tail.CallID != callID || tail.Output.Text != "the answer is 42" {
+		t.Errorf("the last request ends with %#v, want the late output of %s with the result unframed", tail, callID)
+	}
+	if lt, _ := openresponses.ItemLate(tail); lt.Status != openresponses.LateCompleted || lt.Task != l.State.ID {
+		t.Errorf("late mark = %+v, want completed for task %s", lt, l.State.ID)
+	}
+	if text := offered(t, req).Text(); !strings.Contains(text, "the answer is 42") || !strings.Contains(text, callID) {
+		t.Errorf("the offer is %q, want the frame naming %s", text, callID)
+	}
+	// The call's own output is the interim one.
+	for _, item := range end.Items {
+		if out, ok := item.(*openresponses.FunctionCallOutput); ok && out.CallID == callID {
+			if in, ok := openresponses.ItemInterim(out); !ok || in.Task != l.State.ID {
+				t.Errorf("immediate output interim = %+v, %v; want task %s", in, ok, l.State.ID)
+			}
+			if _, isLate := openresponses.ItemLate(out); isLate {
+				t.Errorf("the immediate output is marked late")
+			}
+			break
+		}
 	}
 	if end.Reason != ReasonDone {
 		t.Errorf("run ended %s", end.Reason)
@@ -455,8 +564,12 @@ func TestTaskAbort(t *testing.T) {
 			if l.State.Status != agenttool.TaskCancelled || l.d != nil || l.err != nil || st.Steering != 1 || st.Running {
 				t.Errorf("status %s, delivery %v, err %v, steering %d, running %v; want the end queued and no run started", l.State.Status, l.d, l.err, st.Steering, st.Running)
 			}
-			if text := lateMessage(t, l.Item).Text(); l.State.Message != CancelReasonAborted || !strings.Contains(text, "cancelled (aborted)") {
-				t.Errorf("message %q, item %q; want the reason aborted in both", l.State.Message, text)
+			out, mark := lateOut(t, l.Item)
+			if l.State.Message != CancelReasonAborted || mark.Status != openresponses.LateCancelled || out.Output.Text != CancelReasonAborted {
+				t.Errorf("message %q, item %+v with output %q; want a cancelled late output giving the reason aborted", l.State.Message, mark, out.Output.Text)
+			}
+			if text := lateFrame(t, l).Text(); !strings.Contains(text, "cancelled (aborted)") {
+				t.Errorf("frame %q, want the reason aborted", text)
 			}
 			if !log.has(" ended task " + l.State.ID + " cancelled: aborted") {
 				t.Errorf("records = %q, want the ended one with the reason aborted", log.list())
@@ -495,10 +608,30 @@ func partsTool(opts ...agenttool.Option) agenttool.Tool {
 	}, opts...)
 }
 
+// lateFrame is the frame the agent offers for the late result l,
+// built as a request carrying its item builds it.
+func lateFrame(t *testing.T, l late) *openresponses.Message {
+	t.Helper()
+	out, mark := lateOut(t, l.Item)
+	a := New(Config{Tasks: true})
+	r := &runner{cfg: a.cfg, tasks: a.taskState(), transcript: Transcript{&openresponses.FunctionCall{CallID: l.CallID, Name: l.Tool}}}
+	r.tasks.keep(l.LateResult)
+	offers := r.lateOffers(openresponses.Items{out}, nil)
+	if len(offers) != 1 || offers[0].Of[0] != 0 {
+		t.Fatalf("offers = %+v for a %s late output, want one at 0", offers, mark.Status)
+	}
+	m, ok := offers[0].Items[0].(*openresponses.Message)
+	if !ok {
+		t.Fatalf("offered %T, want a message", offers[0].Items[0])
+	}
+	return m
+}
+
 func TestTaskLateResultFraming(t *testing.T) {
-	run := func(t *testing.T, cfg Config) late {
+	run := func(t *testing.T, cfg Config) (late, openresponses.Request, *openresponses.FunctionCallOutput) {
 		t.Helper()
-		cfg.Model, cfg.Tasks = &taskModel{}, true
+		model := &taskModel{}
+		cfg.Model, cfg.Tasks = model, true
 		a := New(cfg)
 		results := lateResults(a)
 		if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
@@ -506,11 +639,12 @@ func TestTaskLateResultFraming(t *testing.T) {
 		}
 		l := next(t, results, "the late result")
 		_, _, _ = l.settled(t)
-		return l
+		req, out := lateRequest(t, model)
+		return l, req, out
 	}
 	private := agenttool.WithFlow(agenttool.Flow{Reads: []agenttool.Label{agenttool.LabelPrivate}})
-	t.Run("the default names the call, keeps every part and is untrusted", func(t *testing.T) {
-		l := run(t, Config{Tools: []agenttool.Tool{partsTool(private)}})
+	t.Run("the item is the true result and the offer is the default frame, untrusted", func(t *testing.T) {
+		l, req, got := run(t, Config{Tools: []agenttool.Tool{partsTool(private)}})
 		p, ok := ProvenanceOf(l.Item)
 		if !ok || p.Source.Kind != TriggerCallee || p.Source.Ref != l.CallID {
 			t.Errorf("source = %+v, want the callee trigger naming %s", p.Source, l.CallID)
@@ -518,7 +652,17 @@ func TestTaskLateResultFraming(t *testing.T) {
 		if p.Trust == nil || !slices.Equal(p.Trust.Reads, []agenttool.Label{agenttool.LabelUntrusted, agenttool.LabelPrivate}) {
 			t.Errorf("trust = %+v, want untrusted and the call's private", p.Trust)
 		}
-		msg := lateMessage(t, l.Item)
+		out, mark := lateOut(t, l.Item)
+		if mark.Status != openresponses.LateCompleted || mark.Task != l.State.ID || out.CallID != l.CallID {
+			t.Errorf("late output %+v marked %+v, want completed for %s of %s", out, mark, l.State.ID, l.CallID)
+		}
+		if len(out.Output.Parts) != 2 || out.Output.Text != "" {
+			t.Errorf("output = %#v, want the task's two parts as returned", out.Output)
+		}
+		if got.CallID != out.CallID || len(got.Output.Parts) != 2 {
+			t.Errorf("the request carries %#v, want the late output", got)
+		}
+		msg := offered(t, req)
 		if len(msg.Content) != 3 || !strings.Contains(msg.Content[0].(*openresponses.InputText).Text, l.CallID) {
 			t.Fatalf("content = %#v, want a head naming the call, then both parts", msg.Content)
 		}
@@ -526,41 +670,171 @@ func TestTaskLateResultFraming(t *testing.T) {
 			t.Errorf("the image part was dropped")
 		}
 	})
-	t.Run("a host's frame keeps the floor", func(t *testing.T) {
+	t.Run("a host's frame is the offer, and the item keeps the floor", func(t *testing.T) {
 		var seen LateResult
 		frame := func(l LateResult) (openresponses.Item, error) {
 			seen = l
 			return openresponses.UserText("<task-result call=" + l.CallID + ">framed by the host</task-result>"), nil
 		}
-		l := run(t, Config{Tools: []agenttool.Tool{partsTool(private)}, FrameLateResult: frame})
-		if seen.Item != nil || seen.State.Status != agenttool.TaskCompleted {
-			t.Errorf("the hook was given item %v, status %s", seen.Item, seen.State.Status)
+		l, req, _ := run(t, Config{Tools: []agenttool.Tool{partsTool(private)}, FrameLateResult: frame})
+		if seen.Item != nil || seen.State.Status != agenttool.TaskCompleted || seen.Tool != "slow" || seen.State.ID != l.State.ID {
+			t.Errorf("the hook was given item %v, status %s, tool %q, task %q", seen.Item, seen.State.Status, seen.Tool, seen.State.ID)
 		}
-		if text := lateMessage(t, l.Item).Text(); !strings.Contains(text, "framed by the host") {
-			t.Errorf("delivered %q, want the host's frame", text)
+		if text := offered(t, req).Text(); text != "<task-result call="+l.CallID+">framed by the host</task-result>" {
+			t.Errorf("offered %q, want the host's frame", text)
 		}
 		p, _ := ProvenanceOf(l.Item)
 		if p.Source.Kind != TriggerCallee || p.Trust == nil || !slices.Equal(p.Trust.Reads, []agenttool.Label{agenttool.LabelUntrusted, agenttool.LabelPrivate}) {
 			t.Errorf("provenance = %+v, want the callee source, untrusted and private", p)
 		}
 	})
-	t.Run("a host's trust is merged with the call's labels", func(t *testing.T) {
+	t.Run("a host's provenance on its frame does not reach the offer", func(t *testing.T) {
 		frame := func(l LateResult) (openresponses.Item, error) {
 			return WithProvenance(openresponses.UserText("framed"), Provenance{Trust: &Trust{Reads: []agenttool.Label{agenttool.LabelUntrusted}}})
 		}
-		l := run(t, Config{Tools: []agenttool.Tool{partsTool(private)}, FrameLateResult: frame})
+		l, req, _ := run(t, Config{Tools: []agenttool.Tool{partsTool(private)}, FrameLateResult: frame})
+		o, _ := offerAt(t, req, len(req.Input)-1)
+		if _, wrapped := o.Items[0].(markedItem); wrapped || offered(t, req).Text() != "framed" {
+			t.Errorf("offered %#v, want the bare message", o.Items[0])
+		}
 		p, _ := ProvenanceOf(l.Item)
 		if p.Source.Kind != TriggerCallee || !slices.Equal(p.Trust.Reads, []agenttool.Label{agenttool.LabelUntrusted, agenttool.LabelPrivate}) {
 			t.Errorf("provenance = %+v, want the callee source and both labels", p)
 		}
 	})
 	t.Run("a hook that fails gets the default", func(t *testing.T) {
-		l := run(t, Config{Tools: []agenttool.Tool{partsTool()}, FrameLateResult: func(LateResult) (openresponses.Item, error) { return nil, errors.New("boom") }})
-		p, _ := ProvenanceOf(l.Item)
-		if p.Trust == nil || !slices.Equal(p.Trust.Reads, []agenttool.Label{agenttool.LabelUntrusted}) || len(lateMessage(t, l.Item).Content) != 3 {
-			t.Errorf("provenance = %+v, want the default item", p)
+		_, req, _ := run(t, Config{Tools: []agenttool.Tool{partsTool()}, FrameLateResult: func(LateResult) (openresponses.Item, error) { return nil, errors.New("boom") }})
+		if len(offered(t, req).Content) != 3 {
+			t.Errorf("offered %#v, want the default frame", offered(t, req))
 		}
 	})
+}
+
+// failingTool hands back a task whose work fails with msg.
+func failingTool(msg string) agenttool.Tool {
+	return agenttool.NewFunc("fail", "fails", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+		return agenttool.RunAsTask(ctx, taskText("started"), func(context.Context) (agenttool.Result, error) {
+			return agenttool.Result{}, errors.New(msg)
+		})
+	})
+}
+
+func TestTaskLateOutputStatus(t *testing.T) {
+	t.Run("a failed task's end is a failed late output with the error", func(t *testing.T) {
+		res := LateResult{CallID: "c1", Tool: "slow", State: agenttool.TaskState{ID: "t1", Status: agenttool.TaskFailed, Err: errors.New("it broke"), Message: "it broke"}}
+		out := LateOutput(res)
+		mark, ok := openresponses.ItemLate(out)
+		if !ok || mark.Status != openresponses.LateFailed || mark.Task != "t1" || out.CallID != "c1" || out.Output.Text != "it broke" {
+			t.Errorf("late output %#v marked %+v, want failed with the error for t1", out, mark)
+		}
+		res.Item = out
+		if text := lateFrame(t, late{LateResult: res}).Text(); !strings.Contains(text, ": failed.]") || !strings.Contains(text, "it broke") {
+			t.Errorf("frame %q, want the failure framed", text)
+		}
+	})
+	t.Run("a task that completed with an error result is completed", func(t *testing.T) {
+		model := &taskModel{calls: []string{"fail"}}
+		a := New(Config{Model: model, Tools: []agenttool.Tool{failingTool("it broke")}, Tasks: true})
+		results := lateResults(a)
+		if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+			t.Fatal(err)
+		}
+		l := next(t, results, "the late result")
+		_, _, _ = l.settled(t)
+		out, mark := lateOut(t, l.Item)
+		if mark.Status != openresponses.LateCompleted || !strings.Contains(out.Output.Text, "it broke") {
+			t.Errorf("late output %q marked %+v, want the task's own state, completed, with the error result", out.Output.Text, mark)
+		}
+	})
+	t.Run("a cancelled task's end is a cancelled late output", func(t *testing.T) {
+		a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{slowTool(make(chan struct{}))}, Tasks: true})
+		results := lateResults(a)
+		end, err := a.Prompt(context.Background(), openresponses.UserText("go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		callID, _ := callOutput(end.Items, "slow")
+		if err := a.Tasks()[callID].Cancel(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		l := next(t, results, "the late result")
+		_, _, _ = l.settled(t)
+		if _, mark := lateOut(t, l.Item); mark.Status != openresponses.LateCancelled || mark.Task != l.State.ID {
+			t.Errorf("late mark = %+v, want cancelled for %s", mark, l.State.ID)
+		}
+		if text := lateFrame(t, l).Text(); !strings.Contains(text, ": cancelled.]") {
+			t.Errorf("frame %q, want the cancellation", text)
+		}
+	})
+}
+
+func TestTaskLateOfferIsTheSameOnEveryRequest(t *testing.T) {
+	release := make(chan struct{})
+	model := &taskModel{}
+	a := New(Config{Model: model, Tools: []agenttool.Tool{slowTool(release)}, Tasks: true})
+	results := lateResults(a)
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	_, _, _ = next(t, results, "the late result").settled(t)
+	first, _ := lateRequest(t, model)
+	want := offerJSON(t, first)
+	// Another prompt: the late output is earlier in the transcript, at
+	// a position the request still names, and offered the same frame.
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("again")); err != nil {
+		t.Fatal(err)
+	}
+	reqs := model.requestsFull()
+	last := reqs[len(reqs)-1]
+	var pos = -1
+	for i, item := range last.Input {
+		if out, ok := item.(*openresponses.FunctionCallOutput); ok {
+			if _, isLate := openresponses.ItemLate(out); isLate {
+				pos = i
+			}
+		}
+	}
+	if pos < 0 || pos == len(last.Input)-1 {
+		t.Fatalf("the last request holds the late output at %d of %d, want it earlier in the input", pos, len(last.Input))
+	}
+	o, ok := offerAt(t, last, pos)
+	if !ok {
+		t.Fatalf("no offer at %d", pos)
+	}
+	// Positions differ between requests; the frame does not.
+	b, _ := json.Marshal(o.Items)
+	var firstItems struct{ Items json.RawMessage }
+	_ = json.Unmarshal([]byte(want), &firstItems)
+	if string(b) != string(firstItems.Items) {
+		t.Errorf("offer on a later request = %s, want %s", b, firstItems.Items)
+	}
+	// The same request built twice offers the same bytes.
+	again := offerJSON(t, first)
+	if again != want {
+		t.Errorf("offer changed: %s then %s", want, again)
+	}
+}
+
+func TestTaskLateOutputWithNoEarlierOutputAnswersTheCall(t *testing.T) {
+	call := &openresponses.FunctionCall{CallID: "c1", Name: "slow", Arguments: "{}"}
+	tr := Transcript{openresponses.UserText("go"), call}
+	if got := unansweredCalls(tr); len(got) != 1 {
+		t.Fatalf("unanswered = %d, want 1", len(got))
+	}
+	out := openresponses.MarkLate(&openresponses.FunctionCallOutput{CallID: "c1", Output: openresponses.FunctionCallOutputData{Text: "done"}}, openresponses.LateCompleted, "t1")
+	tr = append(tr, out)
+	if got := unansweredCalls(tr); len(got) != 0 {
+		t.Errorf("unanswered after a late output = %d, want the call answered", len(got))
+	}
+	if !CanContinue(tr) {
+		t.Errorf("a transcript ending with a late output cannot continue")
+	}
+	// A late output for a call already answered leaves nothing owed.
+	answered := Transcript{openresponses.UserText("go"), call, openresponses.NewFunctionCallOutput("c1", "started"), out}
+	if got := unansweredCalls(answered); len(got) != 0 {
+		t.Errorf("unanswered = %d, want none", len(got))
+	}
 }
 
 func TestTaskClose(t *testing.T) {
@@ -805,4 +1079,46 @@ func TestTaskStartKeepsTheCallsValues(t *testing.T) {
 	}
 	l := next(t, results, "the late result")
 	_, _, _ = l.settled(t)
+}
+
+// TestTaskLateOfferReachesTheAdapterAndItsPresentationTheObserver: the
+// offer on the request is what an adapter running Present sends, and
+// the presentation it reports is on the ResponseEnd an observer reads.
+func TestTaskLateOfferReachesTheAdapterAndItsPresentationTheObserver(t *testing.T) {
+	release := make(chan struct{})
+	model := &taskModel{present: true}
+	a := New(Config{Model: model, Tools: []agenttool.Tool{slowTool(release)}, Tasks: true})
+	results := lateResults(a)
+	var ends []*openresponses.Response
+	var mu sync.Mutex
+	defer a.Subscribe(func(_ context.Context, ev Event) error {
+		if e, ok := ev.(*ResponseEnd); ok {
+			mu.Lock()
+			ends = append(ends, e.Response)
+			mu.Unlock()
+		}
+		return nil
+	})()
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	_, _, _ = next(t, results, "the late result").settled(t)
+	req, out := lateRequest(t, model)
+	mu.Lock()
+	defer mu.Unlock()
+	var got []openresponses.Presentation
+	for _, resp := range ends {
+		ps, err := openresponses.ResponsePresentations(resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, ps...)
+	}
+	if len(got) != 1 || got[0].By != "taskmodel" || !slices.Equal(got[0].Of, []int{len(req.Input) - 1}) {
+		t.Fatalf("presentations on the responses = %+v, want one by the adapter at the late output (%s)", got, out.CallID)
+	}
+	if text := got[0].Items[0].(*openresponses.Message).Text(); text != offered(t, req).Text() {
+		t.Errorf("presented %q, offered %q; want the offer sent", text, offered(t, req).Text())
+	}
 }
