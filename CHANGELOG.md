@@ -46,6 +46,12 @@ versions may break the API.
   `FrameWith(hook)` and compact `WithEventFrame` for a host's own call
   outside the loop; a host's own `Config.Filter` must keep the two event
   item types.
+- Fixed (events): a watched source's event over `EventDataBytes` is
+  passed by its cursor, saved as the source's position, so a restarted
+  watch does not replay it; it counts as progress only when it had a
+  cursor. An ID an evicted item held is never told by ID to another
+  producer's origin. An `agent.report` over the bound is always sent: its
+  structure is described by size where it does not fit.
 - Fixed (events): an event ID two producers used is ambiguous, so a copy
   of an item finds no other producer's origin, the origin map holds each
   item once and evicts only what the evicted item owns, and the session

@@ -54,6 +54,10 @@ import (
 //     when the agent takes events of less than the report held
 //     (agentturn.Config.EventDataBytes): the text is then cut at a
 //     character to fit, and this says how much is shown of how much.
+//     When even the structure does not fit, a data part is given as
+//     {"kind": "data", "bytes": n} without its content, and then each
+//     artifact as {"artifact_id", "name", "parts_omitted": n}; a report is
+//     always sent.
 //
 // Nothing else of it is cut: what the model is sent is the frame's, which
 // agentturn's default frame for an event, agentturn.EventItem, cuts at
@@ -237,7 +241,7 @@ func (c *callState) reportHeld(ctx context.Context, out *outcome) {
 	// agent, task and text come first: the default frame cuts the compact
 	// JSON at a fixed size, and what is cut is the end, so the structure
 	// after the text costs the text none of it.
-	build := func(text string, cut *textCut) ([]byte, error) {
+	build := func(text string, cut *textCut, arts []map[string]any) ([]byte, error) {
 		return json.Marshal(struct {
 			Agent     string           `json:"agent"`
 			Task      string           `json:"task"`
@@ -247,9 +251,10 @@ func (c *callState) reportHeld(ctx context.Context, out *outcome) {
 			State     string           `json:"state,omitempty"`
 			MessageID string           `json:"message_id,omitempty"`
 			Artifacts []map[string]any `json:"artifacts,omitempty"`
-		}{c.remote.agentName(), string(out.taskID), text, cut, out.contextID, string(out.state), out.heldID, out.gained})
+		}{c.remote.agentName(), string(out.taskID), text, cut, out.contextID, string(out.state), out.heldID, arts})
 	}
-	data, err := build(text, nil)
+	data, err := build(text, nil, out.gained)
+	tooLarge := false
 	if err == nil {
 		c.reports++
 		id := fmt.Sprintf("%s/report/%d", out.taskID, c.reports)
@@ -259,37 +264,95 @@ func (c *callState) reportHeld(ctx context.Context, out *outcome) {
 		err = emit(data)
 		var big *agentturn.EventTooLargeError
 		if errors.As(err, &big) {
-			// The agent takes less than the report holds: the text is cut
-			// to fit, and says so, rather than the report being lost. The
-			// most text that fits is found by bisection, since JSON
-			// escaping makes a byte of text cost more than a byte.
-			fits := func(keep int) ([]byte, bool) {
-				d, merr := build(text[:keep], &textCut{ShownBytes: keep, OfBytes: len(text)})
-				return d, merr == nil && len(d) <= big.Bound
-			}
-			lo, hi := 0, len(text)
-			for lo < hi {
-				mid := (lo + hi + 1) / 2
-				for mid > lo && !utf8.RuneStart(text[mid]) {
-					mid--
+			tooLarge = true
+			// The agent takes less than the report holds, and the report
+			// is sent all the same: the structure is described by size
+			// where it does not fit whole (a data part by its byte count,
+			// then an artifact by the count of its parts), and the text is
+			// cut to fit, saying so, rather than the report being lost.
+			for _, arts := range [][]map[string]any{out.gained, describeData(out.gained), omitParts(out.gained), nil} {
+				if cut, ok := fitReport(text, build, arts, big.Bound); ok {
+					err = emit(cut)
+					break
 				}
-				if _, ok := fits(mid); ok && mid > lo {
-					lo = mid
-				} else {
-					hi = max(mid-1, lo)
-					if mid == lo {
-						break
-					}
-				}
-			}
-			if cut, ok := fits(lo); ok {
-				err = emit(cut)
 			}
 		}
 	}
-	if err != nil {
+	if err != nil && !tooLarge {
 		// Nobody was told: the text stays unreported, so the call's final
-		// result holds it.
+		// result holds it. A report the agent took none of for its size
+		// is not held back: the marks have moved on, or every later
+		// report would meet the same refusal.
 		out.reportedLen, out.reportedParts, out.reportedSig = before, beforeParts, beforeSig
 	}
+}
+
+// fitReport builds the report with arts and the most of text, cut at a
+// character, that keeps it within bound, and reports false when it does
+// not fit with no text at all.
+func fitReport(text string, build func(string, *textCut, []map[string]any) ([]byte, error), arts []map[string]any, bound int) ([]byte, bool) {
+	fits := func(keep int) ([]byte, bool) {
+		for keep > 0 && keep < len(text) && !utf8.RuneStart(text[keep]) {
+			keep--
+		}
+		d, err := build(text[:keep], &textCut{ShownBytes: keep, OfBytes: len(text)}, arts)
+		return d, err == nil && len(d) <= bound
+	}
+	if _, ok := fits(0); !ok {
+		return nil, false
+	}
+	// The most text that fits, by bisection over bytes, each step aligned
+	// down to a character: JSON escaping makes a byte of text cost more
+	// than a byte, and the aligned length is what is tried.
+	lo, hi := 0, len(text)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if _, ok := fits(mid); ok {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return fits(lo)
+}
+
+// describeData is arts with each data part given as {kind: "data",
+// bytes: n}, the size of its content, which is dropped.
+func describeData(arts []map[string]any) []map[string]any {
+	out := make([]map[string]any, len(arts))
+	for i, art := range arts {
+		cp := map[string]any{}
+		for k, v := range art {
+			cp[k] = v
+		}
+		if parts, ok := art["parts"].([]map[string]any); ok {
+			described := make([]map[string]any, len(parts))
+			for j, p := range parts {
+				described[j] = p
+				if p["kind"] == "data" {
+					described[j] = map[string]any{"kind": "data", "bytes": len(jsonOf(p["data"]))}
+				}
+			}
+			cp["parts"] = described
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+// omitParts is arts with each artifact given as its ID and name and the
+// count of its parts, the parts dropped.
+func omitParts(arts []map[string]any) []map[string]any {
+	out := make([]map[string]any, len(arts))
+	for i, art := range arts {
+		cp := map[string]any{"artifact_id": art["artifact_id"]}
+		if name, ok := art["name"]; ok {
+			cp["name"] = name
+		}
+		if parts, ok := art["parts"].([]map[string]any); ok {
+			cp["parts_omitted"] = len(parts)
+		}
+		out[i] = cp
+	}
+	return out
 }

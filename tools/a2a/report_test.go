@@ -1176,3 +1176,138 @@ func TestAReportOverWhatTheAgentTakesIsCutToFitAndSaysSo(t *testing.T) {
 		t.Errorf("a report that fits was cut: %v", got)
 	}
 }
+
+// reportsTo runs the batches of events, each ended by a held status, to a
+// call whose agent takes events of at most bound, and returns the reports.
+func reportsTo(t *testing.T, bound int, events ...[]a2a.Event) []agenttool.EventOccurrence {
+	t.Helper()
+	info := a2a.TaskInfo{TaskID: "t1", ContextID: "ctx"}
+	sink := &boundedSink{bound: bound}
+	ctx := agenttool.ContextWithEvents(context.Background(), sink)
+	c := &callState{remote: &remote{name: "w", agent: "W"}, handed: true}
+	var out outcome
+	for i, batch := range events {
+		for _, ev := range batch {
+			out.absorb(ev)
+		}
+		held := a2a.NewMessageForTask(a2a.MessageRoleAgent, info, a2a.TextPart{Text: "held"})
+		held.ID = fmt.Sprintf("h%d", i)
+		held.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+		out.absorb(a2a.NewStatusUpdateEvent(info, a2a.TaskStateWorking, held))
+		c.reportHeld(ctx, &out)
+	}
+	return sink.events()
+}
+
+// TestAReportWhoseStructureAloneIsTooLargeIsStillSent: a data part carried
+// whole is larger than the agent takes; the report is sent with the part
+// described by its size, a later report still flows, and when even that
+// does not fit the artifacts are described by their count of parts.
+func TestAReportWhoseStructureAloneIsTooLargeIsStillSent(t *testing.T) {
+	info := a2a.TaskInfo{TaskID: "t1", ContextID: "ctx"}
+	t.Run("a data part", func(t *testing.T) {
+		huge := a2a.NewArtifactEvent(info, a2a.TextPart{Text: "the answer"}, a2a.DataPart{Data: map[string]any{"blob": strings.Repeat("x", 50000)}})
+		huge.Artifact.ID = "m1"
+		later := a2a.NewArtifactEvent(info, a2a.TextPart{Text: "next"})
+		later.Artifact.ID = "m2"
+		evs := reportsTo(t, 2000, []a2a.Event{huge}, []a2a.Event{later})
+		if len(evs) != 2 {
+			t.Fatalf("events = %d, want the report and the one after it", len(evs))
+		}
+		var first struct {
+			Text      string `json:"text"`
+			TextCut   *struct{}
+			Artifacts []struct {
+				Parts []map[string]any `json:"parts"`
+			} `json:"artifacts"`
+		}
+		if err := json.Unmarshal(evs[0].Data, &first); err != nil {
+			t.Fatal(err)
+		}
+		if first.Text != "the answer" || first.TextCut != nil || len(evs[0].Data) > 2000 {
+			t.Errorf("first report = %s, want the text whole under the bound", evs[0].Data)
+		}
+		var data map[string]any
+		for _, p := range first.Artifacts[0].Parts {
+			if p["kind"] == "data" {
+				data = p
+			}
+		}
+		if data == nil || data["bytes"].(float64) < 50000 || data["data"] != nil {
+			t.Errorf("the data part is %v, want it described by its size", data)
+		}
+		if !strings.Contains(string(evs[1].Data), `"text":"next"`) {
+			t.Errorf("the later report = %s", evs[1].Data)
+		}
+	})
+	t.Run("many artifacts", func(t *testing.T) {
+		var batch []a2a.Event
+		for i := range 40 {
+			ev := a2a.NewArtifactEvent(info, a2a.TextPart{Text: "t"},
+				a2a.FilePart{File: a2a.FileURI{URI: "https://x.example/" + strings.Repeat("p", 100) + fmt.Sprint(i)}},
+				a2a.DataPart{Data: map[string]any{"n": float64(i)}})
+			ev.Artifact.ID = a2a.ArtifactID(fmt.Sprintf("a%d", i))
+			batch = append(batch, ev)
+		}
+		evs := reportsTo(t, 2500, batch)
+		if len(evs) != 1 || len(evs[0].Data) > 2500 {
+			t.Fatalf("events = %d (%d bytes), want one report under the bound", len(evs), len(evs[0].Data))
+		}
+		var rep struct {
+			Artifacts []map[string]any `json:"artifacts"`
+		}
+		if err := json.Unmarshal(evs[0].Data, &rep); err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range rep.Artifacts {
+			if a["parts"] != nil || a["parts_omitted"] == nil {
+				t.Fatalf("artifact %v, want its parts described by their count", a)
+			}
+		}
+	})
+	t.Run("nothing fits", func(t *testing.T) {
+		var batch []a2a.Event
+		for i := range 400 {
+			ev := a2a.NewArtifactEvent(info, a2a.DataPart{Data: map[string]any{"n": float64(i)}})
+			ev.Artifact.ID = a2a.ArtifactID(fmt.Sprintf("artifact-number-%d", i))
+			batch = append(batch, ev)
+		}
+		later := a2a.NewArtifactEvent(info, a2a.TextPart{Text: "after"})
+		later.Artifact.ID = "z"
+		evs := reportsTo(t, 1000, batch, []a2a.Event{later})
+		if len(evs) != 2 || !strings.Contains(string(evs[1].Data), `"text":"after"`) {
+			t.Fatalf("events = %d, want a report for the huge structure and the one after it", len(evs))
+		}
+	})
+}
+
+// TestTheTextCutKeepsTheMostThatFits: bisection lands on a character, and
+// the next character would not fit.
+func TestTheTextCutKeepsTheMostThatFits(t *testing.T) {
+	text := strings.Repeat("é€", 1000)
+	build := func(text string, cut *textCut, arts []map[string]any) ([]byte, error) {
+		return json.Marshal(struct {
+			Text    string   `json:"text"`
+			TextCut *textCut `json:"text_cut,omitempty"`
+		}{text, cut})
+	}
+	for _, bound := range []int{100, 101, 102, 103, 104, 105, 106, 500, 997} {
+		data, ok := fitReport(text, build, nil, bound)
+		if !ok || len(data) > bound {
+			t.Fatalf("bound %d: ok %v, %d bytes", bound, ok, len(data))
+		}
+		var got struct {
+			Text    string   `json:"text"`
+			TextCut *textCut `json:"text_cut"`
+		}
+		if err := json.Unmarshal(data, &got); err != nil || !utf8.ValidString(got.Text) || got.TextCut.ShownBytes != len(got.Text) {
+			t.Fatalf("bound %d: %v, %+v", bound, err, got)
+		}
+		// One character more is over the bound, whichever it is.
+		_, r := utf8.DecodeRuneInString(text[len(got.Text):])
+		more := len(got.Text) + r
+		if d, _ := build(text[:more], &textCut{ShownBytes: more, OfBytes: len(text)}, nil); len(d) <= bound {
+			t.Errorf("bound %d: %d bytes of text shown, but %d fit", bound, len(got.Text), more)
+		}
+	}
+}
