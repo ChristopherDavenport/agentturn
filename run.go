@@ -113,7 +113,8 @@ func failNow(err error) iter.Seq[Event] {
 }
 
 // CanContinue reports whether the model has something to answer: the
-// transcript ends with a user message or a function call output.
+// transcript ends with a user message, a function call output, or an
+// event or event gap item, which the model is sent as its frame.
 func CanContinue(t Transcript) bool {
 	if len(t) == 0 {
 		return false
@@ -123,8 +124,9 @@ func CanContinue(t Transcript) bool {
 		return v.Role != openresponses.RoleAssistant
 	case *openresponses.FunctionCallOutput:
 		return true
+	default:
+		return isEventItem(v)
 	}
-	return false
 }
 
 // unansweredCalls returns the function calls anywhere in the transcript
@@ -692,6 +694,9 @@ type runner struct {
 	// inputsDropped runs instead when the append failed: the cursors
 	// taken with the items are not saved. nil for the low-level loop.
 	inputsDropped func()
+	// eventOrigins is where the event items of the transcript came from,
+	// the agent's; the low-level loop makes its own on first use.
+	eventOrigins *itemOrigins
 	// resuming is set for a run Agent.Resume started, whose leading
 	// outputs answer pending calls rather than carry what the trigger
 	// sent.
@@ -1747,6 +1752,12 @@ func (r *runner) appendOne(item openresponses.Item, mode InputMode, trigger, end
 	if err := r.emit(&ItemStart{RunID: r.runID, Turn: r.turn, Item: item, Hidden: hidden, Copied: copied, Provenance: prov}); err != nil {
 		return err
 	}
+	if isEventItem(item) {
+		if r.eventOrigins == nil {
+			r.eventOrigins = &itemOrigins{}
+		}
+		r.eventOrigins.put(item, trigger)
+	}
 	r.transcript = append(r.transcript, item)
 	r.added = append(r.added, item)
 	r.arrived = append(r.arrived, TurnInput{Item: item, Mode: mode, Trigger: trigger, Provenance: prov.clone()})
@@ -1806,6 +1817,7 @@ func (r *runner) build(ctx context.Context, tools agenttool.Set, settings *openr
 		// The transform reads which items are the person's own
 		// messages, which no hook or tool does (#298).
 		tctx := context.WithValue(ContextWithRequest(ctx, weighed), personsKey{}, r.persons)
+		tctx = context.WithValue(tctx, eventFramerKey{}, func(it openresponses.Item) openresponses.Item { return r.frameOfEvent(it) })
 		input, err = r.cfg.Transform(tctx, input)
 		if err != nil {
 			return openresponses.Request{}, built{}, fmt.Errorf("agentturn: transform: %w", err)
@@ -1891,7 +1903,7 @@ func (r *runner) presented(ctx context.Context, req openresponses.Request) openr
 // exceed the new input, or overlap a position the loop offers, is
 // dropped, and the loop's offers are made again.
 func (r *runner) offerLate(req openresponses.Request, b *built, tools agenttool.Set) openresponses.Request {
-	ours := r.lateOffers(req.Input, tools)
+	ours := r.frameOffers(req.Input, tools)
 	var hook []openresponses.Presentation
 	if !b.offerMade {
 		// The member as BeforeModelCall left it.
@@ -1930,10 +1942,15 @@ func (r *runner) offerLate(req openresponses.Request, b *built, tools agenttool.
 	return openresponses.WithOffers(req, merged)
 }
 
-// lateOffers is the offer for each late output in input, by position.
-func (r *runner) lateOffers(input openresponses.Items, tools agenttool.Set) []openresponses.Presentation {
+// frameOffers is the offer for each late output, event item and event
+// gap item in input, by position: what the model is sent in its place.
+func (r *runner) frameOffers(input openresponses.Items, tools agenttool.Set) []openresponses.Presentation {
 	var offers []openresponses.Presentation
 	for i, item := range input {
+		if isEventItem(item) {
+			offers = append(offers, openresponses.Presentation{Of: []int{i}, Items: openresponses.Items{r.frameOfEvent(item)}})
+			continue
+		}
 		out, ok := item.(*openresponses.FunctionCallOutput)
 		if !ok || out == nil {
 			continue
@@ -1947,6 +1964,19 @@ func (r *runner) lateOffers(input openresponses.Items, tools agenttool.Set) []op
 		offers = append(offers, openresponses.Presentation{Of: []int{i}, Items: openresponses.Items{frameLate(r.cfg, late)}})
 	}
 	return offers
+}
+
+// frameOfEvent is the frame of an event item or an event gap item: what
+// the model reads in its place, built from the item and from where the
+// agent remembers it came from. An item that does not decode is framed
+// as an event of an unknown origin, never left without one.
+func (r *runner) frameOfEvent(item openresponses.Item) openresponses.Item {
+	origin, _ := r.eventOrigins.originOfItem(item)
+	if occ, ok := agenttool.EventOf(item); ok {
+		return frameEvent(r.cfg.FrameEvent, DeliveredEvent{Origin: origin, Event: occ, Trigger: origin.trigger(occ)})
+	}
+	gap, _ := agenttool.EventGapOf(item)
+	return frameEvent(r.cfg.FrameEvent, DeliveredEvent{Origin: origin, Note: gapNote(origin, gap), Trigger: origin.trigger(agenttool.EventOccurrence{})})
 }
 
 // callName is the name of the function call with call id callID, the
@@ -3162,6 +3192,7 @@ func (r *runner) toolContext(ctx context.Context, tools agenttool.Set) context.C
 	// A tool reads the conversation as a request carries it: what the
 	// quarantine leaves out is not there (#281).
 	ctx = ContextWithTranscript(ctx, Transcript(r.quarantine.apply(append(openresponses.Items(nil), r.transcript...))))
+	ctx = context.WithValue(ctx, itemTriggersKey{}, r.eventOrigins)
 	ctx = r.attributed(ctx)
 	// [Ask] says a person's accept note through the run whose hook or
 	// tool asked.

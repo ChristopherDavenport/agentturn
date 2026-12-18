@@ -861,6 +861,9 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 	var opts []agentturn.Option
 	if seed != nil {
 		opts = append(opts, agentturn.WithTranscript(seed))
+		// The conversation's event items name the origins they came
+		// from, as the caller's agent knows them.
+		opts = append(opts, agentturn.WithItemTriggers(agentturn.ItemTriggersFromContext(ctx)))
 	}
 	runCfg := cfg
 	var asks *askLog

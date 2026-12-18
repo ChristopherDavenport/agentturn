@@ -427,6 +427,16 @@ func WithOnFold(fn func(context.Context, Fold) error) Option {
 	}
 }
 
+// WithEventFrame gives the fold the host's frame for the events its prefix
+// holds, the agentturn.Config.FrameEvent the agent runs with: an event
+// item is sent to the fold's model as its frame. Called from the loop's
+// transform the fold uses the loop's own frame and this is not needed;
+// called any other way, a host's own call to Transform, this is the frame
+// and without it the default is.
+func WithEventFrame(fn func(agentturn.DeliveredEvent) (openresponses.Item, error)) Option {
+	return func(t *Transform) { t.eventFrame = fn }
+}
+
 // WithSummaryItem sets how [NewLocal] turns the summary text into the
 // item that stands in for the folded prefix. The default is a user
 // message opening with "Summary of the conversation so far:", which
@@ -455,6 +465,9 @@ type Transform struct {
 	filter      func(agentturn.Transcript) agentturn.Transcript
 	prompt      string
 	summaryItem func(string) openresponses.Item
+	// eventFrame is the host's frame for an event item sent to the fold's
+	// model ([WithEventFrame]).
+	eventFrame  func(agentturn.DeliveredEvent) (openresponses.Item, error)
 	pin         func(openresponses.Item) bool
 	personBound int
 	// personTotal is WithPersonTotal's, when personTotalSet; the
@@ -1024,7 +1037,9 @@ func (t *Transform) Transform(ctx context.Context, items agentturn.Transcript) (
 
 	// The model call runs unlocked so concurrent callers do not
 	// serialise on the network.
-	f, err := t.fold(ctx, input, args)
+	// An event the agent delivered is an item no adapter knows: what its
+	// model is sent is the frame the loop offers for it.
+	f, err := t.fold(ctx, agentturn.FrameEvents(ctx, input, agentturn.FrameWith(t.eventFrame)), args)
 	if err != nil {
 		failed := Fold{Split: split, TokensBefore: tokens, Usage: f.usage, ResponseID: f.responseID, OutputTypes: f.outputTypes, Attempts: f.attempts, Request: f.request, Forced: forced, Requested: requested, Instructions: instructions, Budget: args.budget, Model: f.model, Err: err}
 		if unfolded(err) {

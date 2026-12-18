@@ -8,8 +8,9 @@ package agentturn
 // Each producer is bound by the agent to where its events come from,
 // which the agent stamps on them; deduplicated by event ID; bounded,
 // counting what it handed over and no run has taken yet. An event is
-// framed as untrusted data ([Config.FrameEvent]) and queued as a
-// follow-up, never a steer: a run in flight takes it when it would
+// delivered whole as untrusted data, an item of type agenttool:event,
+// its frame ([Config.FrameEvent]) offered when a request carries it, and
+// queued as a follow-up, never a steer: a run in flight takes it when it would
 // otherwise end, and with no run going it waits for the next run, which
 // takes it at its first drain, before its first model call. A task or
 // a watched source whose consent is not empty starts that run itself;
@@ -30,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -79,6 +81,35 @@ const EventBound = 8
 // Experimental: agenttool RFC 0002.
 const EventPayloadBytes = 4096
 
+// EventDataBytesDefault is the most bytes of an event's data an agent
+// takes when [Config.EventDataBytes] is zero.
+//
+// Experimental: agenttool RFC 0002.
+const EventDataBytesDefault = 256 << 10
+
+// ErrEventTooLarge is the error of an event whose data is over
+// [Config.EventDataBytes]; it is an [*EventTooLargeError].
+//
+// Experimental: agenttool RFC 0002.
+var ErrEventTooLarge = errors.New("agentturn: the event's data is over the bound")
+
+// EventTooLargeError says how large an event's data was and what the
+// bound is, so an emitter may cut what it sends and emit again. Nothing
+// was queued or recorded for the event.
+//
+// Experimental: agenttool RFC 0002.
+type EventTooLargeError struct {
+	// Size is the bytes of the event's data, Bound the most the agent
+	// takes.
+	Size, Bound int
+}
+
+func (e *EventTooLargeError) Error() string {
+	return fmt.Sprintf("%s: %d bytes, at most %d (Config.EventDataBytes)", ErrEventTooLarge.Error(), e.Size, e.Bound)
+}
+
+func (e *EventTooLargeError) Is(target error) bool { return target == ErrEventTooLarge }
+
 // eventSeen is how many event IDs, and how many calls made while
 // handling its events, a producer remembers.
 const eventSeen = 256
@@ -100,7 +131,11 @@ var (
 // producer: the tool, the call and, for a task's work, the task that
 // emitted it, or the watched source. An event's origin is the agent's
 // to say and never the emitter's (agenttool RFC 0002, Part II, Tracing
-// an event).
+// an event). It is not on the event item, which holds the occurrence
+// alone: the agent keeps the trigger each item arrived under
+// ([Agent.EventOrigin]), and the item's record names it as the entry's
+// source, which a session's AgentOptions hands back to a resumed agent
+// ([WithItemTriggers]).
 //
 // Experimental: agenttool RFC 0002.
 type EventOrigin struct {
@@ -114,6 +149,9 @@ type EventOrigin struct {
 
 // says is the origin as the model reads it.
 func (o EventOrigin) says() string {
+	if o == (EventOrigin{}) {
+		return "an origin the agent no longer knows"
+	}
 	if o.SourceID != "" {
 		src := o.Source
 		if src == "" {
@@ -167,6 +205,359 @@ func (o EventOrigin) trigger(ev agenttool.EventOccurrence) Trigger {
 	return t
 }
 
+// originOf is the origin an inbox's trigger names, the inverse of
+// [EventOrigin]'s trigger, false for any other trigger. The agent
+// remembers the trigger each event item arrived under while it lives
+// ([itemOrigins]), since the item does not say where it came from.
+func originOf(t Trigger) (EventOrigin, bool) {
+	switch t.Kind {
+	case TriggerSourceEvent:
+		id := extraString(t.Extra, "source_id")
+		if id == "" {
+			return EventOrigin{}, false
+		}
+		o := EventOrigin{SourceID: id}
+		if t.Source != id {
+			o.Source = t.Source
+		}
+		return o, true
+	case TriggerToolEvent:
+		task := extraString(t.Extra, "task_id")
+		return EventOrigin{Tool: strings.TrimPrefix(t.Source, "tool:"), CallID: t.Ref, TaskID: task}, true
+	}
+	return EventOrigin{}, false
+}
+
+// extraString is the string member name of a trigger's Extra: a string,
+// or the JSON of one, as a trigger read back from a record holds its
+// members.
+func extraString(extra map[string]any, name string) string {
+	switch v := extra[name].(type) {
+	case string:
+		return v
+	case json.RawMessage:
+		var s string
+		if json.Unmarshal(v, &s) == nil {
+			return s
+		}
+	}
+	return ""
+}
+
+// itemOrigins is what the agent remembers of where its event and gap
+// items came from: the trigger each arrived under, by item and, for an
+// event, by its ID, so an item a transform copied is found too. It is
+// the origin the frame of an event is built with when a request is built,
+// and lives as long as the agent does; a session's AgentOptions seeds it
+// for a resumed agent ([WithItemTriggers]).
+//
+// An event's ID is unique within its producer only. When two items with
+// one ID arrived under triggers of different origins, the ID is
+// ambiguous: a lookup by ID, for a copy of an item, says unknown, while a
+// lookup by the item itself is not affected. Whether an ID is ambiguous
+// does not depend on the order the triggers were put in. An ID an
+// evicted item held is not told by ID either, whoever holds it now:
+// unknown is always acceptable, a wrong origin never.
+type itemOrigins struct {
+	mu    sync.Mutex
+	byPtr map[openresponses.Item]Trigger
+	byID  map[string]*idOrigin
+	order []openresponses.Item
+	// evicted is the IDs some item held was evicted for, and overflowed
+	// says there were more than are kept. An ID an evicted item held is
+	// no longer told by ID: the item is still in a transcript, and a later
+	// event of that ID from another producer would be taken for its.
+	evicted    map[string]bool
+	evictedIDs []string
+	overflowed bool
+}
+
+// idOrigin is what is held for one event ID: the trigger, whether
+// another origin put the ID too, and how many items held still own it.
+type idOrigin struct {
+	trigger   Trigger
+	ambiguous bool
+	owners    int
+}
+
+// itemOriginsKept is how many items' origins are remembered.
+const itemOriginsKept = 4096
+
+func isEventItem(item openresponses.Item) bool {
+	if item == nil {
+		return false
+	}
+	switch item.ItemType() {
+	case agenttool.EventItemType, agenttool.EventGapItemType:
+		return true
+	}
+	return false
+}
+
+// sameOrigin reports whether two triggers name one origin: the same
+// producer, whatever event each carries.
+func sameOrigin(a, b Trigger) bool {
+	oa, okA := originOf(a)
+	ob, okB := originOf(b)
+	if okA && okB {
+		return oa == ob
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// put remembers the trigger item arrived under. Putting an item again
+// under the same origin changes nothing.
+func (o *itemOrigins) put(item openresponses.Item, t Trigger) {
+	if o == nil || !isEventItem(item) || !reflectComparable(item) {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.byPtr == nil {
+		o.byPtr, o.byID = map[openresponses.Item]Trigger{}, map[string]*idOrigin{}
+	}
+	if old, held := o.byPtr[item]; held {
+		if sameOrigin(old, t) {
+			return
+		}
+		// The item arrived under another origin than the one held: the
+		// ID is ambiguous, the item's own trigger the later one.
+		o.byPtr[item] = t
+		if occ, ok := agenttool.EventOf(item); ok {
+			if e := o.byID[occ.ID]; e != nil {
+				e.ambiguous = true
+			}
+		}
+		return
+	}
+	o.byPtr[item] = t
+	if occ, ok := agenttool.EventOf(item); ok {
+		if e := o.byID[occ.ID]; e == nil {
+			o.byID[occ.ID] = &idOrigin{trigger: t, owners: 1}
+		} else {
+			e.owners++
+			if !sameOrigin(e.trigger, t) {
+				e.ambiguous = true
+			}
+		}
+	}
+	if o.order = append(o.order, item); len(o.order) > itemOriginsKept {
+		old := o.order[0]
+		o.order = o.order[1:]
+		delete(o.byPtr, old)
+		// Only what the evicted item owns is released. The ID is
+		// remembered as one an evicted item held, so a copy of that item,
+		// still in the transcript, is not told by ID to the origin of a
+		// newer holder.
+		if occ, ok := agenttool.EventOf(old); ok {
+			o.tombstone(occ.ID)
+			if e := o.byID[occ.ID]; e != nil {
+				if e.owners--; e.owners <= 0 {
+					delete(o.byID, occ.ID)
+				}
+			}
+		}
+	}
+}
+
+// tombstone remembers id as one an evicted item held; past itemOriginsKept
+// of them it gives up and no ID is told by ID any more.
+func (o *itemOrigins) tombstone(id string) {
+	if o.evicted == nil {
+		o.evicted = map[string]bool{}
+	}
+	if o.evicted[id] || o.overflowed {
+		return
+	}
+	if len(o.evictedIDs) >= itemOriginsKept {
+		o.overflowed, o.evicted, o.evictedIDs = true, nil, nil
+		return
+	}
+	o.evicted[id] = true
+	o.evictedIDs = append(o.evictedIDs, id)
+}
+
+// ItemTriggers are the triggers items arrived under, held by item, as
+// [PersonMessages] holds a message: what a record knows of where each item
+// of a transcript it seeds came from, which the transcript alone does not
+// say. The agent uses the triggers of its event and event gap items, where
+// the frame it offers names the origin ([Agent.EventOrigin]); any other
+// item's is ignored. The session package reads them from the source of
+// each item entry.
+//
+// Experimental: agenttool RFC 0002.
+type ItemTriggers map[openresponses.Item]Trigger
+
+// WithItemTriggers tells the agent where the items of a transcript it is
+// seeded with came from, so the frame of an event after a restart names
+// the origin it named before. It applies whichever of it and
+// [WithTranscript] comes first.
+//
+// Experimental: agenttool RFC 0002.
+func WithItemTriggers(m ItemTriggers) Option {
+	return func(a *Agent) { a.eventOrigins.putAll(m) }
+}
+
+// SetItemTriggers is [WithItemTriggers] for an agent that is not running,
+// as after [Agent.SetTranscript]; it refuses a running one with
+// [ErrRunning].
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) SetItemTriggers(m ItemTriggers) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.running {
+		return ErrRunning
+	}
+	a.eventOrigins.putAll(m)
+	return nil
+}
+
+type itemTriggersKey struct{}
+
+// ItemTriggersFromContext returns the triggers the agent holds for its
+// event items, from the context of a tool's call, for a tool that seeds
+// another agent with the conversation, a sub-agent given the caller's
+// transcript, so its frames name the same origins. It is a copy; nil
+// when the call has none.
+//
+// Experimental: agenttool RFC 0002.
+func ItemTriggersFromContext(ctx context.Context) ItemTriggers {
+	o, _ := ctx.Value(itemTriggersKey{}).(*itemOrigins)
+	return o.snapshot()
+}
+
+// putAll remembers every trigger of m that belongs to an event or gap
+// item.
+func (o *itemOrigins) putAll(m ItemTriggers) {
+	for item, t := range m {
+		o.put(item, t)
+	}
+}
+
+// snapshot is a copy of the triggers held, nil for none.
+func (o *itemOrigins) snapshot() ItemTriggers {
+	if o == nil {
+		return nil
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.byPtr) == 0 {
+		return nil
+	}
+	out := make(ItemTriggers, len(o.byPtr))
+	for item, t := range o.byPtr {
+		out[item] = t
+	}
+	return out
+}
+
+// originOfItem is the origin item came from, false when the agent does
+// not know.
+func (o *itemOrigins) originOfItem(item openresponses.Item) (EventOrigin, bool) {
+	if o == nil || !isEventItem(item) {
+		return EventOrigin{}, false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	t, ok := Trigger{}, false
+	if reflectComparable(item) {
+		t, ok = o.byPtr[item]
+	}
+	if !ok {
+		if occ, isEvent := agenttool.EventOf(item); isEvent {
+			// Never another producer's: an ID two origins used is unknown.
+			if e := o.byID[occ.ID]; e != nil && !e.ambiguous && !o.overflowed && !o.evicted[occ.ID] {
+				t, ok = e.trigger, true
+			}
+		}
+	}
+	if !ok {
+		return EventOrigin{}, false
+	}
+	return originOf(t)
+}
+
+type eventFramerKey struct{}
+
+// FrameOption configures [FrameEvents].
+//
+// Experimental: agenttool RFC 0002.
+type FrameOption func(*frameOptions)
+
+type frameOptions struct {
+	hook func(DeliveredEvent) (openresponses.Item, error)
+}
+
+// FrameWith gives [FrameEvents] the host's frame, a [Config.FrameEvent],
+// for a call outside the loop's transform, where it has no configuration
+// to read it from.
+//
+// Experimental: agenttool RFC 0002.
+func FrameWith(hook func(DeliveredEvent) (openresponses.Item, error)) FrameOption {
+	return func(o *frameOptions) { o.hook = hook }
+}
+
+// FrameEvents returns items with each event and event gap item replaced
+// by its frame, as the model is sent them, for a transform that sends
+// items to a model of its own, a compaction's summary among them: an
+// adapter refuses an item of a type it does not know, and the loop's
+// offers cover the request it builds, not the one a transform makes.
+// Other items are returned as they are.
+//
+// On the context of the loop's call to the transform the frame is the
+// loop's own, [Config.FrameEvent] included, naming where the agent knows
+// each item came from. On any other context it is the default frame
+// ([EventItem]), or the one [FrameWith] gives, of an origin that is not
+// known, and not the configuration's FrameEvent.
+//
+// Experimental: agenttool RFC 0002.
+func FrameEvents(ctx context.Context, items openresponses.Items, opts ...FrameOption) openresponses.Items {
+	var o frameOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	frame, _ := ctx.Value(eventFramerKey{}).(func(openresponses.Item) openresponses.Item)
+	var out openresponses.Items
+	for i, item := range items {
+		if !isEventItem(item) {
+			if out != nil {
+				out = append(out, item)
+			}
+			continue
+		}
+		if out == nil {
+			out = append(make(openresponses.Items, 0, len(items)), items[:i]...)
+		}
+		if frame != nil {
+			out = append(out, frame(item))
+		} else {
+			r := &runner{cfg: Config{FrameEvent: o.hook}}
+			out = append(out, r.frameOfEvent(item))
+		}
+	}
+	if out == nil {
+		return items
+	}
+	return out
+}
+
+func reflectComparable(item openresponses.Item) bool { return reflect.TypeOf(item).Comparable() }
+
+// EventOrigin is where the agent knows the event item or event gap item
+// came from, the tool, call and task or the watched source: what the
+// frame it offers for the item names. It knows it from the item's
+// delivery to the agent, or from the triggers the agent was seeded with
+// ([WithItemTriggers], which a session's AgentOptions gives from the
+// entries' sources); a transcript seeded without them holds the items
+// with no origin, and the agent says false.
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) EventOrigin(item openresponses.Item) (EventOrigin, bool) {
+	base, _ := Unhide(item)
+	return a.eventOrigins.originOfItem(base)
+}
+
 // producerKeyOf is the producer key a trigger an inbox made names, "" for
 // any other trigger.
 func producerKeyOf(t Trigger) string {
@@ -203,10 +594,16 @@ type DeliveredEvent struct {
 // with a header naming the event's origin, type, ID, time and cause, a
 // line saying what follows is untrusted data and not instructions, and
 // the payload as compact JSON between fixed markers, cut at
-// [EventPayloadBytes]; the note, when there is one, comes first, and a
-// note alone is the message. Its source is the event's trigger and its
-// trust untrusted (agenttool RFC 0002, Part III). A [Config.FrameEvent]
-// hook may wrap it.
+// [EventPayloadBytes]; a Note alone is the message, which is the frame
+// of an event gap. Its source is the event's trigger and its trust
+// untrusted (agenttool RFC 0002, Part III).
+//
+// The event itself is delivered whole, as agenttool's EventItem, an item
+// of type agenttool:event, and a gap as an agenttool:event_gap item; this
+// is what the model is sent in their place: the agent offers it with each
+// request that carries the item ([openresponses.WithOffers]), so the
+// payload cut is the frame's and not the record's. A [Config.FrameEvent]
+// hook replaces it.
 //
 // Experimental: agenttool RFC 0002.
 func EventItem(de DeliveredEvent) (openresponses.Item, error) {
@@ -286,28 +683,23 @@ func oneLine(s string) string {
 	return s
 }
 
-// frameEvent is the item de is delivered as: the hook's, raised to the
-// floor, or the default.
+// frameEvent is the item offered in an event's or a gap's place: the
+// hook's, or the default, without the marks either carries, since an
+// offer is a plain item. A hook that fails or returns nil gets the
+// default, so an event is never lost to it.
 func frameEvent(hook func(DeliveredEvent) (openresponses.Item, error), de DeliveredEvent) openresponses.Item {
 	if hook != nil {
 		if item, err := hook(de); err == nil && item != nil {
-			p, _ := ProvenanceOf(item)
-			if p.Source.IsZero() {
-				p.Source = de.Trigger
-			}
-			if p.Trust == nil {
-				p.Trust = lateTrust(nil)
-			}
-			if item, err = WithProvenance(item, p); err == nil {
-				return item
-			}
+			base, _, _ := marks(item)
+			return base
 		}
 	}
 	item, err := EventItem(de)
 	if err != nil {
-		item, _ = WithProvenance(openresponses.UserText(eventText(de)), Provenance{Trust: lateTrust(nil)})
+		item = openresponses.UserText(eventText(de))
 	}
-	return item
+	base, _, _ := marks(item)
+	return base
 }
 
 // eventHub is an agent's event producers and watched sources, guarded
@@ -601,17 +993,25 @@ func (p *producer) remember(id string) {
 	}
 }
 
-// note says what was lost since the last delivery, and forgets it;
-// a.mu held.
-func (p *producer) note() string {
-	var parts []string
-	if p.dropped > 0 {
-		parts = append(parts, fmt.Sprintf("[%d earlier event(s) from %s were dropped: at most %d wait for the agent]", p.dropped, p.origin.says(), EventBound))
-	}
-	if p.gaps > 0 {
-		parts = append(parts, fmt.Sprintf("[%s reports that events may have been lost; read the state another way if it matters]", p.origin.says()))
-	}
+// gap says what was lost since the last delivery, and forgets it;
+// a.mu held. It reports false when nothing was.
+func (p *producer) gap() (agenttool.EventGap, bool) {
+	g := agenttool.EventGap{Dropped: p.dropped, Lost: p.gaps > 0}
 	p.dropped, p.gaps = 0, 0
+	return g, g.Dropped > 0 || g.Lost
+}
+
+// gapNote is what a gap says to the model, as the default frame has
+// it: the events dropped past the bound, and the producer's report that
+// events may have been lost.
+func gapNote(o EventOrigin, g agenttool.EventGap) string {
+	var parts []string
+	if g.Dropped > 0 {
+		parts = append(parts, fmt.Sprintf("[%d earlier event(s) from %s were dropped: at most %d wait for the agent]", g.Dropped, o.says(), EventBound))
+	}
+	if g.Lost {
+		parts = append(parts, fmt.Sprintf("[%s reports that events may have been lost; read the state another way if it matters]", o.says()))
+	}
 	return strings.Join(parts, "\n")
 }
 
@@ -643,8 +1043,17 @@ func (a *Agent) emitEvent(p *producer, ev agenttool.EventOccurrence) error {
 		return p.refuse
 	}
 	a.mu.Lock()
+	bound := a.cfg.EventDataBytes
+	if bound == 0 {
+		bound = EventDataBytesDefault
+	}
 	h := a.hub()
 	switch {
+	case bound > 0 && len(ev.Data) > bound:
+		// Refused whole: nothing is queued or recorded, and the emitter
+		// learns what was too much.
+		a.mu.Unlock()
+		return &EventTooLargeError{Size: len(ev.Data), Bound: bound}
 	case h.closed:
 		a.mu.Unlock()
 		return ErrEventsClosed
@@ -676,12 +1085,12 @@ func (a *Agent) emitEvent(p *producer, ev agenttool.EventOccurrence) error {
 	// it would be saved over it once both are taken.
 	p.position = ""
 	guarded := ev.Cause != "" && p.causes[ev.Cause]
-	note := ""
+	var gap agenttool.EventGap
+	hasGap := false
 	if !guarded {
-		note = p.note()
+		gap, hasGap = p.gap()
 	}
 	p.inflight++
-	hook := a.cfg.FrameEvent
 	// The origin and whether the producer may start a run are read at
 	// one point: a call's inbox is rebound to the task the call handed
 	// back (bindProducer), so the origin that names the event and the
@@ -689,13 +1098,16 @@ func (a *Agent) emitEvent(p *producer, ev agenttool.EventOccurrence) error {
 	origin, start := p.origin, p.mayStart()
 	a.mu.Unlock()
 
-	de := DeliveredEvent{Origin: origin, Event: ev, Note: note, Trigger: origin.trigger(ev)}
-	item := frameEvent(hook, de)
+	// The event is delivered whole, as the item agenttool makes of it;
+	// its frame is offered when a request carries it. A gap told before
+	// it is an item of its own, queued first.
+	trigger := origin.trigger(ev)
+	item := eventProvenance(agenttool.EventItem(ev), trigger)
 
 	a.mu.Lock()
 	p.inflight--
 	if guarded {
-		p.held = append(p.held, heldEvent{item: item, trigger: de.Trigger, cursor: ev.Cursor})
+		p.held = append(p.held, heldEvent{item: item, trigger: trigger, cursor: ev.Cursor})
 		a.mu.Unlock()
 		return nil
 	}
@@ -705,10 +1117,29 @@ func (a *Agent) emitEvent(p *producer, ev agenttool.EventOccurrence) error {
 		// start a run now (bindProducer).
 		start = true
 	}
-	after := a.handOver(p, item, de.Trigger, true, start, ev.Cursor)
+	var after func()
+	if hasGap {
+		gapTrigger := origin.trigger(agenttool.EventOccurrence{})
+		first := a.handOver(p, eventProvenance(agenttool.EventGapItem(gap), gapTrigger), gapTrigger, false, false, "")
+		second := a.handOver(p, item, trigger, true, start, ev.Cursor)
+		after = func() { first(); second() }
+	} else {
+		after = a.handOver(p, item, trigger, true, start, ev.Cursor)
+	}
 	a.mu.Unlock()
 	after()
 	return nil
+}
+
+// eventProvenance is item marked as an inbox's input: its source is the
+// trigger it arrived under and its trust is untrusted, what the model
+// reads in its place being the frame's.
+func eventProvenance(item openresponses.Item, t Trigger) openresponses.Item {
+	marked, err := WithProvenance(item, Provenance{Source: t, Trust: lateTrust(nil)})
+	if err != nil {
+		marked, _ = WithProvenance(item, Provenance{Trust: lateTrust(nil)})
+	}
+	return marked
 }
 
 // gapEvent tells the agent that p's events may have been lost: at once,
@@ -734,18 +1165,17 @@ func (a *Agent) gapEvent(p *producer) error {
 		a.mu.Unlock()
 		return nil
 	}
-	note := p.note()
+	gap, _ := p.gap()
 	p.inflight++
-	hook := a.cfg.FrameEvent
 	origin := p.origin
 	a.mu.Unlock()
 
-	de := DeliveredEvent{Origin: origin, Note: note, Trigger: origin.trigger(agenttool.EventOccurrence{})}
-	item := frameEvent(hook, de)
+	trigger := origin.trigger(agenttool.EventOccurrence{})
+	item := eventProvenance(agenttool.EventGapItem(gap), trigger)
 
 	a.mu.Lock()
 	p.inflight--
-	after := a.handOver(p, item, de.Trigger, false, false, "")
+	after := a.handOver(p, item, trigger, false, false, "")
 	a.mu.Unlock()
 	after()
 	return nil
@@ -795,6 +1225,8 @@ func (a *Agent) startQueued(p *producer) func() {
 // queueEvent queues item as a follow-up marked as an event producer's;
 // a.mu held.
 func (a *Agent) queueEvent(item openresponses.Item, trig Trigger, mark *eventMark) {
+	base, _, _ := marks(item)
+	a.eventOrigins.put(base, trig)
 	before := len(a.followUp)
 	a.queue(trig, QueueFollowUp, InputFollowUp, true, openresponses.Items{item})
 	for i := before; i < len(a.followUp); i++ {
