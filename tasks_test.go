@@ -92,12 +92,6 @@ func (m *taskModel) CreateStream(_ context.Context, req openresponses.Request, s
 	return em.Complete()
 }
 
-func (m *taskModel) requests() []openresponses.Items {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return slices.Clone(m.reqs)
-}
-
 // requestsFull returns every request the model took, offers included.
 func (m *taskModel) requestsFull() []openresponses.Request {
 	m.mu.Lock()

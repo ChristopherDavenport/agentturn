@@ -109,9 +109,6 @@ func (w *writer) recordPresentations(ctx context.Context, resp *openresponses.Re
 				return err
 			}
 		}
-		if recorded == nil {
-			recorded = openresponses.Items{}
-		}
 		entry := agentsession.NewPresentation(p.By, of, recorded)
 		id, err := w.append(ctx, entry)
 		if err != nil {
