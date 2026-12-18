@@ -221,8 +221,16 @@ type Config struct {
 	// on as a task. The call's output is that immediate result; the
 	// agent waits on the task, off the run, writes its ended record and
 	// delivers its end as the call's late result, an input naming the
-	// call ([LateResult]), as [Agent.Accept] delivers ([InputDeliver]):
-	// it joins the run in flight, or starts one when the agent is idle.
+	// call, as [Agent.Accept] delivers ([InputDeliver]): the call's late
+	// output ([LateOutput]), a function_call_output naming the call
+	// whose output is what the task returned, unframed, marked late
+	// ([openresponses.MarkLate]) with how the task ended. The call's own
+	// output, in its turn, is marked interim ([openresponses.MarkInterim])
+	// with the task. A late output joins the run in flight, or starts
+	// one when the agent is idle. What the model reads in the late
+	// output's place, for a provider that takes one output per call, is
+	// the frame ([FrameLateResult]), offered with each request that
+	// carries the item ([openresponses.WithOffers]).
 	// [Agent.Tasks] lists the tasks still running, [Agent.CloseTasks]
 	// ends them, and [Agent.ResumeTask] finds one again after a
 	// restart. A nested call is given no Tasks, since its result goes to
@@ -244,13 +252,25 @@ type Config struct {
 	//
 	// Experimental: agenttool RFC 0002, The harness's part, step 5.
 	KeepTasksOnAbort bool
-	// FrameLateResult, when set, makes the item a task's end is
-	// delivered as, from the [LateResult] with Item nil. [LateResultItem]
-	// is the default, which the hook may wrap. Whatever it returns, the
-	// agent keeps the RFC's floor: an item with no source gets the
-	// call's callee trigger, one with no trust is marked untrusted, and
-	// the call's own flow labels are merged into any trust it sets. An
-	// error or a nil item delivers the default.
+	// FrameLateResult, when set, makes the frame of a late output: the
+	// item offered to the adapter in the late output's place
+	// ([openresponses.WithOffers]), which an adapter whose provider takes
+	// no second output for a call sends instead of it, from the
+	// [LateResult] with Item nil. [LateResultItem] is the default, which
+	// the hook may wrap. The late output itself is delivered as it is
+	// ([LateOutput]), under the call's callee trigger, untrusted with the
+	// call's own flow labels, whatever the hook says (agenttool RFC
+	// 0002, Part III).
+	//
+	// The loop builds the frame each time it builds a request that
+	// carries the late output, from the transcript, so the hook is
+	// called again for it on every such request, and must return the same
+	// item for the same LateResult: a provider's cache of the prefix
+	// holds only if it does. The LateResult is made from the item and the
+	// transcript; its doc says which members the agent keeps in memory
+	// and leaves zero after a resume. Provenance and other marks on the
+	// returned item are dropped, since an offer is a plain item. An error
+	// or a nil item offers the default.
 	//
 	// Experimental: agenttool RFC 0002, Part III.
 	FrameLateResult func(LateResult) (openresponses.Item, error)
