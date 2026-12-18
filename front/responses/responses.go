@@ -164,7 +164,11 @@ func WithRequestInstructions() Option {
 // conversation as the agent had it. A caller that runs each
 // function_call in an output, as a loop does, skips the calls the
 // output already answers with a function_call_output; without the
-// option the output holds only the calls it is to run.
+// option the output holds only the calls it is to run. A call whose
+// work went on as a task has two outputs once the task ends: the
+// immediate one, marked interim, and the late output the task's end
+// delivers, emitted to the caller as a second function_call_output for
+// the call, marked late.
 func WithToolItems() Option {
 	return func(a *Adapter) { a.toolItems = true }
 }

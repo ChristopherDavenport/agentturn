@@ -190,6 +190,20 @@ func lateEntry(t *testing.T, s *agentsession.Session) *agentsession.ItemEntry {
 	return nil
 }
 
+// verifyWhole runs everything agentsession checks of a recorded session:
+// the hash of every request, the records of every leaf (presentations,
+// late outputs and interim ones among them), and the links.
+func verifyWhole(t *testing.T, s *agentsession.Session, store agentsession.Store) {
+	t.Helper()
+	verifyAll(t, s)
+	if err := s.VerifyLinks(func(id string) (*agentsession.Session, error) { return store.Open(context.Background(), id) }); err != nil {
+		t.Errorf("verify links: %v", err)
+	}
+	if err := s.VerifyCopies(func(id string) (*agentsession.Session, error) { return store.Open(context.Background(), id) }); err != nil {
+		t.Errorf("verify copies: %v", err)
+	}
+}
+
 func lateIndex(items openresponses.Items) int {
 	for i, item := range items {
 		if _, late := agentsession.LateOf(item); late {
@@ -247,7 +261,7 @@ func TestAPresentationIsRecordedBeforeTheResponseItWasMadeFor(t *testing.T) {
 	if !(at(late.ID) < at(ps[0].ID) && at(ps[0].ID) < resp) {
 		t.Errorf("order: late %d, presentation %d, response %d", at(late.ID), at(ps[0].ID), resp)
 	}
-	verifyAll(t, s)
+	verifyWhole(t, s, g.store)
 	// What was sent is what the adapter sent: the frame in the late
 	// output's place.
 	_, sent := g.model.requests()
@@ -303,7 +317,7 @@ func TestTheNextRequestCarriesThePresentationAndWritesNoNewOne(t *testing.T) {
 	if len(handed[n-2]) != 0 {
 		t.Errorf("the late run's request was handed %+v, want none", handed[n-2])
 	}
-	verifyAll(t, g.s)
+	verifyWhole(t, g.s, g.store)
 }
 
 func TestAResumedSessionHandsBackThePresentation(t *testing.T) {
@@ -341,7 +355,7 @@ func TestAResumedSessionHandsBackThePresentation(t *testing.T) {
 	if got := len(presentationsOf(s)); got != 1 {
 		t.Errorf("presentation entries = %d, want 1", got)
 	}
-	verifyAll(t, s)
+	verifyWhole(t, s, g.store)
 }
 
 func TestAnotherAdaptersPresentationReplacesTheOneInForce(t *testing.T) {
@@ -386,7 +400,7 @@ func TestAnotherAdaptersPresentationReplacesTheOneInForce(t *testing.T) {
 	if len(last) != 1 || last[0].By != "other" {
 		t.Errorf("handed back = %+v, want the presentation by other", last)
 	}
-	verifyAll(t, s)
+	verifyWhole(t, s, g.store)
 }
 
 func TestAPresentationNamingNoPathItemIsSkipped(t *testing.T) {
@@ -526,7 +540,7 @@ func TestALateOutputQueuedBeforeAStopIsRecordedAfterIt(t *testing.T) {
 	if got := len(presentationsOf(s)); got != 1 {
 		t.Errorf("presentation entries = %d, want one for the request that carried it", got)
 	}
-	verifyAll(t, s)
+	verifyWhole(t, s, g.store)
 }
 
 // TestAChildsRequestIsHandedTheChildsPresentation: the hook takes the

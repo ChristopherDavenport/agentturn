@@ -53,7 +53,11 @@
 // ([openresponses.WithPresentations]), at the positions their entries
 // stand at in it. A presentation is a record entry: it is outside the
 // context the path builds and outside the request hash, and
-// [agentsession.Presented] rebuilds what was sent.
+// [agentsession.Presented] rebuilds what was sent. A response cut off
+// before it arrives (a stream that failed, or a run aborted mid-call)
+// reports no presentations, so none is recorded for that request: the
+// next request of the item carries the presentation in force, or none,
+// and its response records what its adapter sent then.
 //
 // The package is named session, not agentsession, because a consumer
 // imports both side by side: agentsession to open a store, session to

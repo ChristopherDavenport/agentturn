@@ -63,7 +63,23 @@ versions may break the API.
   (`ToolEnd.Task`), and the answer `ReplayAnswers` gives a started task
   is marked interim and no longer says its result follows "as a
   message". A host that records sets `cfg.PresentRequest =
-  rec.PresentRequest`.
+  rec.PresentRequest`. A response cut off before it arrives records no
+  presentation for its request; the next request's response records what
+  its adapter sent then.
+- Changed: the offer for a late output is built from the item as the
+  request holds it, so a placeholder or a clip a hook, a transform or the
+  quarantine made of it is what the frame says; what the agent keeps of
+  a task's end no longer holds its output, and the default frame reads
+  the item alone, the same bytes after a resume (a status other than
+  completed, failed or cancelled is delivered as failed). A late output
+  of a call that has its own output no longer pulls the compaction tail
+  back to the call. A call cut off (its after-call hook failed) is
+  marked neither interim nor with a task on its tool_end. The loop no
+  longer compares offers to tell its own from a hook's: it offers again
+  from the hook's list. The session recorder hands a request the
+  presentations of the writer of its own run, finds outputs by call when
+  a hook changed the input, and logs a late output no entry stands for
+  at debug level.
 
 ## v0.0.55 - 2026-12-16
 

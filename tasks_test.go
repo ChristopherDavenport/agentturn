@@ -1305,7 +1305,9 @@ func TestACutCallsTaskIsNotMarkedInterim(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{slowTool(release)}, Tasks: true,
-		AfterToolCall: func(context.Context, ToolResultInfo) (*ToolOverride, error) { return nil, errors.New("the hook failed") }})
+		AfterToolCall: func(context.Context, ToolResultInfo) (*ToolOverride, error) {
+			return nil, errors.New("the hook failed")
+		}})
 	var ends []*ToolEnd
 	a.Subscribe(func(_ context.Context, ev Event) error {
 		if e, ok := ev.(*ToolEnd); ok {
