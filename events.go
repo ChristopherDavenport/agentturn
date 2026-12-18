@@ -606,6 +606,13 @@ type ToolEnd struct {
 	// 0001's trust on the call's result entry, which carries the trust
 	// of the output's entry (#321).
 	Trust *Trust
+	// Task is the ID of the task the call handed back and the agent
+	// took, empty for any other call. The call's output in its turn is
+	// marked interim with it ([openresponses.MarkInterim]), and the
+	// task's end follows as the call's late output: a recorder that
+	// writes the result before the output writes it so marked, since an
+	// output after a result holds the result's item member for member.
+	Task string
 }
 
 // EventType returns "tool_end".

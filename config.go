@@ -173,6 +173,20 @@ type Config struct {
 	// edits the request before one that inspects it.
 	BeforeModelCall func(context.Context, *openresponses.Request) error
 
+	// PresentRequest runs last on each request the loop builds, after
+	// BeforeModelCall, the quarantine and the loop's own offers for late
+	// outputs ([Config.FrameLateResult]), and again on a request the loop
+	// revises or builds anew for a retry or a fold, so the request it
+	// sees is the one the model call will send. It lets a session
+	// recorder hand back what the adapter sent in place of items on
+	// earlier requests ([openresponses.WithPresentations]), so an item
+	// presented once is sent the same way on every later request: it
+	// reads req.Input, whose positions the presentations name, and sets
+	// request members. It MUST NOT change Input, and cannot fail the
+	// call. agentturn/session's Recorder.PresentRequest is the one a host
+	// that records sets. Join more than one with [ChainPresentRequest].
+	PresentRequest func(context.Context, *openresponses.Request)
+
 	// OutputGuard runs on each assistant message as the stream completes
 	// it, after output_item.done and before the message is appended to
 	// the transcript and delivered as item_end, and may replace it with

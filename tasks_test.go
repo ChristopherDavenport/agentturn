@@ -1122,3 +1122,40 @@ func TestTaskLateOfferReachesTheAdapterAndItsPresentationTheObserver(t *testing.
 		t.Errorf("presented %q, offered %q; want the offer sent", text, offered(t, req).Text())
 	}
 }
+
+// TestPresentRequestSeesTheFinalRequest: the hook runs last, after the
+// loop's offers for late outputs, on the request that is sent, and
+// cannot change its input.
+func TestPresentRequestSeesTheFinalRequest(t *testing.T) {
+	release := make(chan struct{})
+	model := &taskModel{}
+	var seen []openresponses.Request
+	a := New(Config{Model: model, Tools: []agenttool.Tool{slowTool(release)}, Tasks: true,
+		PresentRequest: func(_ context.Context, req *openresponses.Request) {
+			seen = append(seen, *req)
+			req.Input = append(slices.Clone(req.Input), openresponses.UserText("not allowed"))
+			*req = openresponses.WithPresentations(*req, []openresponses.Presentation{{Of: []int{0}, Items: openresponses.Items{openresponses.UserText("p")}, By: "x"}})
+		}})
+	results := lateResults(a)
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	_, _, _ = next(t, results, "the late result").settled(t)
+	reqs := model.requestsFull()
+	if len(seen) != len(reqs) {
+		t.Fatalf("the hook ran %d times for %d requests", len(seen), len(reqs))
+	}
+	for i, req := range reqs {
+		if len(req.Input) != len(seen[i].Input) {
+			t.Errorf("request %d input %d items, the hook saw %d: the hook changed the input", i, len(req.Input), len(seen[i].Input))
+		}
+		if ps, err := openresponses.RequestPresentations(req); err != nil || len(ps) != 1 || ps[0].By != "x" {
+			t.Errorf("request %d presentations = %+v, %v; want the hook's", i, ps, err)
+		}
+	}
+	last := seen[len(seen)-1]
+	if _, ok := offerAt(t, last, len(last.Input)-1); !ok {
+		t.Errorf("the hook did not see the loop's offer for the late output")
+	}
+}

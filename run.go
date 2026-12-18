@@ -1849,7 +1849,22 @@ func (r *runner) build(ctx context.Context, tools agenttool.Set, settings *openr
 	}
 	// The input is final: the late outputs in it are offered with their
 	// frames, at the positions they hold in what is sent.
-	return r.offerLate(req, &b, tools), b, nil
+	return r.presented(outer, r.offerLate(req, &b, tools)), b, nil
+}
+
+// presented runs the host's PresentRequest on req, the request about to
+// be sent, and returns it. The hook may not change the input: a
+// request whose input it changed is returned as it was given.
+func (r *runner) presented(ctx context.Context, req openresponses.Request) openresponses.Request {
+	if r.cfg.PresentRequest == nil {
+		return req
+	}
+	asked := req.Input
+	r.cfg.PresentRequest(r.attributed(ctx), &req)
+	if !sameSlice(req.Input, asked) {
+		req.Input = asked
+	}
+	return req
 }
 
 // offerLate returns req with, for every late output its input holds,
@@ -2129,7 +2144,7 @@ func (r *runner) modelTurn(ctx context.Context, tools agenttool.Set) (*openrespo
 				next.Input = input
 				// The input is the revision's own: the offers made for
 				// it are the loop's to make again.
-				next = r.offerLate(next, &b, tools)
+				next = r.presented(ctx, r.offerLate(next, &b, tools))
 				nb.offered = b.offered
 			}
 			if !sameItems(next.Input, req.Input) {
@@ -2153,7 +2168,7 @@ func (r *runner) modelTurn(ctx context.Context, tools agenttool.Set) (*openrespo
 			}
 			// The model a request names is the model its input is built
 			// for: a move to another model rebuilds the loop's input.
-			req, revised = r.offerLate(b.forModel(r, req, next), &b, tools), true
+			req, revised = r.presented(ctx, r.offerLate(b.forModel(r, req, next), &b, tools)), true
 		}
 		if err := r.emit(&ModelRetry{RunID: r.runID, Turn: r.turn, Attempt: call, Err: err, Delay: delay, Request: req, Quarantined: r.quarantined()}); err != nil {
 			return nil, err
@@ -3828,7 +3843,7 @@ func (r *runner) finish(p *callState) error {
 			_ = p.task.Cancel(context.WithoutCancel(r.runCtx))
 		}
 	}
-	return r.emit(&ToolEnd{RunID: r.runID, Turn: p.turn, CallID: p.call.CallID, Name: p.call.Name, Result: p.result, Err: p.err, Blocked: p.blocked, Reason: p.reason, Parent: p.parent, Withdrawn: p.dispatchErr != nil, Cut: p.cut, Trust: p.trust.clone()})
+	return r.emit(&ToolEnd{RunID: r.runID, Turn: p.turn, CallID: p.call.CallID, Name: p.call.Name, Result: p.result, Err: p.err, Blocked: p.blocked, Reason: p.reason, Parent: p.parent, Withdrawn: p.dispatchErr != nil, Cut: p.cut, Trust: p.trust.clone(), Task: p.handedTask()})
 }
 
 // flowTrust is the trust the flow t states gives its output, nil when
@@ -3844,6 +3859,15 @@ func flowTrust(t agenttool.Tool) *Trust {
 		return nil
 	}
 	return &Trust{Reads: append([]agenttool.Label{}, flow.Reads...)}
+}
+
+// handedTask is the ID of the task the agent took for the call, empty
+// when it took none.
+func (p *callState) handedTask() string {
+	if p.handed && p.task != nil {
+		return p.task.ID()
+	}
+	return ""
 }
 
 // output is the call's output as the batch appends it, marked with the

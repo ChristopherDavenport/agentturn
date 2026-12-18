@@ -48,6 +48,25 @@ func ChainBeforeModelCall(fns ...func(context.Context, *openresponses.Request) e
 	}
 }
 
+// ChainPresentRequest runs each hook on the request in order, skipping
+// nil ones, and returns nil when given none.
+func ChainPresentRequest(fns ...func(context.Context, *openresponses.Request)) func(context.Context, *openresponses.Request) {
+	var kept []func(context.Context, *openresponses.Request)
+	for _, fn := range fns {
+		if fn != nil {
+			kept = append(kept, fn)
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return func(ctx context.Context, req *openresponses.Request) {
+		for _, fn := range kept {
+			fn(ctx, req)
+		}
+	}
+}
+
 // ChainTransform runs each transform in order, each on what the one
 // before it returned, and returns the last one's transcript, so a
 // product's own shaping, a redaction or a filter, runs before the

@@ -24,12 +24,38 @@ const HashPrefix = "sha256:"
 // "sha256:" plus lowercase hex. It is this module's own implementation,
 // tested against the golden vectors agentsession publishes, so the two
 // libraries agree by specification rather than by sharing code.
+//
+// The offers and presentations members ([openresponses.MemberOffers],
+// [openresponses.MemberPresentations]) are left out of it: they say what
+// an adapter may send in the place of items, and what it sent, not what
+// the request holds, so a request hashes the same with and without them.
 func RequestHash(req openresponses.Request) (string, error) {
-	data, err := json.Marshal(req)
+	data, err := json.Marshal(withoutPresentation(req))
 	if err != nil {
 		return "", fmt.Errorf("session: encode request: %w", err)
 	}
 	return HashJSON(data)
+}
+
+// withoutPresentation is req without the offers and presentations
+// members; req itself, and its Extra map, are not changed.
+func withoutPresentation(req openresponses.Request) openresponses.Request {
+	_, offers := req.Extra[openresponses.MemberOffers]
+	_, presented := req.Extra[openresponses.MemberPresentations]
+	if !offers && !presented {
+		return req
+	}
+	extra := make(map[string]any, len(req.Extra))
+	for k, v := range req.Extra {
+		if k != openresponses.MemberOffers && k != openresponses.MemberPresentations {
+			extra[k] = v
+		}
+	}
+	if len(extra) == 0 {
+		extra = nil
+	}
+	req.Extra = extra
+	return req
 }
 
 // HashJSON computes the request hash of an already-encoded request.
@@ -226,6 +252,7 @@ func formatNumber(f float64) (string, error) {
 // request at the cost of its settings and its new items. An empty input
 // is hashed as RequestHash hashes it.
 func requestHashOf(req openresponses.Request, input [][]byte) (string, error) {
+	req = withoutPresentation(req)
 	if len(input) == 0 {
 		req.Input = nil
 		return RequestHash(req)

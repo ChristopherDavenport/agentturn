@@ -44,6 +44,27 @@ versions may break the API.
   Needs an openresponses with late outputs (docs/extensions.md, section
   9).
 
+- Added (session, format 0.26): the recorder records the presentations
+  an adapter reports (`openresponses.ResponsePresentations`) as
+  `presentation` entries naming the item entries they stand for, before
+  the response entry of the request they were made for, and hands the
+  ones in force back with each request:
+  `Recorder.PresentRequest`, set as the new `Config.PresentRequest`
+  (also `ChainPresentRequest`), which the loop calls last on every
+  request it builds or revises. The positions come from the same
+  matching of the input against the path that gives the request its
+  hash; an item no entry stands for (a hook's insertion, a placeholder)
+  is named by none, and a presentation that names one is not recorded
+  and is logged, never failing the run. A request hashes the same with
+  and without the offers and presentations members (`Canonical`,
+  `RequestHash`). A late output after the call's own is recorded as an
+  item entry under the callee trigger without a decision; the interim
+  output carries the same mark on the call's result entry
+  (`ToolEnd.Task`), and the answer `ReplayAnswers` gives a started task
+  is marked interim and no longer says its result follows "as a
+  message". A host that records sets `cfg.PresentRequest =
+  rec.PresentRequest`.
+
 ## v0.0.55 - 2026-12-16
 
 - Fixed (front/a2a): under `WithDeliverWhileBusy` an answer sent the
