@@ -1153,3 +1153,146 @@ func TestPresentRequestSeesTheFinalRequest(t *testing.T) {
 		t.Errorf("the hook did not see the loop's offer for the late output")
 	}
 }
+
+// laterRequestOffer runs the agent a second prompt and returns the offer
+// the last request makes for the late output it holds, and the late
+// output as that request holds it.
+func laterRequestOffer(t *testing.T, model *taskModel, a *Agent) (string, *openresponses.FunctionCallOutput) {
+	t.Helper()
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("again")); err != nil {
+		t.Fatal(err)
+	}
+	reqs := model.requestsFull()
+	last := reqs[len(reqs)-1]
+	for i, item := range last.Input {
+		if out, ok := item.(*openresponses.FunctionCallOutput); ok {
+			if _, late := openresponses.ItemLate(out); late {
+				o, ok := offerAt(t, last, i)
+				if !ok {
+					t.Fatalf("no offer at %d", i)
+				}
+				return o.Items[0].(*openresponses.Message).Text(), out
+			}
+		}
+	}
+	t.Fatalf("the last request holds no late output")
+	return "", nil
+}
+
+// TestTaskLateOfferIsBuiltFromTheItemAsSent: what a hook, a transform or
+// the quarantine made of the late output is what the frame says, not
+// what the task returned.
+func TestTaskLateOfferIsBuiltFromTheItemAsSent(t *testing.T) {
+	setup := func(t *testing.T, cfg Config) (*taskModel, *Agent) {
+		t.Helper()
+		release := make(chan struct{})
+		model := &taskModel{}
+		cfg.Model, cfg.Tools, cfg.Tasks = model, []agenttool.Tool{slowTool(release)}, true
+		a := New(cfg)
+		results := lateResults(a)
+		if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		_, _, _ = next(t, results, "the late result").settled(t)
+		return model, a
+	}
+	t.Run("a quarantined late output is offered as its placeholder", func(t *testing.T) {
+		model, a := setup(t, Config{})
+		for _, item := range a.State().Transcript {
+			if out, ok := item.(*openresponses.FunctionCallOutput); ok {
+				if _, late := openresponses.ItemLate(out); late {
+					_ = a.Quarantine(out)
+				}
+			}
+		}
+		text, out := laterRequestOffer(t, model, a)
+		if out.Output.Text != QuarantinedOutput || !strings.Contains(text, QuarantinedOutput) || strings.Contains(text, "the answer is 42") {
+			t.Errorf("the request holds %q and offers %q, want the placeholder and none of the result", out.Output.Text, text)
+		}
+	})
+	t.Run("a transform that clips it is what the frame says", func(t *testing.T) {
+		clip := func(_ context.Context, tr Transcript) (Transcript, error) {
+			out := make(Transcript, len(tr))
+			for i, item := range tr {
+				out[i] = item
+				if o, ok := item.(*openresponses.FunctionCallOutput); ok {
+					if _, late := openresponses.ItemLate(o); late {
+						cp := *o
+						cp.Output = openresponses.FunctionCallOutputData{Text: "[clipped]"}
+						out[i] = &cp
+					}
+				}
+			}
+			return out, nil
+		}
+		model, a := setup(t, Config{Transform: clip})
+		text, out := laterRequestOffer(t, model, a)
+		if out.Output.Text != "[clipped]" || !strings.Contains(text, "[clipped]") || strings.Contains(text, "the answer is 42") {
+			t.Errorf("the request holds %q and offers %q, want the clip", out.Output.Text, text)
+		}
+	})
+}
+
+// TestTaskLateOfferDoesNotDependOnWhatTheAgentKept: the offer is the same
+// bytes with the agent's memory of the task's end and without it, as after
+// a resume.
+func TestTaskLateOfferDoesNotDependOnWhatTheAgentKept(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state agenttool.TaskState
+	}{
+		{"completed with no output", agenttool.TaskState{ID: "t1", Status: agenttool.TaskCompleted, Result: &agenttool.Result{}}},
+		{"completed with text", agenttool.TaskState{ID: "t1", Status: agenttool.TaskCompleted, Result: &agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "42"}, Details: "d"}}},
+		{"failed", agenttool.TaskState{ID: "t1", Status: agenttool.TaskFailed, Err: errors.New("it broke"), Message: "other"}},
+		{"cancelled", agenttool.TaskState{ID: "t1", Status: agenttool.TaskCancelled, Message: "aborted"}},
+		{"cancelled with no reason", agenttool.TaskState{ID: "t1", Status: agenttool.TaskCancelled}},
+		{"a status the frame does not know", agenttool.TaskState{ID: "t1", Status: agenttool.TaskStatus("input_required"), Message: "asks"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := LateResult{CallID: "c1", Tool: "slow", State: tc.state}
+			out := LateOutput(res)
+			call := &openresponses.FunctionCall{CallID: "c1", Name: "slow"}
+			offer := func(ts *agentTasks) string {
+				r := &runner{cfg: Config{}, tasks: ts, transcript: Transcript{call}}
+				offers := r.lateOffers(openresponses.Items{call, out}, nil)
+				if len(offers) != 1 {
+					t.Fatalf("offers = %+v", offers)
+				}
+				b, err := json.Marshal(offers[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(b)
+			}
+			kept := New(Config{Tasks: true}).taskState()
+			kept.keep(res)
+			if with, without := offer(kept), offer(nil); with != without {
+				t.Errorf("the offer with what the agent kept = %s, without = %s", with, without)
+			}
+			if lr := (*agentTasks)(nil).lateResultOf(out, mustLate(t, out), "slow", nil); lr.State.Status == "input_required" {
+				t.Errorf("the frame was given the foreign status %q", lr.State.Status)
+			}
+		})
+	}
+}
+
+func mustLate(t *testing.T, out *openresponses.FunctionCallOutput) openresponses.Late {
+	t.Helper()
+	l, ok := openresponses.ItemLate(out)
+	if !ok {
+		t.Fatalf("%#v is no late output", out)
+	}
+	return l
+}
+
+// TestTaskKeepsNoOutput: what the agent keeps of a task's end holds none
+// of its output.
+func TestTaskKeepsNoOutput(t *testing.T) {
+	ts := New(Config{Tasks: true}).taskState()
+	ts.keep(LateResult{CallID: "c1", State: agenttool.TaskState{ID: "t1", Status: agenttool.TaskCompleted, Message: "m", Result: &agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "secret"}}}})
+	k := ts.kept["c1"]
+	if k.result == nil || !emptyOutput(k.result.Output) {
+		t.Errorf("kept result = %+v, want it with no output", k.result)
+	}
+}

@@ -76,15 +76,20 @@ type KeptTask struct {
 // [LateResultItem] is the default.
 //
 // Every request is built from the transcript, so the LateResult the
-// frame is given is built again from the late output the transcript
-// holds, each time: its CallID, State.ID (the task), State.Status and
-// State.Message or State.Result (the output) come from the item, its
-// Tool from the function_call with that call id, and its Trigger from
-// the call, the tool and the task. What the transcript does not hold,
-// State.Err, the rest of State and Result (Created, Updated, TTL,
-// Details and the like) and Trust, the agent keeps in memory while the
-// process lives and leaves zero after a resume; Trust is then the flow
-// of the tool the call named, when the agent has it.
+// frame is given is built again from the late output the request holds,
+// as it stands in the request: a placeholder or a clip a hook, a
+// transform or the quarantine made of it is what the frame says. Its
+// CallID, State.ID (the task), State.Status and State.Message or
+// State.Result (the output) come from the item, its Tool from the
+// function_call with that call id, and its Trigger from the call, the
+// tool and the task. The status is one of completed, failed and
+// cancelled, whatever the task's handle reported. What the item cannot
+// hold, State.Err, State.Created, Updated, TTL and Questions, the rest
+// of State.Result beside its output, and Trust, the agent keeps in
+// memory while the process lives and leaves zero after a resume; Trust is
+// then the flow of the tool the call named, when the agent has it. The
+// default frame reads the item's text alone, so it is the same bytes
+// before and after a resume.
 //
 // Experimental: agenttool RFC 0002.
 type LateResult struct {
@@ -131,16 +136,28 @@ type agentTasks struct {
 	// delivered it, or failed to: the Delivery for one Accept took, nil
 	// for one queued without starting a run. Tests read it.
 	delivered func(LateResult, *Delivery, error)
-	// kept is what a late output does not say of its task, by call id,
-	// kept while the process lives for the frame ([lateResultOf]).
+	// kept is what a late output cannot say of its task, by call id, kept
+	// while the process lives for the LateResult a frame is given
+	// ([lateResultOf]). It never holds the output's content: what the
+	// model is sent is built from the item as the request holds it.
 	kept map[string]lateKept
 }
 
-// lateKept is what the agent remembers of a task's end beyond the late
-// output it delivered.
+// lateKept is what the agent remembers of a task's end that the late
+// output it delivered cannot hold: the error value, the times, the
+// questions, what the result carried beside its output, and the trust.
+// Never the output or the message, which are the item's: a request may
+// hold the item changed, a placeholder or a clip, and what the model is
+// sent is built from it as it stands.
 type lateKept struct {
-	state agenttool.TaskState
-	trust *Trust
+	id               string
+	err              error
+	created, updated time.Time
+	ttl              time.Duration
+	questions        map[string]agenttool.Elicitation
+	// result is the task's result with its output taken out.
+	result *agenttool.Result
+	trust  *Trust
 }
 
 // liveTask is a task the agent waits on, for the call that handed it
@@ -379,7 +396,7 @@ func (ts *agentTasks) end(lt *liveTask) {
 		// No run will take it (step 6).
 		return
 	}
-	late := LateResult{CallID: lt.callID, Tool: lt.tool, State: st, Trigger: lateTrigger(lt.callID, lt.tool, st.ID, st.Status), Trust: lt.trust.clone()}
+	late := LateResult{CallID: lt.callID, Tool: lt.tool, State: st, Trigger: lateTrigger(lt.callID, lt.tool, st.ID, lateStatus(st)), Trust: lt.trust.clone()}
 	ts.keep(late)
 	trig := late.Trigger
 	// The item delivered is the true result, marked late; the frame the
@@ -463,13 +480,13 @@ func (a *Agent) hostContext() context.Context {
 // lateTrigger is the trigger a late result is delivered under: the
 // call's callee trigger with the tool as its source and the task's
 // status as the Extra member "status".
-func lateTrigger(callID, tool, task string, status agenttool.TaskStatus) Trigger {
+func lateTrigger(callID, tool, task, status string) Trigger {
 	trig := CalleeTrigger(callID, task)
 	trig.Source = tool
 	if trig.Extra == nil {
 		trig.Extra = map[string]any{}
 	}
-	trig.Extra["status"] = string(status)
+	trig.Extra["status"] = status
 	return trig
 }
 
@@ -480,7 +497,14 @@ func (ts *agentTasks) keep(late LateResult) {
 	if ts.kept == nil {
 		ts.kept = map[string]lateKept{}
 	}
-	ts.kept[late.CallID] = lateKept{state: late.State, trust: late.Trust.clone()}
+	st := late.State
+	k := lateKept{id: st.ID, err: st.Err, created: st.Created, updated: st.Updated, ttl: st.TTL, questions: st.Questions, trust: late.Trust.clone()}
+	if st.Result != nil {
+		r := *st.Result
+		r.Output, r.Task = openresponses.FunctionCallOutputData{}, nil
+		k.result = &r
+	}
+	ts.kept[late.CallID] = k
 }
 
 // lateItem is the late output of late as the agent delivers it: the
@@ -542,39 +566,49 @@ func LateOutput(late LateResult) *openresponses.FunctionCallOutput {
 }
 
 // lateResultOf is the LateResult of the late output out, which the
-// transcript holds: from the item, the tool that made the call, and what
-// the agent kept of the task's end when it has it.
+// request holds: its output, status and task come from the item as it
+// stands, a placeholder or a clip a hook or the quarantine made of it
+// included, the tool from the function_call that made the call, and
+// what the item cannot say, the error value, the times, the questions,
+// the rest of the result and the trust, from what the agent kept when the
+// task ended while the process lives. The frame is built from the item
+// alone, so it is the same bytes after a resume.
 func (ts *agentTasks) lateResultOf(out *openresponses.FunctionCallOutput, l openresponses.Late, tool string, flow agenttool.Tool) LateResult {
-	var kept *lateKept
+	st := agenttool.TaskState{ID: l.Task}
+	switch l.Status {
+	case openresponses.LateCompleted:
+		st.Status = agenttool.TaskCompleted
+		if !emptyOutput(out.Output) {
+			st.Result = &agenttool.Result{Output: out.Output}
+		}
+	case openresponses.LateCancelled:
+		st.Status = agenttool.TaskCancelled
+		st.Message = out.Output.Text
+	default:
+		st.Status = agenttool.TaskFailed
+		st.Message = out.Output.Text
+	}
+	trust := flowTrust(flow)
 	if ts != nil {
 		ts.mu.Lock()
-		if k, ok := ts.kept[out.CallID]; ok && k.state.ID == l.Task {
-			kept = &k
-		}
+		k, ok := ts.kept[out.CallID]
 		ts.mu.Unlock()
-	}
-	var st agenttool.TaskState
-	var trust *Trust
-	if kept != nil {
-		st, trust = kept.state, kept.trust.clone()
-	} else {
-		st = agenttool.TaskState{ID: l.Task}
-		switch l.Status {
-		case openresponses.LateCompleted:
-			st.Status = agenttool.TaskCompleted
-			if out.Output.Text != "" || out.Output.Parts != nil {
-				st.Result = &agenttool.Result{Output: out.Output}
+		if ok && k.id == l.Task {
+			st.Err, st.Created, st.Updated, st.TTL, st.Questions = k.err, k.created, k.updated, k.ttl, k.questions
+			if k.result != nil && st.Status == agenttool.TaskCompleted {
+				r := *k.result
+				r.Output = out.Output
+				st.Result = &r
 			}
-		case openresponses.LateCancelled:
-			st.Status = agenttool.TaskCancelled
-			st.Message = out.Output.Text
-		default:
-			st.Status = agenttool.TaskFailed
-			st.Message = out.Output.Text
+			trust = k.trust.clone()
 		}
-		trust = flowTrust(flow)
 	}
-	return LateResult{CallID: out.CallID, Tool: tool, State: st, Trigger: lateTrigger(out.CallID, tool, l.Task, st.Status), Trust: trust}
+	return LateResult{CallID: out.CallID, Tool: tool, State: st, Trigger: lateTrigger(out.CallID, tool, l.Task, string(st.Status)), Trust: trust}
+}
+
+// emptyOutput says an output holds nothing: no text and no parts.
+func emptyOutput(o openresponses.FunctionCallOutputData) bool {
+	return o.Text == "" && o.Parts == nil
 }
 
 // frameLate is the item offered in a late output's place: the host's
@@ -646,7 +680,7 @@ func lateResultMessage(late LateResult) *openresponses.Message {
 	}
 	switch st.Status {
 	case agenttool.TaskCompleted:
-		if st.Result == nil {
+		if st.Result == nil || emptyOutput(st.Result.Output) {
 			return openresponses.UserText(head)
 		}
 		out := st.Result.Output
@@ -656,11 +690,10 @@ func lateResultMessage(late LateResult) *openresponses.Message {
 		}
 		return openresponses.UserText(head + "\n" + out.Text)
 	case agenttool.TaskFailed:
-		body := st.Message
-		if st.Err != nil {
-			body = st.Err.Error()
-		}
-		return openresponses.UserText(head + "\n" + body)
+		// The message is the output's text, as the item holds it: the
+		// error value is the host's to read, and may say what the
+		// request no longer does.
+		return openresponses.UserText(head + "\n" + st.Message)
 	case agenttool.TaskCancelled:
 		if st.Message != "" {
 			return openresponses.UserText(head + "\n" + fmt.Sprintf("The task was cancelled (%s) before it produced a result.", st.Message))
