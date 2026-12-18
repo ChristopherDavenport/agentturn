@@ -3,9 +3,9 @@ module github.com/ChristopherDavenport/agentturn/front/a2a
 go 1.25.0
 
 require (
-	github.com/ChristopherDavenport/agenttool v0.0.39
+	github.com/ChristopherDavenport/agenttool v0.0.40
 	github.com/ChristopherDavenport/agentturn v0.0.56
-	github.com/ChristopherDavenport/openresponses v0.0.26
+	github.com/ChristopherDavenport/openresponses v0.0.27
 	github.com/a2aproject/a2a-go v0.3.15
 )
 

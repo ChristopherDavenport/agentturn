@@ -4,9 +4,9 @@ go 1.25.0
 
 require (
 	github.com/ChristopherDavenport/agentsession v0.0.47
-	github.com/ChristopherDavenport/agenttool v0.0.39
+	github.com/ChristopherDavenport/agenttool v0.0.40
 	github.com/ChristopherDavenport/agentturn v0.0.56
-	github.com/ChristopherDavenport/openresponses v0.0.26
+	github.com/ChristopherDavenport/openresponses v0.0.27
 )
 
 // The require names the released root a consumer fetches; the replace

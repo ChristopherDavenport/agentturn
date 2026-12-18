@@ -6550,7 +6550,7 @@ func (w *writer) toolEnd(ctx context.Context, e *agentturn.ToolEnd) error {
 		// The tool reported failure, after a hand-off of this run that
 		// stood: a block and the loop's own refusals are rejects.
 		ran := !e.Blocked && !e.Deferred && !e.Withdrawn && !e.Cut && c.dispatched && c.dispatchRun == w.run
-		c.failed = ran && e.Err != nil
+		c.failed = ran && (e.Err != nil || e.Result.IsError)
 		if ran && len(w.unsettled) > 0 {
 			// The batch appends the outputs once every call has
 			// settled, and others still run: what the tool returned is
@@ -6561,6 +6561,11 @@ func (w *writer) toolEnd(ctx context.Context, e *agentturn.ToolEnd) error {
 				// The output that follows is the call's interim one, and
 				// holds the result's item member for member.
 				agentsession.MarkInterim(result, e.Task)
+			}
+			if e.Result.IsError {
+				// Marked as the loop marks the output it appends, so the
+				// two are the same item.
+				agentsession.MarkError(result)
 			}
 			out, err := w.sidecar(ctx, result)
 			if err != nil {
@@ -7752,6 +7757,9 @@ func (w *writer) itemFrom(ctx context.Context, item openresponses.Item, response
 	// as one whose outcome is unknown. A refusal, written as a reject,
 	// is not a failure.
 	failed := false
+	// refused marks an output that answers a reject: a refusal is not a
+	// failure, whatever flag its output carries.
+	refused := false
 	// resultTrust is the trust of the result an output appends, which
 	// its entry carries too.
 	var resultTrust *agentsession.Trust
@@ -7776,6 +7784,7 @@ func (w *writer) itemFrom(ctx context.Context, item openresponses.Item, response
 		case c.rejected:
 			// The call's reject is on the path: only its output, the
 			// refusal, may follow.
+			refused = true
 		case c.result != nil && equalJSON(c.result.Item, w.recordForm(out)):
 			// The tool returned before the record stopped, and this is
 			// what it returned: the result is the record, and the
@@ -7875,7 +7884,16 @@ func (w *writer) itemFrom(ctx context.Context, item openresponses.Item, response
 			}
 			w.takeUp(out.CallID)
 			c.held, c.rejected = false, true
+			refused = true
 		}
+	}
+	if !refused && agentsession.IsErrorOf(item) {
+		// An output that says it is an error result is a failure.
+		failed = true
+	}
+	if l, ok := agentsession.LateOf(item); ok && l.Status == agentsession.LateFailed {
+		// A late output of work that failed.
+		failed = true
 	}
 	var entry agentsession.Entry
 	// In a sidecar session the entry names the item's media by

@@ -3,6 +3,6 @@ module github.com/ChristopherDavenport/agentturn
 go 1.25
 
 require (
-	github.com/ChristopherDavenport/agenttool v0.0.39
-	github.com/ChristopherDavenport/openresponses v0.0.26
+	github.com/ChristopherDavenport/agenttool v0.0.40
+	github.com/ChristopherDavenport/openresponses v0.0.27
 )

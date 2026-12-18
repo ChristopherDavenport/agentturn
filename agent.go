@@ -931,7 +931,11 @@ var errOutcomeUnknown = errors.New("outcome unknown: the call was cut off after 
 // check before it asks again. It carries [OutcomeUnknownReason].
 func OutcomeUnknown(callID string) Answer {
 	res := agenttool.ErrorResult(errOutcomeUnknown)
-	a := Output(&openresponses.FunctionCallOutput{CallID: callID, Output: res.Output})
+	out := &openresponses.FunctionCallOutput{CallID: callID, Output: res.Output}
+	if res.IsError {
+		out = openresponses.MarkError(out)
+	}
+	a := Output(out)
 	a.Reason = OutcomeUnknownReason
 	a.Failed = true
 	return a
