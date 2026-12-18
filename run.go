@@ -3835,7 +3835,10 @@ func (r *runner) finish(p *callState) error {
 				rc = agenttool.ContextWithRecorder(rc, stampConsentFor(r.cfg.ToolRecorder, p.call.CallID, p.consent))
 			}
 			r.tasks.returned(rc, r.runID, p)
-			p.handed = true
+			// A call that was cut has no output in the transcript to
+			// mark and is still pending, so it is not marked: its task
+			// goes on, as it always did, and its end is delivered.
+			p.handed = !p.cut
 		} else {
 			// A task this loop gave no consent for, a nested call's or
 			// one of a tool that ignored its context: nothing would

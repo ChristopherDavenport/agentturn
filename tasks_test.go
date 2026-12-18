@@ -1296,3 +1296,38 @@ func TestTaskKeepsNoOutput(t *testing.T) {
 		t.Errorf("kept result = %+v, want it with no output", k.result)
 	}
 }
+
+// TestACutCallsTaskIsNotMarkedInterim: a call whose after-call hook
+// failed is cut: it has no output in the transcript, so nothing is marked
+// interim for it and its tool_end names no task, while its task goes on
+// as it did.
+func TestACutCallsTaskIsNotMarkedInterim(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{slowTool(release)}, Tasks: true,
+		AfterToolCall: func(context.Context, ToolResultInfo) (*ToolOverride, error) { return nil, errors.New("the hook failed") }})
+	var ends []*ToolEnd
+	a.Subscribe(func(_ context.Context, ev Event) error {
+		if e, ok := ev.(*ToolEnd); ok {
+			ends = append(ends, e)
+		}
+		return nil
+	})
+	end, _ := a.Prompt(context.Background(), openresponses.UserText("go"))
+	if end == nil || end.Reason != ReasonError {
+		t.Fatalf("end = %+v, want the hook's failure", end)
+	}
+	if len(ends) != 1 || !ends[0].Cut || ends[0].Task != "" {
+		t.Errorf("tool_end = %+v, want a cut call that names no task", ends)
+	}
+	for _, item := range a.State().Transcript {
+		if out, ok := item.(*openresponses.FunctionCallOutput); ok {
+			if _, interim := openresponses.ItemInterim(out); interim {
+				t.Errorf("an output is marked interim for a cut call: %#v", out)
+			}
+		}
+	}
+	if n := len(a.Tasks()); n != 1 {
+		t.Errorf("tasks = %d, want the cut call's task left running", n)
+	}
+}
