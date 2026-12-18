@@ -273,3 +273,58 @@ func TestAResumedAgentOffersTheFrameANeverStoppedAgentDoes(t *testing.T) {
 		})
 	}
 }
+
+// TestTwoEventsOfOneIDFromDifferentProducersAreToldApart: producers number
+// their events alone, so two events on the path may share an ID. A hook
+// drops the first from a request; the second stands for its own entry,
+// and the presentation handed back is the second's, not the first's.
+func TestTwoEventsOfOneIDFromDifferentProducersAreToldApart(t *testing.T) {
+	calls := 0
+	counting := agenttool.NewFunc("slow", "emits an event", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+		calls++
+		sink, _ := agenttool.EventsFrom(ctx)
+		data := json.RawMessage(`{"n":` + string(rune('0'+calls)) + `}`)
+		if err := sink.Emit(ctx, agenttool.EventOccurrence{ID: "e1", Name: "file.changed", Data: data}); err != nil {
+			t.Error(err)
+		}
+		return agenttool.Text("emitted"), nil
+	})
+	model := &presenter{issuer: "echo"}
+	g := newEventRig(t, model)
+	g.cfg.Tools = []agenttool.Tool{counting}
+	g.a.SetConfig(g.cfg)
+	g.runEvent(t)
+	g.runEvent(t)
+	var entries []*agentsession.ItemEntry
+	for _, e := range g.s.Path(g.s.Leaf()) {
+		if it, ok := e.(*agentsession.ItemEntry); ok && it.Item.ItemType() == agenttool.EventItemType {
+			entries = append(entries, it)
+		}
+	}
+	if len(entries) != 2 || len(presentationsOf(g.s)) != 2 {
+		t.Fatalf("event entries %d, presentations %d, want two of each", len(entries), len(presentationsOf(g.s)))
+	}
+	g.cfg.BeforeModelCall = func(_ context.Context, req *openresponses.Request) error {
+		for i, it := range req.Input {
+			if it.ItemType() == agenttool.EventItemType {
+				// A drop alone is an omission the record describes; the
+				// item put in as well is not, so the input is aligned.
+				req.Input = append(openresponses.Items{openresponses.UserText("from the hook")}, slices.Delete(slices.Clone(req.Input), i, i+1)...)
+				return nil
+			}
+		}
+		return nil
+	}
+	g.a.SetConfig(g.cfg)
+	if end, err := g.a.Prompt(context.Background(), openresponses.UserText("again")); err != nil || end.Reason != agentturn.ReasonDone {
+		t.Fatalf("prompt: %v, %+v", err, end)
+	}
+	handed, _ := model.requests()
+	last := handed[len(handed)-1]
+	if len(last) != 1 {
+		t.Fatalf("handed back %d presentations, want the second event's alone", len(last))
+	}
+	if m, ok := last[0].Items[0].(*openresponses.Message); !ok || !strings.Contains(m.Text(), `"n":2`) || strings.Contains(m.Text(), `"n":1`) {
+		t.Errorf("handed back %#v, want the frame of the second event", last[0].Items[0])
+	}
+}

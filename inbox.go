@@ -219,13 +219,27 @@ func extraString(extra map[string]any, name string) string {
 // items came from: the trigger each arrived under, by item and, for an
 // event, by its ID, so an item a transform copied is found too. It is
 // the origin the frame of an event is built with when a request is built,
-// and lives as long as the agent does: a transcript seeded from a record
-// holds the items without it.
+// and lives as long as the agent does; a session's AgentOptions seeds it
+// for a resumed agent ([WithItemTriggers]).
+//
+// An event's ID is unique within its producer only. When two items with
+// one ID arrived under triggers of different origins, the ID is
+// ambiguous: a lookup by ID, for a copy of an item, says unknown, while a
+// lookup by the item itself is not affected. Whether an ID is ambiguous
+// does not depend on the order the triggers were put in.
 type itemOrigins struct {
 	mu    sync.Mutex
 	byPtr map[openresponses.Item]Trigger
-	byID  map[string]Trigger
+	byID  map[string]*idOrigin
 	order []openresponses.Item
+}
+
+// idOrigin is what is held for one event ID: the trigger, whether
+// another origin put the ID too, and how many items held still own it.
+type idOrigin struct {
+	trigger   Trigger
+	ambiguous bool
+	owners    int
 }
 
 // itemOriginsKept is how many items' origins are remembered.
@@ -242,7 +256,19 @@ func isEventItem(item openresponses.Item) bool {
 	return false
 }
 
-// put remembers the trigger item arrived under.
+// sameOrigin reports whether two triggers name one origin: the same
+// producer, whatever event each carries.
+func sameOrigin(a, b Trigger) bool {
+	oa, okA := originOf(a)
+	ob, okB := originOf(b)
+	if okA && okB {
+		return oa == ob
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+// put remembers the trigger item arrived under. Putting an item again
+// under the same origin changes nothing.
 func (o *itemOrigins) put(item openresponses.Item, t Trigger) {
 	if o == nil || !isEventItem(item) || !reflectComparable(item) {
 		return
@@ -250,18 +276,45 @@ func (o *itemOrigins) put(item openresponses.Item, t Trigger) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.byPtr == nil {
-		o.byPtr, o.byID = map[openresponses.Item]Trigger{}, map[string]Trigger{}
+		o.byPtr, o.byID = map[openresponses.Item]Trigger{}, map[string]*idOrigin{}
+	}
+	if old, held := o.byPtr[item]; held {
+		if sameOrigin(old, t) {
+			return
+		}
+		// The item arrived under another origin than the one held: the
+		// ID is ambiguous, the item's own trigger the later one.
+		o.byPtr[item] = t
+		if occ, ok := agenttool.EventOf(item); ok {
+			if e := o.byID[occ.ID]; e != nil {
+				e.ambiguous = true
+			}
+		}
+		return
 	}
 	o.byPtr[item] = t
 	if occ, ok := agenttool.EventOf(item); ok {
-		o.byID[occ.ID] = t
+		if e := o.byID[occ.ID]; e == nil {
+			o.byID[occ.ID] = &idOrigin{trigger: t, owners: 1}
+		} else {
+			e.owners++
+			if !sameOrigin(e.trigger, t) {
+				e.ambiguous = true
+			}
+		}
 	}
 	if o.order = append(o.order, item); len(o.order) > itemOriginsKept {
 		old := o.order[0]
 		o.order = o.order[1:]
 		delete(o.byPtr, old)
+		// Only what the evicted item owns: an ID a newer item holds
+		// stays, with its origin.
 		if occ, ok := agenttool.EventOf(old); ok {
-			delete(o.byID, occ.ID)
+			if e := o.byID[occ.ID]; e != nil {
+				if e.owners--; e.owners <= 0 {
+					delete(o.byID, occ.ID)
+				}
+			}
 		}
 	}
 }
@@ -355,7 +408,10 @@ func (o *itemOrigins) originOfItem(item openresponses.Item) (EventOrigin, bool) 
 	}
 	if !ok {
 		if occ, isEvent := agenttool.EventOf(item); isEvent {
-			t, ok = o.byID[occ.ID]
+			// Never another producer's: an ID two origins used is unknown.
+			if e := o.byID[occ.ID]; e != nil && !e.ambiguous {
+				t, ok = e.trigger, true
+			}
 		}
 	}
 	if !ok {

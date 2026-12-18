@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -393,3 +394,91 @@ func TestAToolCanSeedAnotherAgentWithTheOrigins(t *testing.T) {
 		}
 	}
 }
+
+// toolTrigger is the trigger an event of the tool's call arrived under.
+func toolTrigger(tool, call string) Trigger {
+	return toolOrigin(tool, call, "").trigger(agenttool.EventOccurrence{})
+}
+
+func eventNamed(id, data string) openresponses.Item {
+	return agenttool.EventItem(agenttool.EventOccurrence{ID: id, Name: "file.changed", Data: json.RawMessage(data)})
+}
+
+// TestAnEventIDTwoProducersUsedNamesNoOriginForACopy: an ID is unique
+// within its producer only, so a lookup by ID, for a copy of an item,
+// never answers with another producer's origin; the items themselves are
+// still found, and seeding both gives the same whatever the map's order.
+func TestAnEventIDTwoProducersUsedNamesNoOriginForACopy(t *testing.T) {
+	first, second := eventNamed("e1", `{"n":1}`), eventNamed("e1", `{"n":2}`)
+	copyOfFirst := eventNamed("e1", `{"n":1}`)
+	check := func(t *testing.T, o *itemOrigins) {
+		t.Helper()
+		if got, ok := o.originOfItem(first); !ok || got.Tool != "remote" || got.CallID != "c1" {
+			t.Errorf("first = %+v, %v", got, ok)
+		}
+		if got, ok := o.originOfItem(second); !ok || got.Tool != "other" || got.CallID != "c2" {
+			t.Errorf("second = %+v, %v", got, ok)
+		}
+		if got, ok := o.originOfItem(copyOfFirst); ok {
+			t.Errorf("a copy of an ambiguous id has the origin %+v, want none", got)
+		}
+	}
+	t.Run("put as they arrive", func(t *testing.T) {
+		o := &itemOrigins{}
+		o.put(first, toolTrigger("remote", "c1"))
+		o.put(second, toolTrigger("other", "c2"))
+		check(t, o)
+	})
+	t.Run("seeded, whatever the order", func(t *testing.T) {
+		for range 30 {
+			o := &itemOrigins{}
+			o.putAll(ItemTriggers{first: toolTrigger("remote", "c1"), second: toolTrigger("other", "c2")})
+			check(t, o)
+		}
+	})
+	t.Run("one origin keeps its copies", func(t *testing.T) {
+		o := &itemOrigins{}
+		o.put(first, toolTrigger("remote", "c1"))
+		o.put(eventNamed("e1", `{"n":3}`), toolTrigger("remote", "c1"))
+		if got, ok := o.originOfItem(copyOfFirst); !ok || got.CallID != "c1" {
+			t.Errorf("a copy under one origin = %+v, %v, want c1", got, ok)
+		}
+	})
+}
+
+// TestTheOriginsAreHeldOnceAndEvictedByWhatTheyOwn: putting an item
+// again changes nothing, and the oldest item's eviction leaves the origin
+// of a newer item with the same ID.
+func TestTheOriginsAreHeldOnceAndEvictedByWhatTheyOwn(t *testing.T) {
+	o := &itemOrigins{}
+	tr := toolTrigger("remote", "c1")
+	old, newer := eventNamed("dup", `{"n":1}`), eventNamed("dup", `{"n":2}`)
+	o.put(old, tr)
+	o.put(old, tr)
+	if len(o.order) != 1 {
+		t.Fatalf("an item put twice is held %d times", len(o.order))
+	}
+	o.put(newer, tr)
+	for i := range itemOriginsKept - 2 {
+		o.put(eventNamed("x"+itoa(i), `{}`), tr)
+	}
+	if len(o.order) != itemOriginsKept || len(o.byPtr) != itemOriginsKept {
+		t.Fatalf("held %d / %d items, want the %d kept", len(o.order), len(o.byPtr), itemOriginsKept)
+	}
+	// One more evicts the oldest.
+	o.put(eventNamed("last", `{}`), tr)
+	if len(o.byPtr) != itemOriginsKept {
+		t.Errorf("held %d items after the eviction, want %d", len(o.byPtr), itemOriginsKept)
+	}
+	if _, held := o.byPtr[old]; held {
+		t.Errorf("the evicted item is still held")
+	}
+	if got, ok := o.originOfItem(eventNamed("dup", `{"n":9}`)); !ok || got.CallID != "c1" {
+		t.Errorf("a copy of the ID the newer item holds = %+v, %v, want its origin", got, ok)
+	}
+	if got, ok := o.originOfItem(newer); !ok || got.CallID != "c1" {
+		t.Errorf("the newer item = %+v, %v", got, ok)
+	}
+}
+
+func itoa(i int) string { return strconv.Itoa(i) }
