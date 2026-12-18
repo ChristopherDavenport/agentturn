@@ -7,6 +7,9 @@ versions may break the API.
 
 ## Unreleased
 
+- Dependencies: every module requires agenttool v0.0.39, up from
+  v0.0.36, which brings the event item types (`agenttool:event` and
+  `agenttool:event_gap`, `EventItem`, `EventGapItem`).
 - Dependencies: every module requires openresponses v0.0.26, up from
   v0.0.23, which brings late outputs and presentations and the issuer
   rule of v0.0.24 (`WithProviderSlugs` is now `WithIssuer` and
