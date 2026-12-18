@@ -448,8 +448,8 @@ func TestAnEventIDTwoProducersUsedNamesNoOriginForACopy(t *testing.T) {
 }
 
 // TestTheOriginsAreHeldOnceAndEvictedByWhatTheyOwn: putting an item
-// again changes nothing, and the oldest item's eviction leaves the origin
-// of a newer item with the same ID.
+// again changes nothing, and the oldest item's eviction leaves the newer
+// item of the same ID found as itself.
 func TestTheOriginsAreHeldOnceAndEvictedByWhatTheyOwn(t *testing.T) {
 	o := &itemOrigins{}
 	tr := toolTrigger("remote", "c1")
@@ -474,8 +474,10 @@ func TestTheOriginsAreHeldOnceAndEvictedByWhatTheyOwn(t *testing.T) {
 	if _, held := o.byPtr[old]; held {
 		t.Errorf("the evicted item is still held")
 	}
-	if got, ok := o.originOfItem(eventNamed("dup", `{"n":9}`)); !ok || got.CallID != "c1" {
-		t.Errorf("a copy of the ID the newer item holds = %+v, %v, want its origin", got, ok)
+	// A copy is not told by an ID an evicted item held: unknown, however
+	// sure the newer item's origin is.
+	if got, ok := o.originOfItem(eventNamed("dup", `{"n":9}`)); ok {
+		t.Errorf("a copy of the ID an evicted item held = %+v, want none", got)
 	}
 	if got, ok := o.originOfItem(newer); !ok || got.CallID != "c1" {
 		t.Errorf("the newer item = %+v, %v", got, ok)
@@ -517,5 +519,45 @@ func TestAnEventOverTheDataBoundIsRefused(t *testing.T) {
 				t.Errorf("an event at the bound: %v", err)
 			}
 		})
+	}
+}
+
+// TestAnEvictedItemsIDNeverNamesAnotherProducer: producer A's event "1" is
+// evicted while still in a transcript, and producer B then emits "1". A
+// copy of A's item is not taken for B's by its ID: it is unknown, while
+// B's own item is found by identity.
+func TestAnEvictedItemsIDNeverNamesAnotherProducer(t *testing.T) {
+	o := &itemOrigins{}
+	a1 := eventNamed("1", `{"from":"a"}`)
+	o.put(a1, toolTrigger("a", "ca"))
+	for i := range itemOriginsKept {
+		o.put(eventNamed("x"+itoa(i), `{}`), toolTrigger("a", "ca"))
+	}
+	if _, held := o.byPtr[a1]; held {
+		t.Fatalf("A's item is still held")
+	}
+	b1 := eventNamed("1", `{"from":"b"}`)
+	o.put(b1, toolTrigger("b", "cb"))
+	if got, ok := o.originOfItem(eventNamed("1", `{"from":"a"}`)); ok {
+		t.Errorf("a copy of A's item resolves to %+v, want unknown", got)
+	}
+	if got, ok := o.originOfItem(b1); !ok || got.Tool != "b" {
+		t.Errorf("B's item = %+v, %v, want B", got, ok)
+	}
+	// Past the tombstones kept, no ID is told by ID.
+	o2 := &itemOrigins{}
+	var last openresponses.Item
+	for i := range 2*itemOriginsKept + 10 {
+		last = eventNamed("y"+itoa(i), `{}`)
+		o2.put(last, toolTrigger("a", "ca"))
+	}
+	if !o2.overflowed {
+		t.Fatalf("the tombstones did not overflow")
+	}
+	if _, ok := o2.originOfItem(last); !ok {
+		t.Errorf("an item held by identity is not found after the overflow")
+	}
+	if got, ok := o2.originOfItem(eventNamed("y"+itoa(2*itemOriginsKept+9), `{}`)); ok {
+		t.Errorf("a copy resolves to %+v after the overflow, want unknown", got)
 	}
 }

@@ -255,12 +255,21 @@ func extraString(extra map[string]any, name string) string {
 // one ID arrived under triggers of different origins, the ID is
 // ambiguous: a lookup by ID, for a copy of an item, says unknown, while a
 // lookup by the item itself is not affected. Whether an ID is ambiguous
-// does not depend on the order the triggers were put in.
+// does not depend on the order the triggers were put in. An ID an
+// evicted item held is not told by ID either, whoever holds it now:
+// unknown is always acceptable, a wrong origin never.
 type itemOrigins struct {
 	mu    sync.Mutex
 	byPtr map[openresponses.Item]Trigger
 	byID  map[string]*idOrigin
 	order []openresponses.Item
+	// evicted is the IDs some item held was evicted for, and overflowed
+	// says there were more than are kept. An ID an evicted item held is
+	// no longer told by ID: the item is still in a transcript, and a later
+	// event of that ID from another producer would be taken for its.
+	evicted    map[string]bool
+	evictedIDs []string
+	overflowed bool
 }
 
 // idOrigin is what is held for one event ID: the trigger, whether
@@ -336,9 +345,12 @@ func (o *itemOrigins) put(item openresponses.Item, t Trigger) {
 		old := o.order[0]
 		o.order = o.order[1:]
 		delete(o.byPtr, old)
-		// Only what the evicted item owns: an ID a newer item holds
-		// stays, with its origin.
+		// Only what the evicted item owns is released. The ID is
+		// remembered as one an evicted item held, so a copy of that item,
+		// still in the transcript, is not told by ID to the origin of a
+		// newer holder.
 		if occ, ok := agenttool.EventOf(old); ok {
+			o.tombstone(occ.ID)
 			if e := o.byID[occ.ID]; e != nil {
 				if e.owners--; e.owners <= 0 {
 					delete(o.byID, occ.ID)
@@ -346,6 +358,23 @@ func (o *itemOrigins) put(item openresponses.Item, t Trigger) {
 			}
 		}
 	}
+}
+
+// tombstone remembers id as one an evicted item held; past itemOriginsKept
+// of them it gives up and no ID is told by ID any more.
+func (o *itemOrigins) tombstone(id string) {
+	if o.evicted == nil {
+		o.evicted = map[string]bool{}
+	}
+	if o.evicted[id] || o.overflowed {
+		return
+	}
+	if len(o.evictedIDs) >= itemOriginsKept {
+		o.overflowed, o.evicted, o.evictedIDs = true, nil, nil
+		return
+	}
+	o.evicted[id] = true
+	o.evictedIDs = append(o.evictedIDs, id)
 }
 
 // ItemTriggers are the triggers items arrived under, held by item, as
@@ -438,7 +467,7 @@ func (o *itemOrigins) originOfItem(item openresponses.Item) (EventOrigin, bool) 
 	if !ok {
 		if occ, isEvent := agenttool.EventOf(item); isEvent {
 			// Never another producer's: an ID two origins used is unknown.
-			if e := o.byID[occ.ID]; e != nil && !e.ambiguous {
+			if e := o.byID[occ.ID]; e != nil && !e.ambiguous && !o.overflowed && !o.evicted[occ.ID] {
 				t, ok = e.trigger, true
 			}
 		}
