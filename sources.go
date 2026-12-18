@@ -419,7 +419,13 @@ func (s watchSink) Emit(_ context.Context, ev agenttool.EventOccurrence) error {
 	if errors.Is(err, ErrEventTooLarge) {
 		// A source replays from its last cursor: failing on the event
 		// would fail on it again. It is told to the host, and said to
-		// the model as a gap, and the watch goes on.
+		// the model as a gap, and the watch goes on past it: the event's
+		// cursor is the source's position, saved at once when nothing of
+		// the source waits for a run and after what waits is taken
+		// otherwise, so a restarted watch does not replay it. The refusal
+		// is progress only if the cursor moved the watch on: with none, a
+		// source that fails afterwards backs off and gives up as it
+		// does for any other error.
 		s.a.mu.Lock()
 		s.w.p.gaps++
 		hook := s.a.cfg.OnWatchError
@@ -427,7 +433,10 @@ func (s watchSink) Emit(_ context.Context, ev agenttool.EventOccurrence) error {
 		if hook != nil {
 			hook(s.w.id, fmt.Errorf("agentturn: source %q: %w", s.w.id, err))
 		}
-		s.w.took.Store(true)
+		if ev.Cursor != "" {
+			s.a.position(s.w.p, ev.Cursor)
+			s.w.took.Store(true)
+		}
 		return nil
 	}
 	if err != nil {

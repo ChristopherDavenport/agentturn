@@ -1865,3 +1865,108 @@ func TestAnEventIsTheCallsAndMayStartOnceBound(t *testing.T) {
 		t.Errorf("the run took %q, want e1 as the call's", got)
 	}
 }
+
+// TestAWatchedSourcesOversizeEventIsPassedAndNotReplayed: a source emits a
+// small event, one over the bound and a small one. The model gets the
+// event, a gap item that says events were lost, and the event; the host is
+// told once; the cursor of the refused event is saved, so a watch that
+// restarts from it does not replay it.
+func TestAWatchedSourcesOversizeEventIsPassedAndNotReplayed(t *testing.T) {
+	var told atomic.Int32
+	a := New(Config{Model: &taskModel{}, EventDataBytes: 100, ToolRecorder: noRecord,
+		OnWatchError: func(string, error) { told.Add(1) }})
+	w := watchRuns(t, a)
+	src := newFakeSource()
+	cursors := &MemoryCursors{}
+	if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Source: "the repo", Src: src, Cursors: cursors}); err != nil {
+		t.Fatal(err)
+	}
+	// The oversize event alone: nothing of the source waits, so its cursor
+	// is saved at once.
+	big := occurrence("big")
+	big.Cursor, big.Data = "c-big", json.RawMessage(`"`+strings.Repeat("x", 200)+`"`)
+	if err := src.send(t, big); err != nil {
+		t.Fatalf("the source was failed with %v, want the event passed", err)
+	}
+	if c, _ := cursors.Load(context.Background(), "src-1"); c != "c-big" {
+		t.Errorf("cursor after the refused event = %q, want c-big", c)
+	}
+	// Small, oversize, small.
+	ev1 := occurrence("e1")
+	ev1.Cursor = "c1"
+	if err := src.send(t, ev1); err != nil {
+		t.Fatal(err)
+	}
+	big2 := big
+	big2.ID, big2.Cursor = "big2", "c-big2"
+	if err := src.send(t, big2); err != nil {
+		t.Fatal(err)
+	}
+	ev3 := occurrence("e3")
+	ev3.Cursor = "c3"
+	if err := src.send(t, ev3); err != nil {
+		t.Fatal(err)
+	}
+	w.noRun(t)
+	end, err := a.Prompt(context.Background(), openresponses.UserText("go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.end(t)
+	var kinds []string
+	for _, it := range end.Items {
+		if bare, _ := Unhide(it); isEventItem(bare) {
+			kinds = append(kinds, bare.ItemType())
+			if gap, ok := agenttool.EventGapOf(bare); ok && !gap.Lost {
+				t.Errorf("gap = %+v, want events lost", gap)
+			}
+		}
+	}
+	// The first refused event came before e1 and said its gap before it.
+	want := []string{agenttool.EventGapItemType, agenttool.EventItemType, agenttool.EventGapItemType, agenttool.EventItemType}
+	if !slices.Equal(kinds, want) {
+		t.Errorf("event items = %v, want %v", kinds, want)
+	}
+	if n := told.Load(); n != 2 {
+		t.Errorf("the host was told %d times, want once for each refused event (2)", n)
+	}
+	eventually(t, "the last cursor saved", func() bool { c, _ := cursors.Load(context.Background(), "src-1"); return c == "c3" })
+	// A watch restarted from the store starts after the refused events.
+	if err := a.Unwatch(context.Background(), "src-1"); err != nil {
+		t.Fatal(err)
+	}
+	src2 := newFakeSource()
+	if err := a.Watch(context.Background(), WatchedSource{ID: "src-1", Src: src2, Cursors: cursors}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the restarted watch", func() bool { return len(src2.from()) > 0 })
+	if got := src2.from()[0]; got != "c3" {
+		t.Errorf("the restarted watch started from %q, want c3, past the refused events", got)
+	}
+}
+
+// TestAnOversizeEventWithNoCursorIsNoProgress: with no cursor to move the
+// watch on, a source that fails after the refused event backs off and
+// gives up after its failures, as for any other error.
+func TestAnOversizeEventWithNoCursorIsNoProgress(t *testing.T) {
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{}, EventDataBytes: 10, ToolRecorder: log.record})
+	a.mu.Lock()
+	a.hub().sleep = func(context.Context, time.Duration) error { return nil }
+	a.mu.Unlock()
+	var attempts atomic.Int32
+	src := sourceFunc(func(ctx context.Context, _ string, sink agenttool.EventSink) error {
+		attempts.Add(1)
+		ev := occurrence("big")
+		ev.Data = json.RawMessage(`"` + strings.Repeat("x", 50) + `"`)
+		_ = sink.Emit(ctx, ev)
+		return errors.New("refused")
+	})
+	if err := a.Watch(context.Background(), WatchedSource{ID: "s", Src: src, MaxFailures: 3}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the ended record", func() bool { return log.has("ended source s failed: refused") })
+	if n := attempts.Load(); n != 3 {
+		t.Errorf("attempts = %d, want 3: the refused event is no progress without a cursor", n)
+	}
+}
