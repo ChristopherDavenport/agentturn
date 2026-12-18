@@ -5,6 +5,39 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Changed (breaking, experimental, agenttool RFC 0002): a task's late
+  result is delivered as the call's late output, no longer as a framed
+  user message. The item delivered ([Agent.Accept], `RedeliverLate`,
+  `Redeliver`, the `delivered` input) is a `function_call_output` with
+  the call's ID whose output is the task's result as it returned it, text
+  or parts, unframed (a failed task's error, a cancelled task's reason),
+  marked `openresponses-experimental.late` with the status (completed,
+  failed or cancelled) and the task, under the same callee trigger,
+  source and trust as before. New: `LateOutput(LateResult)`. The call's
+  own output in its turn is marked `openresponses-experimental.interim`
+  with the task id when the call handed back a task the agent took.
+  A host that reads delivered items, a recorder, a renderer, a front,
+  must handle a function_call_output where it expected a message, and a
+  second output for a call, one of which is late, in the transcript;
+  `unansweredCalls` and pending-call logic count a call answered by any
+  output, and a late output for a call with no output yet answers it.
+- Changed (breaking, experimental): the frame is an offer.
+  `LateResultItem` and `Config.FrameLateResult` keep their signatures but
+  now frame what a request offers an adapter in the late output's place
+  (`openresponses.WithOffers`, at the item's position in the input, made
+  when the request is built and after `BeforeModelCall` has run), not the
+  item delivered. The `LateResult` the frame is given is made from the
+  late output and the transcript: what they do not hold (`State.Err`,
+  the rest of `State` and `Trust`, besides the tool's flow) the agent
+  keeps in memory while the process lives and leaves zero after a resume.
+  Marks a hook puts on its item are dropped from the offer; `LateResult.Item`
+  is the late output as delivered, and nil in the frame's call. The
+  loop does not hand presentations back or record them.
+  Needs an openresponses with late outputs (docs/extensions.md, section
+  9).
+
 ## v0.0.55 - 2026-12-16
 
 - Fixed (front/a2a): under `WithDeliverWhileBusy` an answer sent the

@@ -1979,7 +1979,19 @@ An agent stands in four places inside another system:
   detached does: its callee is the call's own, and a task it leaves is
   stopped. The final result
   reaches the parent through the agent's delivery, as a detached
-  child's does, under a trigger of kind `callee` whose ref is the
+  child's does, as the call's late output: a `function_call_output`
+  with the call's ID whose output is what the task returned, as it
+  returned it, unframed, marked with Open Responses's
+  `openresponses-experimental.late` (`status` completed, failed or
+  cancelled, and the `task`), while the call's own output in its turn
+  carries `openresponses-experimental.interim` with the task. What the
+  model reads in the late output's place, for a provider that takes one
+  output per call, is not in the transcript: the loop offers a frame
+  with each request that carries it, an offer
+  (`openresponses-experimental.offers`) at the item's position, derived
+  from the transcript each time and the same bytes on every request
+  while the process lives, and the adapter reports what it sent. The
+  delivery is made under a trigger of kind `callee` whose ref is the
   call's ID and whose `task` member names the callee's task, and a
   recorder writes the delivered item with agentsession RFC 0001's
   `from_link` naming the latest `peer` link of that call, to that task
