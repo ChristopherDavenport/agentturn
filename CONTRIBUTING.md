@@ -32,7 +32,7 @@ The repository has several modules. The root module is the loop,
 fails if anything else creeps in. The tool contract and the MCP
 adapters are the separate `agenttool` repository. Every adapter here
 that needs another dependency is a nested module with its own `go.mod`,
-listed under `SUBMODULES` in the Makefile: `front/a2a`, `tools/a2a` and
+listed under `SUBMODULES` in the Makefile: `front/a2a`, `front/a2amcp`, `tools/a2a` and
 `session`. A bare
 `go test ./...` at the root does not cover them; the Makefile targets
 do. Each nested `go.mod` requires the released root next to a `replace`

@@ -1,0 +1,305 @@
+package a2amcp_test
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ChristopherDavenport/agenttool"
+	"github.com/ChristopherDavenport/agenttool/mcpclient"
+	"github.com/ChristopherDavenport/agentturn"
+	fronta2a "github.com/ChristopherDavenport/agentturn/front/a2a"
+	"github.com/ChristopherDavenport/agentturn/front/a2amcp"
+	a2atool "github.com/ChristopherDavenport/agentturn/tools/a2a"
+	"github.com/ChristopherDavenport/openresponses"
+	"github.com/ChristopherDavenport/openresponses/echo"
+	"github.com/a2aproject/a2a-go/a2a"
+	"github.com/a2aproject/a2a-go/a2aclient"
+	"github.com/a2aproject/a2a-go/a2asrv"
+	"github.com/a2aproject/a2a-go/a2asrv/eventqueue"
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// relays calls its tool with a user message's text and answers the
+// call's output with "first: " and the output, and a late output with
+// "late: " and its last line.
+type relays struct{ tool string }
+
+func (m relays) CreateStream(_ context.Context, req openresponses.Request, sink openresponses.EventSink) error {
+	em := openresponses.NewEmitter(sink, openresponses.NewResponse(req))
+	say := func(text string) error {
+		w, err := em.Message(openresponses.PhaseFinalAnswer)
+		if err != nil {
+			return err
+		}
+		if err := w.Text(text); err != nil {
+			return err
+		}
+		if err := w.Close(); err != nil {
+			return err
+		}
+		return em.Complete()
+	}
+	switch it := req.Input[len(req.Input)-1].(type) {
+	case *openresponses.FunctionCallOutput:
+		if _, late := openresponses.ItemLate(it); late {
+			return say("late: " + it.Output.Text[strings.LastIndex(it.Output.Text, "\n")+1:])
+		}
+		return say("first: " + it.Output.Text)
+	case *openresponses.Message:
+		w, err := em.FunctionCall("", m.tool)
+		if err != nil {
+			return err
+		}
+		args, _ := json.Marshal(a2atool.Args{Input: it.Text()})
+		if err := w.Arguments(string(args)); err != nil {
+			return err
+		}
+		if err := w.Close(); err != nil {
+			return err
+		}
+	}
+	return em.Complete()
+}
+
+// asking is a remote agent that asks for a colour on the first message of
+// a task and answers with it on the next.
+type asking struct{}
+
+func (asking) Execute(ctx context.Context, rc *a2asrv.RequestContext, q eventqueue.Queue) error {
+	if rc.StoredTask == nil {
+		ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateInputRequired, a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: "which colour?"}))
+		ev.Final = true
+		return q.Write(ctx, ev)
+	}
+	var said []string
+	for _, p := range rc.Message.Parts {
+		if t, ok := p.(a2a.TextPart); ok {
+			said = append(said, t.Text)
+		}
+	}
+	ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateCompleted, a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: "painted " + strings.Join(said, "")}))
+	ev.Final = true
+	return q.Write(ctx, ev)
+}
+
+func (asking) Cancel(ctx context.Context, rc *a2asrv.RequestContext, q eventqueue.Queue) error {
+	ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateCanceled, nil)
+	ev.Final = true
+	return q.Write(ctx, ev)
+}
+
+// bridge serves handler as an A2A agent in this process and returns the
+// agent as an a2amcp tool.
+func bridge(t *testing.T, h a2asrv.RequestHandler, card *a2a.AgentCard, opts ...a2atool.Option) agenttool.Tool {
+	t.Helper()
+	card = a2atool.InProcessCard(card)
+	client, err := a2aclient.NewFromCard(context.Background(), card, a2atool.WithInProcessHTTP(a2atool.InProcessJSONRPC(h)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Destroy() })
+	return a2amcp.Tool(client, card, append([]a2atool.Option{a2atool.WithName("agent"), a2atool.WithPollInterval(a2atool.MinPollInterval)}, opts...)...)
+}
+
+// servedWorker is a remote agent whose tool "work" answers "started" at
+// once and "the answer is 42" from the background once release closes;
+// stopped is closed when that work is cancelled instead.
+func servedWorker(t *testing.T, release <-chan struct{}, stopped chan<- struct{}) agenttool.Tool {
+	t.Helper()
+	work := agenttool.NewFunc("work", "works in the background", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+		started := agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "started"}}
+		return agenttool.RunAsTask(ctx, started, func(ctx context.Context) (agenttool.Result, error) {
+			select {
+			case <-release:
+				return agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "the answer is 42"}}, nil
+			case <-ctx.Done():
+				close(stopped)
+				return agenttool.Result{}, ctx.Err()
+			}
+		})
+	})
+	cfg := agentturn.Config{Name: "Worker", Description: "Works.", Model: relays{tool: "work"}, Tools: []agenttool.Tool{work}, Tasks: true}
+	return bridge(t, a2asrv.NewHandler(fronta2a.New(cfg)), fronta2a.AgentCard(context.Background(), cfg, "", ""))
+}
+
+// mcpTool serves tool over MCP in memory and returns the tool an MCP
+// client with tasks and elicitation sees.
+func mcpTool(t *testing.T, tool agenttool.Tool, opts ...mcpclient.Option) agenttool.Tool {
+	t.Helper()
+	srv, err := a2amcp.NewServer("a2a", "0", a2amcp.Options{PollInterval: 100 * time.Millisecond}, tool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	st, ct := sdk.NewInMemoryTransports()
+	ss, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ss.Close() })
+	r, err := mcpclient.Connect(ctx, ct, append([]mcpclient.Option{mcpclient.WithTasks(), mcpclient.WithElicitation()}, opts...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	for _, tl := range r.Tools() {
+		if strings.HasSuffix(tl.Name(), "agent") {
+			return tl
+		}
+	}
+	t.Fatalf("no tool named agent among %d", len(r.Tools()))
+	return nil
+}
+
+func args(input string) agenttool.Call {
+	b, _ := json.Marshal(a2atool.Args{Input: input})
+	return agenttool.Call{ID: "c1", Args: b}
+}
+
+func withTasks(ctx context.Context) context.Context {
+	return agenttool.ContextWithTasks(ctx, &agenttool.LocalTasks{})
+}
+
+func end(t *testing.T, task agenttool.Task) agenttool.TaskState {
+	t.Helper()
+	select {
+	case <-task.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the task did not end")
+	}
+	st, err := task.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func TestAPlainCallAnswers(t *testing.T) {
+	cfg := agentturn.Config{Name: "Echo", Model: &echo.Adapter{}, ModelName: "remote"}
+	tool := mcpTool(t, bridge(t, fronta2a.New(cfg).RequestHandler(), fronta2a.AgentCard(context.Background(), cfg, "", "")))
+	res, err := tool.Execute(context.Background(), args("ping"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Output.Text != "ping" || res.Task != nil {
+		t.Errorf("result = %+v, want the agent's answer and no task", res)
+	}
+}
+
+func TestAQuestionIsPutToTheClientAsAnElicitation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		answer agenttool.Answer
+		want   string // output, or "" for an input-required error
+	}{
+		{"accepted", agenttool.Answer{Action: agenttool.ActionAccept, Content: json.RawMessage(`{"answer":"blue"}`)}, "painted blue"},
+		{"declined", agenttool.Answer{Action: agenttool.ActionDecline}, ""},
+		{"cancelled", agenttool.Answer{Action: agenttool.ActionCancel}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := mcpTool(t, bridge(t, a2asrv.NewHandler(asking{}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}}))
+			var mu sync.Mutex
+			var asked []string
+			ctx := agenttool.ContextWithElicitor(context.Background(), func(_ context.Context, q agenttool.Elicitation) (agenttool.Answer, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				asked = append(asked, q.Message)
+				return tc.answer, nil
+			})
+			res, err := tool.Execute(ctx, args("paint"))
+			mu.Lock()
+			defer mu.Unlock()
+			if len(asked) != 1 || asked[0] != "which colour?" {
+				t.Errorf("the client was asked %q, want the agent's question once", asked)
+			}
+			if tc.want == "" {
+				if err == nil && !res.IsError {
+					t.Errorf("result = %+v, want the call to end input-required", res)
+				}
+				return
+			}
+			if err != nil || res.Output.Text != tc.want {
+				t.Errorf("result = %+v err = %v, want %q", res.Output, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAHeldTaskIsAnMCPTask(t *testing.T) {
+	release, stopped := make(chan struct{}), make(chan struct{})
+	tool := mcpTool(t, servedWorker(t, release, stopped))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := tool.Execute(withTasks(ctx), args("go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Task == nil {
+		t.Fatalf("result = %+v, want a task", res)
+	}
+	if !strings.Contains(res.Output.Text, "started") {
+		t.Errorf("the immediate output = %q, want the agent's answer so far", res.Output.Text)
+	}
+	close(release)
+	st := end(t, res.Task)
+	if st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.Contains(st.Result.Output.Text, "the answer is 42") {
+		t.Errorf("the task ended %+v, want completed with the late answer", st)
+	}
+}
+
+func TestCancellingTheMCPTaskCancelsTheA2ATask(t *testing.T) {
+	release, stopped := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	tool := mcpTool(t, servedWorker(t, release, stopped))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := tool.Execute(withTasks(ctx), args("go"))
+	if err != nil || res.Task == nil {
+		t.Fatalf("result = %+v err = %v, want a task", res, err)
+	}
+	if err := res.Task.Cancel(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("the agent's work was left running")
+	}
+	if st := end(t, res.Task); st.Status != agenttool.TaskCancelled {
+		t.Errorf("the task ended %+v, want cancelled", st)
+	}
+}
+
+func TestStreamedTextArrivesAsProgress(t *testing.T) {
+	cfg := agentturn.Config{Name: "Echo", Model: &echo.Adapter{}, ModelName: "remote"}
+	tool := mcpTool(t, bridge(t, a2asrv.NewHandler(fronta2a.New(cfg)), fronta2a.AgentCard(context.Background(), cfg, "", "")))
+	var mu sync.Mutex
+	var updates []agenttool.Result
+	call := args("ping")
+	call.OnUpdate = func(r agenttool.Result) {
+		mu.Lock()
+		updates = append(updates, r)
+		mu.Unlock()
+	}
+	res, err := tool.Execute(context.Background(), call)
+	if err != nil || res.Output.Text != "ping" {
+		t.Fatalf("result = %+v err = %v", res.Output, err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(updates)
+		mu.Unlock()
+		if n > 0 || time.Now().After(deadline) {
+			if n == 0 {
+				t.Fatal("no progress arrived for the streamed text")
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

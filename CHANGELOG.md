@@ -5,6 +5,15 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (experimental): nested module `front/a2amcp`, an A2A agent served
+  as an MCP tool. `Tool(client, card, opts...)` is `tools/a2a.New` whose
+  input-required questions are put to the caller's elicitor, and
+  `NewServer` serves tools over MCP with tasks on (`mcpserver.AddTasks`),
+  so a held A2A task is an MCP task, a question an elicitation and
+  streamed text progress.
+
 ## v0.0.57 - 2026-12-18
 
 - Added (experimental, agenttool RFC 0002): a tool's error result is
