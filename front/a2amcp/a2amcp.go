@@ -50,15 +50,16 @@ func (a adopting) Execute(ctx context.Context, call agenttool.Call) (agenttool.R
 	if err != nil || remote == nil {
 		return res, err
 	}
+	late.markHanded()
 	tasks, ok := agenttool.TasksFrom(ctx)
 	if !ok {
+		late.set(nil)
 		return res, nil
 	}
 	local, err := tasks.Start(ctx, func(ctx context.Context) (agenttool.Result, error) {
 		// A question the agent asks from here on is the task's to ask.
-		if ask, ok := agenttool.ElicitorFrom(ctx); ok {
-			late.set(ask)
-		}
+		ask, _ := agenttool.ElicitorFrom(ctx)
+		late.set(ask)
 		select {
 		case <-remote.Done():
 		case <-ctx.Done():
@@ -84,6 +85,7 @@ func (a adopting) Execute(ctx context.Context, call agenttool.Call) (agenttool.R
 		return agenttool.Result{}, fmt.Errorf("a2amcp: the agent's task ended %s", st.Status)
 	})
 	if err != nil {
+		late.set(nil)
 		_ = remote.Cancel(ctx)
 		return agenttool.Result{}, err
 	}
@@ -94,34 +96,73 @@ func (a adopting) Execute(ctx context.Context, call agenttool.Call) (agenttool.R
 // lateAsker holds the elicitor of the MCP task a call became, for the
 // questions the agent asks after the call returned: the call's own
 // elicitor has gone with the call, and the task's carries the question
-// through tasks/get and tasks/update.
+// through tasks/get and tasks/update. Once the call is handed, a question
+// waits for ready and is never put to the call's elicitor.
 type lateAsker struct {
-	mu  sync.Mutex
-	ask agenttool.Elicitor
+	mu     sync.Mutex
+	handed bool
+	ask    agenttool.Elicitor
+	once   sync.Once
+	init   sync.Once
+	ready  chan struct{}
 }
 
 type lateKey struct{}
 
-func (l *lateAsker) set(ask agenttool.Elicitor) {
+func (l *lateAsker) chanReady() chan struct{} {
+	l.init.Do(func() { l.ready = make(chan struct{}) })
+	return l.ready
+}
+
+// markHanded says the inner call returned a task.
+func (l *lateAsker) markHanded() {
 	l.mu.Lock()
-	l.ask = ask
+	l.handed = true
 	l.mu.Unlock()
 }
 
-func (l *lateAsker) get() agenttool.Elicitor {
+// set gives the task's elicitor, nil for none, and releases the questions
+// waiting for it. Only the first call counts.
+func (l *lateAsker) set(ask agenttool.Elicitor) {
+	l.once.Do(func() {
+		l.mu.Lock()
+		l.ask = ask
+		l.mu.Unlock()
+		close(l.chanReady())
+	})
+}
+
+// wait returns the task's elicitor once the call is handed and the task
+// has one (nil for none), and false while the call is not handed.
+func (l *lateAsker) wait(ctx context.Context) (agenttool.Elicitor, bool, error) {
+	l.mu.Lock()
+	handed := l.handed
+	l.mu.Unlock()
+	if !handed {
+		return nil, false, nil
+	}
+	select {
+	case <-l.chanReady():
+	case <-ctx.Done():
+		return nil, true, ctx.Err()
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.ask
+	return l.ask, true, nil
 }
 
 // elicit puts the agent's question to the task's elicitor once the call
 // has become a task, and before to the call's.
 func elicit(ctx context.Context, _ a2atool.TaskInfo, question *a2a.Message) ([]a2a.Part, error) {
 	var ask agenttool.Elicitor
+	handed := false
 	if l, ok := ctx.Value(lateKey{}).(*lateAsker); ok {
-		ask = l.get()
+		var err error
+		if ask, handed, err = l.wait(ctx); err != nil {
+			return nil, err
+		}
 	}
-	if ask == nil {
+	if !handed {
 		ask, _ = agenttool.ElicitorFrom(ctx)
 	}
 	if ask == nil {

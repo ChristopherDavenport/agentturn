@@ -17,6 +17,9 @@ versions may break the API.
   puts a question a held task asks after the call handed it back to
   `WithInputRequired`; `front/a2amcp` turns it on and routes the question
   through the MCP task.
+- Fixed (front/a2amcp): a question a held task asks in the first instant
+  after hand-off waits for the MCP task's elicitor and is never put to the
+  call's, which has gone.
 
 ## v0.0.57 - 2026-12-18
 

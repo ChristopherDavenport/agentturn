@@ -353,7 +353,6 @@ func TestAHeldTaskAsksAfterTheCallReturned(t *testing.T) {
 	if err != nil || res.Task == nil {
 		t.Fatalf("result = %+v err = %v, want a task", res, err)
 	}
-	time.Sleep(200 * time.Millisecond) // the task's elicitor is set once its work has started
 	close(ask)
 	var key string
 	var q agenttool.Elicitation
