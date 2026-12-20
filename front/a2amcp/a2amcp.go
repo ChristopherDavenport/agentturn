@@ -31,7 +31,7 @@ const answerSchema = `{"type":"object","properties":{"answer":{"type":"string"}}
 func Tool(client *a2aclient.Client, card *a2a.AgentCard, opts ...a2atool.Option) agenttool.Tool {
 	all := append([]a2atool.Option{a2atool.WithInputRequired(elicit)}, opts...)
 	all = append([]a2atool.Option{a2atool.WithInputRequiredAfterHandOff()}, all...)
-	return adopting{a2atool.New(client, card, all...)}
+	return &adopting{Tool: a2atool.New(client, card, all...)}
 }
 
 // adopting hands a held A2A task back as a task of the server's own.
@@ -40,11 +40,46 @@ func Tool(client *a2aclient.Client, card *a2a.AgentCard, opts ...a2atool.Option)
 // LocalTasks); the A2A tool's own handle, which is the remote task, is
 // unknown to it (mcpserver tasks.go lookup), so the bridge starts a task
 // there that follows the remote one and cancels it when it is cancelled.
-type adopting struct{ agenttool.Tool }
+type adopting struct {
+	agenttool.Tool
 
-func (a adopting) Execute(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
+	mu     sync.Mutex
+	events *mcpserver.EventType
+}
+
+// setEvents gives the tool the event type its reports are emitted to,
+// once a server serves it.
+func (a *adopting) setEvents(t *mcpserver.EventType) {
+	a.mu.Lock()
+	a.events = t
+	a.mu.Unlock()
+}
+
+// reports is the sink a served tool's further answers go to: the server's
+// event type, whose events one server's clients all poll.
+type reports struct{ t *mcpserver.EventType }
+
+func (r reports) Emit(_ context.Context, ev agenttool.EventOccurrence) error {
+	if ev.Name != a2atool.ReportEvent {
+		return nil
+	}
+	return r.t.Emit(mcpserver.Event{ID: ev.ID, Time: ev.Time, Data: ev.Data})
+}
+
+func (reports) Gap(context.Context, string) error { return nil }
+
+func (a *adopting) Execute(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
 	late := &lateAsker{}
 	ctx = context.WithValue(ctx, lateKey{}, late)
+	a.mu.Lock()
+	events := a.events
+	a.mu.Unlock()
+	if events != nil {
+		// mcpserver puts no sink on a call's context, so a served tool's
+		// reports have nowhere to go until this one; a tool used without
+		// NewServer is left as it was.
+		ctx = agenttool.ContextWithEvents(ctx, reports{events})
+	}
 	res, err := a.Tool.Execute(ctx, call)
 	remote := res.Task
 	if err != nil || remote == nil {
@@ -177,6 +212,14 @@ func elicit(ctx context.Context, info a2atool.TaskInfo, question *a2a.Message) (
 	return []a2a.Part{a2a.TextPart{Text: v.Answer}}, nil
 }
 
+// reportSchema is the payload of a report ([a2atool.ReportEvent]); the
+// members after the three required are the report's optional ones.
+const reportSchema = `{"type":"object","properties":{` +
+	`"agent":{"type":"string"},"task":{"type":"string"},"text":{"type":"string"},` +
+	`"text_cut":{"type":"object"},"context_id":{"type":"string"},"state":{"type":"string"},` +
+	`"message_id":{"type":"string"},"artifacts":{"type":"array","items":{"type":"object"}}},` +
+	`"required":["agent","task","text"],"additionalProperties":true}`
+
 // Options are what NewServer takes of the server.
 type Options struct {
 	// TaskTTL is how long an ended task is kept; zero is the mcpserver
@@ -191,7 +234,12 @@ type Options struct {
 
 // NewServer serves each tool over MCP with tasks on: a call whose tool
 // hands back a task is answered with an MCP task, and a question the
-// tool asks reaches the client as an elicitation.
+// tool asks reaches the client as an elicitation. It serves events too,
+// one emit-only, pollable type named [a2atool.ReportEvent], on which each
+// [Tool] it serves emits the further answers of a held task (see its
+// documentation for the data). The events of one server are one stream:
+// every client of the server can poll every agent's reports, so serve one
+// server per caller.
 func NewServer(name, version string, o Options, tools ...agenttool.Tool) (*sdk.Server, error) {
 	s, err := mcpserver.Options{Instructions: o.Instructions}.NewServer(name, version, tools...)
 	if err != nil {
@@ -199,6 +247,25 @@ func NewServer(name, version string, o Options, tools ...agenttool.Tool) (*sdk.S
 	}
 	if _, err := mcpserver.AddTasks(s, mcpserver.TasksOptions{TTL: o.TaskTTL, PollInterval: o.PollInterval}); err != nil {
 		return nil, err
+	}
+	ev, err := mcpserver.AddEvents(s, mcpserver.EventsOptions{})
+	if err != nil {
+		return nil, err
+	}
+	typ, err := ev.Register(mcpserver.EventDef{
+		Name:          a2atool.ReportEvent,
+		Description:   "A held A2A task's further answer, while it still waits on background work of its agent.",
+		EmitOnly:      true,
+		Delivery:      []string{mcpserver.DeliveryPoll},
+		PayloadSchema: json.RawMessage(reportSchema),
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, tl := range tools {
+		if a, ok := tl.(*adopting); ok {
+			a.setEvents(typ)
+		}
 	}
 	return s, nil
 }

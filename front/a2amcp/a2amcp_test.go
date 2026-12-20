@@ -130,6 +130,13 @@ func servedWorker(t *testing.T, release <-chan struct{}, stopped chan<- struct{}
 // client with tasks and elicitation sees.
 func mcpTool(t *testing.T, tool agenttool.Tool, opts ...mcpclient.Option) agenttool.Tool {
 	t.Helper()
+	_, tl := mcpRemote(t, tool, opts...)
+	return tl
+}
+
+// mcpRemote is mcpTool with the client too.
+func mcpRemote(t *testing.T, tool agenttool.Tool, opts ...mcpclient.Option) (*mcpclient.Remote, agenttool.Tool) {
+	t.Helper()
 	srv, err := a2amcp.NewServer("a2a", "0", a2amcp.Options{PollInterval: 100 * time.Millisecond}, tool)
 	if err != nil {
 		t.Fatal(err)
@@ -141,18 +148,18 @@ func mcpTool(t *testing.T, tool agenttool.Tool, opts ...mcpclient.Option) agentt
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ss.Close() })
-	r, err := mcpclient.Connect(ctx, ct, append([]mcpclient.Option{mcpclient.WithTasks(), mcpclient.WithElicitation()}, opts...)...)
+	r, err := mcpclient.Connect(ctx, ct, append([]mcpclient.Option{mcpclient.WithTasks(), mcpclient.WithElicitation(), mcpclient.WithEvents()}, opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = r.Close() })
 	for _, tl := range r.Tools() {
 		if strings.HasSuffix(tl.Name(), "agent") {
-			return tl
+			return r, tl
 		}
 	}
 	t.Fatalf("no tool named agent among %d", len(r.Tools()))
-	return nil
+	return nil, nil
 }
 
 func args(input string) agenttool.Call {
