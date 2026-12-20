@@ -24,6 +24,11 @@ versions may break the API.
   schema gains an optional `conversation` label, and the same label
   continues one A2A context, a new label starts another; omitted is the
   default conversation as before.
+- Added (tools/a2a): `TaskInfo.Handed`, set on the info a
+  `WithInputRequired` hook is given when the call that started the task
+  has handed it back. `front/a2amcp` uses it to send such a question to
+  the MCP task's elicitor, which closes the window before the call's own
+  `Execute` returns.
 
 ## v0.0.57 - 2026-12-18
 

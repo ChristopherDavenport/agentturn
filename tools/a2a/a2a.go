@@ -116,6 +116,11 @@ type TaskInfo struct {
 	TaskID    a2a.TaskID
 	ContextID string
 	State     a2a.TaskState
+	// Handed is whether the call that started this task has handed it
+	// back (agenttool.Result.Task), so a question is no longer the call's
+	// to ask. It is set only on the info a [WithInputRequired] hook is
+	// given; a result's Details are false, where the call returned.
+	Handed bool
 	// RecordErr is a failure to write the call's [Callee] record after
 	// the remote agent had answered: the answer is returned, and a host
 	// learns here that the record does not name the callee.
@@ -617,7 +622,7 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 		if r.inputRequired == nil {
 			break
 		}
-		info := TaskInfo{TaskID: out.taskID, ContextID: out.contextID, State: out.state}
+		info := TaskInfo{TaskID: out.taskID, ContextID: out.contextID, State: out.state, Handed: c.handed}
 		question := out.status
 		if question == nil {
 			question = a2a.NewMessageForTask(a2a.MessageRoleAgent, a2a.TaskInfo{TaskID: out.taskID, ContextID: out.contextID})
