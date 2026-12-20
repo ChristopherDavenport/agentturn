@@ -12,6 +12,7 @@ import (
 	"github.com/ChristopherDavenport/agenttool/mcpserver"
 	"github.com/ChristopherDavenport/agentturn"
 	a2atool "github.com/ChristopherDavenport/agentturn/tools/a2a"
+	"github.com/ChristopherDavenport/openresponses"
 	"github.com/a2aproject/a2a-go/a2a"
 	"github.com/a2aproject/a2a-go/a2aclient"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -28,35 +29,38 @@ const answerSchema = `{"type":"object","properties":{"answer":{"type":"string"}}
 // cancels, the call ends input-required as it would without a hook
 // ([agentturn.ErrInputRequired]). opts come after the hook, so a caller's
 // [a2atool.WithInputRequired] replaces it.
+//
+// The result is the tools/a2a tool itself, so a harness that calls it in
+// process gets what tools/a2a gives it: its own task handle, whose ID is
+// the A2A task's, and, for a question asked after the call handed the task
+// back, a task that ends input-required. Only [NewServer] wraps the tool,
+// to serve a held task as an MCP task, and the questions of a handed task
+// go through that task.
 func Tool(client *a2aclient.Client, card *a2a.AgentCard, opts ...a2atool.Option) agenttool.Tool {
-	all := append([]a2atool.Option{a2atool.WithInputRequired(elicit)}, opts...)
-	all = append([]a2atool.Option{a2atool.WithInputRequiredAfterHandOff()}, all...)
-	return &adopting{Tool: a2atool.New(client, card, all...)}
+	all := append([]a2atool.Option{a2atool.WithInputRequiredAfterHandOff(), a2atool.WithInputRequired(elicit)}, opts...)
+	return a2atool.New(client, card, all...)
 }
 
-// adopting hands a held A2A task back as a task of the server's own.
-// mcpserver answers tasks/get and tasks/cancel only for tasks it started
-// itself, through the [agenttool.Tasks] on the call's context (its
-// LocalTasks); the A2A tool's own handle, which is the remote task, is
-// unknown to it (mcpserver tasks.go lookup), so the bridge starts a task
-// there that follows the remote one and cancels it when it is cancelled.
-type adopting struct {
+// served is a tool as one server serves it. Nothing here changes the
+// tool: a value given to two servers is two served values, each with its
+// own event type.
+//
+// The local-task wrapping goes when mcpserver adopts a tool's own task:
+// it answers tasks/get and tasks/cancel only for tasks it started itself,
+// through the [agenttool.Tasks] on the call's context (its LocalTasks),
+// and the A2A tool's own handle, the remote task, is unknown to it
+// (mcpserver tasks.go lookup). So the bridge starts a task there that
+// follows the remote one and cancels it when it is cancelled.
+type served struct {
 	agenttool.Tool
-
-	mu     sync.Mutex
 	events *mcpserver.EventType
 }
 
-// setEvents gives the tool the event type its reports are emitted to,
-// once a server serves it.
-func (a *adopting) setEvents(t *mcpserver.EventType) {
-	a.mu.Lock()
-	a.events = t
-	a.mu.Unlock()
-}
+// Sequential keeps the tool's own answer.
+func (s *served) Sequential() bool { return agenttool.IsSequential(s.Tool) }
 
 // reports is the sink a served tool's further answers go to: the server's
-// event type, whose events one server's clients all poll.
+// event type.
 type reports struct{ t *mcpserver.EventType }
 
 func (r reports) Emit(_ context.Context, ev agenttool.EventOccurrence) error {
@@ -68,21 +72,18 @@ func (r reports) Emit(_ context.Context, ev agenttool.EventOccurrence) error {
 
 func (reports) Gap(context.Context, string) error { return nil }
 
-func (a *adopting) Execute(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
+func (s *served) Execute(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
 	late := &lateAsker{}
 	ctx = context.WithValue(ctx, lateKey{}, late)
-	a.mu.Lock()
-	events := a.events
-	a.mu.Unlock()
-	if events != nil {
-		// mcpserver puts no sink on a call's context, so a served tool's
-		// reports have nowhere to go until this one; a tool used without
-		// NewServer is left as it was.
-		ctx = agenttool.ContextWithEvents(ctx, reports{events})
+	if _, ok := agenttool.EventsFrom(ctx); !ok {
+		// mcpserver puts no sink on a call's context, so the tool's
+		// reports have nowhere to go until this one.
+		ctx = agenttool.ContextWithEvents(ctx, reports{s.events})
 	}
-	res, err := a.Tool.Execute(ctx, call)
+	res, err := s.Tool.Execute(ctx, call)
 	remote := res.Task
 	if err != nil || remote == nil {
+		late.set(nil)
 		return res, err
 	}
 	tasks, ok := agenttool.TasksFrom(ctx)
@@ -94,37 +95,56 @@ func (a *adopting) Execute(ctx context.Context, call agenttool.Call) (agenttool.
 		// A question the agent asks from here on is the task's to ask.
 		ask, _ := agenttool.ElicitorFrom(ctx)
 		late.set(ask)
-		select {
-		case <-remote.Done():
-		case <-ctx.Done():
-			_ = remote.Cancel(context.WithoutCancel(ctx))
-			select {
-			case <-remote.Done():
-			case <-time.After(10 * time.Second):
-			}
-			return agenttool.Result{}, ctx.Err()
-		}
-		st, err := remote.State(ctx)
-		if err != nil {
-			return agenttool.Result{}, err
-		}
-		switch {
-		case st.Result != nil:
-			return *st.Result, st.Err
-		case st.Err != nil:
-			return agenttool.Result{}, st.Err
-		case st.Status == agenttool.TaskCancelled:
-			return agenttool.Result{}, context.Canceled
-		}
-		return agenttool.Result{}, fmt.Errorf("a2amcp: the agent's task ended %s", st.Status)
+		return follow(ctx, remote)
 	})
 	if err != nil {
 		late.set(nil)
-		_ = remote.Cancel(ctx)
-		return agenttool.Result{}, err
+		_ = remote.Cancel(context.WithoutCancel(ctx))
+		out := res.Output.Text
+		if out != "" {
+			out += "\n\n"
+		}
+		out += "[the agent's task could not be kept as a task here and was cancelled: " + err.Error() + "]"
+		return agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: out}, IsError: true}, nil
 	}
 	res.Task = local
 	return res, nil
+}
+
+// follow is the work of the local task: it ends as the remote task ends.
+// agenttool maps a task function's return to a status by the function's
+// context alone (agenttool/task.go:482-484): a cancelled context is
+// cancelled, a returned error is a completed task whose result is an
+// error result (:485-493), a panic is failed (:480-481). So the local
+// task is cancelled when it is cancelled, and a remote that ended
+// cancelled on its own, which tools/a2a reports as failed (tasks.go:76-78)
+// with its error saying so, ends as an error result and not as failed.
+func follow(ctx context.Context, remote agenttool.Task) (agenttool.Result, error) {
+	select {
+	case <-remote.Done():
+	case <-ctx.Done():
+		_ = remote.Cancel(context.WithoutCancel(ctx))
+		select {
+		case <-remote.Done():
+		case <-time.After(10 * time.Second):
+		}
+		return agenttool.Result{}, ctx.Err()
+	}
+	st, err := remote.State(ctx)
+	if err != nil {
+		// A read that failed after Done is tried once more.
+		st, err = remote.State(ctx)
+	}
+	if err != nil {
+		return agenttool.Result{}, err
+	}
+	switch {
+	case st.Result != nil:
+		return *st.Result, st.Err
+	case st.Err != nil:
+		return agenttool.Result{}, st.Err
+	}
+	return agenttool.Result{}, fmt.Errorf("a2amcp: the agent's task ended %s", st.Status)
 }
 
 // lateAsker holds the elicitor of the MCP task a call became, for the
@@ -176,11 +196,15 @@ func (l *lateAsker) wait(ctx context.Context) (agenttool.Elicitor, error) {
 func elicit(ctx context.Context, info a2atool.TaskInfo, question *a2a.Message) ([]a2a.Part, error) {
 	var ask agenttool.Elicitor
 	if info.Handed {
-		if l, ok := ctx.Value(lateKey{}).(*lateAsker); ok {
-			var err error
-			if ask, err = l.wait(ctx); err != nil {
-				return nil, err
-			}
+		// A task handed back to a harness that is not a server of ours
+		// has nobody to ask: the call's elicitor went with the call.
+		l, ok := ctx.Value(lateKey{}).(*lateAsker)
+		if !ok {
+			return nil, agentturn.ErrInputRequired
+		}
+		var err error
+		if ask, err = l.wait(ctx); err != nil {
+			return nil, err
 		}
 	} else {
 		ask, _ = agenttool.ElicitorFrom(ctx)
@@ -236,12 +260,13 @@ type Options struct {
 // hands back a task is answered with an MCP task, and a question the
 // tool asks reaches the client as an elicitation. It serves events too,
 // one emit-only, pollable type named [a2atool.ReportEvent], on which each
-// [Tool] it serves emits the further answers of a held task (see its
+// tool it serves emits the further answers of a held task (see its
 // documentation for the data). The events of one server are one stream:
 // every client of the server can poll every agent's reports, so serve one
 // server per caller.
 func NewServer(name, version string, o Options, tools ...agenttool.Tool) (*sdk.Server, error) {
-	s, err := mcpserver.Options{Instructions: o.Instructions}.NewServer(name, version, tools...)
+	mo := mcpserver.Options{Instructions: o.Instructions}
+	s, err := mo.NewServer(name, version)
 	if err != nil {
 		return nil, err
 	}
@@ -262,10 +287,12 @@ func NewServer(name, version string, o Options, tools ...agenttool.Tool) (*sdk.S
 	if err != nil {
 		return nil, err
 	}
-	for _, tl := range tools {
-		if a, ok := tl.(*adopting); ok {
-			a.setEvents(typ)
-		}
+	wrapped := make([]agenttool.Tool, len(tools))
+	for i, tl := range tools {
+		wrapped[i] = &served{Tool: tl, events: typ}
+	}
+	if err := mo.AddTools(s, wrapped...); err != nil {
+		return nil, err
 	}
 	return s, nil
 }

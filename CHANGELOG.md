@@ -32,6 +32,10 @@ versions may break the API.
 - Added (front/a2amcp): `NewServer` serves events and one emit-only,
   pollable type, `agent.report`, on which each served tool emits the
   further answers of a held A2A task, so an MCP client polls them.
+- Changed (front/a2amcp): `Tool` returns the `tools/a2a` tool itself, so a
+  harness that calls it in process is unchanged; `NewServer` wraps each
+  tool it serves, for the local task, the questions and the reports, and
+  mutates none, so one tool may be served by several servers.
 
 ## v0.0.57 - 2026-12-18
 

@@ -426,3 +426,138 @@ func TestTheConversationArgumentTravelsThroughMCP(t *testing.T) {
 		t.Errorf("contexts a %q %q, b %q: want one per label, each continued", a1, a2, b1)
 	}
 }
+
+// TestInProcessAHandedBackTaskIsTheA2ATask: used directly by a harness
+// with tasks, the tool hands back its own task, whose ID is the A2A task's,
+// and a question it asks after hand-off ends it input-required, as the
+// tool did before the option existed.
+func TestInProcessAHandedBackTaskIsTheA2ATask(t *testing.T) {
+	ask := make(chan struct{})
+	tool := bridge(t, a2asrv.NewHandler(holdsThenAsks{ask: ask}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := tool.Execute(withTasks(ctx), args("paint"))
+	if err != nil || res.Task == nil {
+		t.Fatalf("result = %+v err = %v, want a task", res, err)
+	}
+	info, ok := res.Details.(a2atool.TaskInfo)
+	if !ok || res.Task.ID() != string(info.TaskID) || info.TaskID == "" {
+		t.Errorf("task id %q, details %+v: want the A2A task's id", res.Task.ID(), res.Details)
+	}
+	if _, ok := tool.(interface{ Sequential() bool }); !ok {
+		t.Errorf("the tool %T lost its Sequential method", tool)
+	}
+	close(ask)
+	st := end(t, res.Task)
+	if st.Status == agenttool.TaskCompleted || !strings.Contains(st.Message+errText(st.Err), "input") {
+		t.Errorf("the task ended %+v, want it to end saying it waits on input", st)
+	}
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// TestOneToolServedByTwoServersReportsToEach: the tool is not changed by
+// being served, so a value given to two servers reports to the server
+// whose client made the call.
+func TestOneToolServedByTwoServersReportsToEach(t *testing.T) {
+	release := map[string]chan struct{}{"a": make(chan struct{}), "forever": make(chan struct{})}
+	tool := jobsAgent(t, release, "a", "forever")
+	remoteA, toolA := mcpRemote(t, tool)
+	remoteB, _ := mcpRemote(t, tool)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	firstA, err := remoteA.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstB, err := remoteB.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := toolA.Execute(withTasks(ctx), args("go")); err != nil {
+		t.Fatal(err)
+	}
+	close(release["a"])
+	waitReports(t, ctx, remoteA, firstA.Cursor, 1)
+	time.Sleep(200 * time.Millisecond) // a report that wrongly went to B would have arrived by now
+	p, err := remoteB.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent, Cursor: firstB.Cursor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Events) != 0 {
+		t.Errorf("the second server got %d reports of a call made through the first", len(p.Events))
+	}
+	close(release["forever"])
+}
+
+// waitReports polls from cursor until n reports have arrived, and returns
+// them.
+func waitReports(t *testing.T, ctx context.Context, r *mcpclient.Remote, cursor *string, n int) []mcpclient.EventOccurrence {
+	t.Helper()
+	var got []mcpclient.EventOccurrence
+	for deadline := time.Now().Add(15 * time.Second); len(got) < n; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("polled %d reports, want %d", len(got), n)
+		}
+		p, err := r.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent, Cursor: cursor})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cursor = p.Cursor
+		got = append(got, p.Events...)
+	}
+	return got
+}
+
+// holdsThenCancels is a remote agent that holds its task open and then
+// ends it cancelled on its own, once stop closes.
+type holdsThenCancels struct{ stop <-chan struct{} }
+
+func (h holdsThenCancels) Execute(ctx context.Context, rc *a2asrv.RequestContext, q eventqueue.Queue) error {
+	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: "working"})
+	msg.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+	if err := q.Write(ctx, a2a.NewStatusUpdateEvent(rc, a2a.TaskStateWorking, msg)); err != nil {
+		return err
+	}
+	select {
+	case <-h.stop:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateCanceled, nil)
+	ev.Final = true
+	return q.Write(ctx, ev)
+}
+
+func (holdsThenCancels) Cancel(ctx context.Context, rc *a2asrv.RequestContext, q eventqueue.Queue) error {
+	ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateCanceled, nil)
+	ev.Final = true
+	return q.Write(ctx, ev)
+}
+
+// TestARemoteThatEndedCancelledOnItsOwnIsAnErrorResultNotAFailure:
+// tools/a2a ends a remote task that was cancelled by someone else as
+// failed (remoteTask.end, tasks.go:76-78), with no way to tell it from
+// another failure, and a task function can end cancelled only through its
+// own context (agenttool/task.go:482-484). The local task is completed
+// with an error result saying the agent's task was canceled.
+func TestARemoteThatEndedCancelledOnItsOwnIsAnErrorResultNotAFailure(t *testing.T) {
+	stop := make(chan struct{})
+	tool := mcpTool(t, bridge(t, a2asrv.NewHandler(holdsThenCancels{stop: stop}), &a2a.AgentCard{Name: "Quitter", Capabilities: a2a.AgentCapabilities{Streaming: true}}))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := tool.Execute(withTasks(ctx), args("go"))
+	if err != nil || res.Task == nil {
+		t.Fatalf("result = %+v err = %v, want a task", res, err)
+	}
+	close(stop)
+	st := end(t, res.Task)
+	if st.Status == agenttool.TaskFailed || !strings.Contains(errText(st.Err), "canceled") {
+		t.Errorf("the task ended %+v, want an error result that says the agent's task was canceled", st)
+	}
+}

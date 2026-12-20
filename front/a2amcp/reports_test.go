@@ -106,19 +106,7 @@ func TestAHeldTasksFurtherAnswerIsAnMCPEvent(t *testing.T) {
 		t.Fatalf("result = %+v err = %v, want a task", res, err)
 	}
 	close(release["a"])
-	var got []mcpclient.EventOccurrence
-	cursor := first.Cursor
-	for deadline := time.Now().Add(15 * time.Second); len(got) == 0 && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-		p, err := remote.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent, Cursor: cursor})
-		if err != nil {
-			t.Fatal(err)
-		}
-		cursor = p.Cursor
-		got = append(got, p.Events...)
-	}
-	if len(got) != 1 {
-		t.Fatalf("polled %d reports, want 1", len(got))
-	}
+	got := waitReports(t, ctx, remote, first.Cursor, 1)
 	var data map[string]any
 	if err := json.Unmarshal(got[0].Data, &data); err != nil {
 		t.Fatal(err)
