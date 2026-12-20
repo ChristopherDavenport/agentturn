@@ -232,3 +232,25 @@ func TestLabelsOfAScopeAreCapped(t *testing.T) {
 		t.Errorf("another scope has its own cap: %v", err)
 	}
 }
+
+func TestForgettingAScopeDropsItsLabelsAlone(t *testing.T) {
+	client, card := serve(t, &contextual{}, nil)
+	tool := New(client, card, WithConversations())
+	one := ContextWithConversationScope(context.Background(), "one")
+	two := ContextWithConversationScope(context.Background(), "two")
+	a1, _ := sayIn(one, tool, "main")
+	b1, _ := sayIn(two, tool, "main")
+	ForgetConversationScope(tool, "one")
+	r := tool.(*remote)
+	if conversationLabels(r, "one") != 0 || conversationLabels(r, "two") != 1 {
+		t.Errorf("labels left: one %d, two %d; want 0 and 1", conversationLabels(r, "one"), conversationLabels(r, "two"))
+	}
+	a2, _ := sayIn(one, tool, "main")
+	b2, _ := sayIn(two, tool, "main")
+	if a2 == a1 || b2 != b1 {
+		t.Errorf("after forgetting scope one: one %q then %q, two %q then %q; want a new context for one and the old for two", a1, a2, b1, b2)
+	}
+	// A tool made without the option, and one that is not ours, are left alone.
+	ForgetConversationScope(New(client, card), "one")
+	ForgetConversationScope(agenttool.NewFunc("x", "", nil, func(context.Context, agenttool.Call) (agenttool.Result, error) { return agenttool.Result{}, nil }), "one")
+}

@@ -617,3 +617,23 @@ func TestAQuestionNobodyAnswersIsGivenUp(t *testing.T) {
 		t.Errorf("the task ended %+v, want it to end saying it waits on input", st)
 	}
 }
+
+func TestALaterSessionDoesNotInheritAnEndedSessionsConversation(t *testing.T) {
+	tool := bridge(t, a2asrv.NewHandler(contextual{}), &a2a.AgentCard{Name: "Ctx", Capabilities: a2a.AgentCapabilities{Streaming: true}}, a2atool.WithConversations())
+	srv := newServer(t, tool)
+	say := func(tl agenttool.Tool) string {
+		b, _ := json.Marshal(map[string]string{"input": "hi", "conversation": "main"})
+		res, err := tl.Execute(context.Background(), agenttool.Call{ID: "c", Args: b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Output.Text
+	}
+	first, one := connect(t, srv)
+	a1 := say(one)
+	_ = first.Close()
+	_, two := connect(t, srv)
+	if b1 := say(two); b1 == a1 {
+		t.Errorf("a later session got the ended session's context %q", a1)
+	}
+}

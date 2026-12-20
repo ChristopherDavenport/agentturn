@@ -2,6 +2,8 @@ package a2amcp
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,6 +58,58 @@ type served struct {
 	agenttool.Tool
 	events    *mcpserver.EventType
 	askWithin time.Duration
+	scopes    *scopes
+}
+
+// scopesHook, set by a test, is given each server's scopes.
+var scopesHook func(*scopes)
+
+// scopes gives each session of one server a conversation scope of its
+// own: 128 random bits, made when the server first sees the session and
+// dropped when the session ends, so nothing a later session could meet
+// outlives the session it was made for. The session's own id or pointer is
+// never the scope: the pointer is unique only while the session lives
+// (mcpserver/mcp.go:320-325).
+type scopes struct {
+	mu    sync.Mutex
+	byses map[*sdk.ServerSession]string
+	tools []agenttool.Tool
+}
+
+func (r *scopes) of(s *sdk.ServerSession) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if id, ok := r.byses[s]; ok {
+		return id
+	}
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("a2amcp: no randomness: " + err.Error())
+	}
+	id := hex.EncodeToString(b[:])
+	if r.byses == nil {
+		r.byses = map[*sdk.ServerSession]string{}
+	}
+	r.byses[s] = id
+	// Wait returns once the connection is closed, by either side
+	// (go-sdk mcp/server.go ServerSession.Wait).
+	go func() {
+		_ = s.Wait()
+		r.mu.Lock()
+		delete(r.byses, s)
+		r.mu.Unlock()
+		for _, tl := range r.tools {
+			a2atool.ForgetConversationScope(tl, id)
+		}
+	}()
+	return id
+}
+
+// count is how many sessions hold a scope; for a test.
+func (r *scopes) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.byses)
 }
 
 // Sequential keeps the tool's own answer.
@@ -79,7 +133,7 @@ func (s *served) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 	ctx = context.WithValue(ctx, lateKey{}, late)
 	// The conversations a caller names are that caller's: the MCP session.
 	if session, ok := mcpserver.SessionFrom(ctx); ok {
-		ctx = a2atool.ContextWithConversationScope(ctx, sessionScope(session))
+		ctx = a2atool.ContextWithConversationScope(ctx, s.scopes.of(session))
 	}
 	if _, ok := agenttool.EventsFrom(ctx); !ok {
 		// mcpserver puts no sink on a call's context, so the tool's
@@ -115,17 +169,6 @@ func (s *served) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 	}
 	res.Task = local
 	return res, nil
-}
-
-// sessionScope names a session for what the bridge keeps for it: the
-// session's ID where the transport has one (Streamable HTTP, which sets it
-// in mcpserver/mcp.go SessionID), else the session's pointer, unique to
-// the connection while it lives (mcpserver/mcp.go SessionFrom).
-func sessionScope(s *sdk.ServerSession) string {
-	if id := s.ID(); id != "" {
-		return id
-	}
-	return fmt.Sprintf("%p", s)
 }
 
 // follow is the work of the local task: it ends as the remote task ends.
@@ -330,9 +373,13 @@ func NewServer(name, version string, o Options, tools ...agenttool.Tool) (*sdk.S
 	if askWithin <= 0 {
 		askWithin = DefaultAskWithin
 	}
+	sc := &scopes{tools: tools}
+	if scopesHook != nil {
+		scopesHook(sc)
+	}
 	wrapped := make([]agenttool.Tool, len(tools))
 	for i, tl := range tools {
-		wrapped[i] = &served{Tool: tl, events: typ, askWithin: askWithin}
+		wrapped[i] = &served{Tool: tl, events: typ, askWithin: askWithin, scopes: sc}
 	}
 	if err := mo.AddTools(s, wrapped...); err != nil {
 		return nil, err
