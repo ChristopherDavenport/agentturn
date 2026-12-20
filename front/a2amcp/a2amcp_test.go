@@ -303,3 +303,86 @@ func TestStreamedTextArrivesAsProgress(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// holdsThenAsks is a remote agent that holds its task open (the status
+// front/a2a writes for a task waiting on background work), then, once
+// ask closes, asks for a colour, and answers with it on the next message.
+type holdsThenAsks struct{ ask <-chan struct{} }
+
+func (h holdsThenAsks) Execute(ctx context.Context, rc *a2asrv.RequestContext, q eventqueue.Queue) error {
+	if rc.StoredTask != nil {
+		var said []string
+		for _, p := range rc.Message.Parts {
+			if t, ok := p.(a2a.TextPart); ok {
+				said = append(said, t.Text)
+			}
+		}
+		ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateCompleted, a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: "painted " + strings.Join(said, "")}))
+		ev.Final = true
+		return q.Write(ctx, ev)
+	}
+	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: "working"})
+	msg.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+	if err := q.Write(ctx, a2a.NewStatusUpdateEvent(rc, a2a.TaskStateWorking, msg)); err != nil {
+		return err
+	}
+	select {
+	case <-h.ask:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateInputRequired, a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: "which colour?"}))
+	ev.Final = true
+	return q.Write(ctx, ev)
+}
+
+func (holdsThenAsks) Cancel(ctx context.Context, rc *a2asrv.RequestContext, q eventqueue.Queue) error {
+	ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateCanceled, nil)
+	ev.Final = true
+	return q.Write(ctx, ev)
+}
+
+// TestAHeldTaskAsksAfterTheCallReturned: the question goes through the
+// MCP task, as input_required, and tasks/update answers it.
+func TestAHeldTaskAsksAfterTheCallReturned(t *testing.T) {
+	ask := make(chan struct{})
+	tool := mcpTool(t, bridge(t, a2asrv.NewHandler(holdsThenAsks{ask: ask}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}}))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := tool.Execute(withTasks(ctx), args("paint"))
+	if err != nil || res.Task == nil {
+		t.Fatalf("result = %+v err = %v, want a task", res, err)
+	}
+	time.Sleep(200 * time.Millisecond) // the task's elicitor is set once its work has started
+	close(ask)
+	var key string
+	var q agenttool.Elicitation
+	deadline := time.Now().Add(10 * time.Second)
+	for key == "" && time.Now().Before(deadline) {
+		st, err := res.Task.State(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Status == agenttool.TaskFailed || st.Status == agenttool.TaskCompleted {
+			t.Fatalf("the task ended %+v before it asked", st)
+		}
+		for k, v := range st.Questions {
+			key, q = k, v
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if key == "" || q.Message != "which colour?" {
+		t.Fatalf("the task asked %q (%+v), want the agent's question", key, q)
+	}
+	ans, ok := res.Task.(agenttool.TaskAnswerer)
+	if !ok {
+		t.Fatalf("the task %T cannot be answered", res.Task)
+	}
+	if err := ans.Answer(ctx, key, agenttool.Answer{Action: agenttool.ActionAccept, Content: json.RawMessage(`{"answer":"blue"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	st := end(t, res.Task)
+	if st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.Contains(st.Result.Output.Text, "painted blue") {
+		t.Errorf("the task ended %+v, want completed with the agent's answer", st)
+	}
+}

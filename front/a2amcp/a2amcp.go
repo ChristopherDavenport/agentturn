@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ChristopherDavenport/agenttool"
@@ -29,6 +30,7 @@ const answerSchema = `{"type":"object","properties":{"answer":{"type":"string"}}
 // [a2atool.WithInputRequired] replaces it.
 func Tool(client *a2aclient.Client, card *a2a.AgentCard, opts ...a2atool.Option) agenttool.Tool {
 	all := append([]a2atool.Option{a2atool.WithInputRequired(elicit)}, opts...)
+	all = append([]a2atool.Option{a2atool.WithInputRequiredAfterHandOff()}, all...)
 	return adopting{a2atool.New(client, card, all...)}
 }
 
@@ -41,6 +43,8 @@ func Tool(client *a2aclient.Client, card *a2a.AgentCard, opts ...a2atool.Option)
 type adopting struct{ agenttool.Tool }
 
 func (a adopting) Execute(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
+	late := &lateAsker{}
+	ctx = context.WithValue(ctx, lateKey{}, late)
 	res, err := a.Tool.Execute(ctx, call)
 	remote := res.Task
 	if err != nil || remote == nil {
@@ -51,6 +55,10 @@ func (a adopting) Execute(ctx context.Context, call agenttool.Call) (agenttool.R
 		return res, nil
 	}
 	local, err := tasks.Start(ctx, func(ctx context.Context) (agenttool.Result, error) {
+		// A question the agent asks from here on is the task's to ask.
+		if ask, ok := agenttool.ElicitorFrom(ctx); ok {
+			late.set(ask)
+		}
 		select {
 		case <-remote.Done():
 		case <-ctx.Done():
@@ -83,10 +91,40 @@ func (a adopting) Execute(ctx context.Context, call agenttool.Call) (agenttool.R
 	return res, nil
 }
 
-// elicit puts the agent's question to the caller's elicitor.
+// lateAsker holds the elicitor of the MCP task a call became, for the
+// questions the agent asks after the call returned: the call's own
+// elicitor has gone with the call, and the task's carries the question
+// through tasks/get and tasks/update.
+type lateAsker struct {
+	mu  sync.Mutex
+	ask agenttool.Elicitor
+}
+
+type lateKey struct{}
+
+func (l *lateAsker) set(ask agenttool.Elicitor) {
+	l.mu.Lock()
+	l.ask = ask
+	l.mu.Unlock()
+}
+
+func (l *lateAsker) get() agenttool.Elicitor {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.ask
+}
+
+// elicit puts the agent's question to the task's elicitor once the call
+// has become a task, and before to the call's.
 func elicit(ctx context.Context, _ a2atool.TaskInfo, question *a2a.Message) ([]a2a.Part, error) {
-	ask, ok := agenttool.ElicitorFrom(ctx)
-	if !ok {
+	var ask agenttool.Elicitor
+	if l, ok := ctx.Value(lateKey{}).(*lateAsker); ok {
+		ask = l.get()
+	}
+	if ask == nil {
+		ask, _ = agenttool.ElicitorFrom(ctx)
+	}
+	if ask == nil {
 		return nil, agentturn.ErrInputRequired
 	}
 	var texts []string

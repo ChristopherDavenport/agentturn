@@ -13,6 +13,10 @@ versions may break the API.
   `NewServer` serves tools over MCP with tasks on (`mcpserver.AddTasks`),
   so a held A2A task is an MCP task, a question an elicitation and
   streamed text progress.
+- Added (tools/a2a): `WithInputRequiredAfterHandOff()`, off by default,
+  puts a question a held task asks after the call handed it back to
+  `WithInputRequired`; `front/a2amcp` turns it on and routes the question
+  through the MCP task.
 
 ## v0.0.57 - 2026-12-18
 

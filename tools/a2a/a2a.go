@@ -289,6 +289,16 @@ type InputRequired func(ctx context.Context, info TaskInfo, question *a2a.Messag
 // does, unless the callee is a peer.
 func WithInputRequired(fn InputRequired) Option { return func(r *remote) { r.inputRequired = fn } }
 
+// WithInputRequiredAfterHandOff has a question the remote agent asks
+// after the call handed its task back (agenttool.Result.Task) put to
+// [WithInputRequired] too, where it ends the task as failed, saying what
+// it waits on. The hook runs in the background, on a context that carries
+// the call's values and is cancelled by the task's cancel: it is for a
+// harness whose task can carry a question, and for the hook to find the
+// elicitor of that task, since the call's own has gone with the call. Off
+// by default.
+func WithInputRequiredAfterHandOff() Option { return func(r *remote) { r.askAfterHandOff = true } }
+
 // WithAskCaller answers a task that waits only on calls the remote
 // agent's own policy escalated to its caller, as front/a2a's
 // WithEscalation puts them (the status message's
@@ -491,10 +501,12 @@ type remote struct {
 	sequential    bool
 	peer          bool
 	inputRequired InputRequired
-	inputRounds   int
-	detach        func(callID string, info TaskInfo, final *a2a.Task, err error)
-	pollInterval  time.Duration
-	schema        json.RawMessage
+	// askAfterHandOff is [WithInputRequiredAfterHandOff].
+	askAfterHandOff bool
+	inputRounds     int
+	detach          func(callID string, info TaskInfo, final *a2a.Task, err error)
+	pollInterval    time.Duration
+	schema          json.RawMessage
 	// agent is the remote agent's name, from its card, which a question
 	// [WithAskCaller] asks names.
 	agent     string
@@ -562,7 +574,7 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 		if out.state != a2a.TaskStateInputRequired || out.taskID == "" || rounds >= r.inputRounds {
 			break
 		}
-		if c.handed {
+		if c.handed && !r.askAfterHandOff {
 			// The call has returned, and whoever would have answered was
 			// the call's to ask: the task's end says what it waits on.
 			break
