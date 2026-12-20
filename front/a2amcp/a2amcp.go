@@ -48,6 +48,16 @@ func Tool(client *a2aclient.Client, card *a2a.AgentCard, opts ...a2atool.Option)
 // tool: a value given to two servers is two served values, each with its
 // own event type.
 //
+// Known limits:
+//   - Reports, when on, are visible to every client of the server.
+//   - A Streamable HTTP session that is never closed keeps its
+//     conversation scope and the goroutine that waits for its end.
+//   - A conversation label is not reset when the agent has dropped its
+//     context.
+//   - An agent's own cancel of its task ends as an error result, not as a
+//     cancelled task, and the artifacts of that task are not carried.
+//   - The local-task wrapping goes when mcpserver serves a tool's own task.
+//
 // The local-task wrapping goes when mcpserver adopts a tool's own task:
 // it answers tasks/get and tasks/cancel only for tasks it started itself,
 // through the [agenttool.Tasks] on the call's context (its LocalTasks),
@@ -338,7 +348,9 @@ type Options struct {
 	// before the task ends; with Reports on, each such answer is emitted
 	// as an [a2atool.ReportEvent] on an emit-only, pollable event type, so
 	// a client reads it at once. Off (the default) no event type is served
-	// and the answers are in the task's final result alone.
+	// and the answers are in the task's final result alone: with reports
+	// off a held agent's further answers are all in the final result; with
+	// them on the final result holds only the text since the last report.
 	//
 	// The limit, in plain words: every client of this server can poll every
 	// agent's reports, whoever made the call, because mcpserver cannot yet
@@ -350,13 +362,12 @@ type Options struct {
 // DefaultAskWithin is [Options.AskWithin] when it is zero.
 const DefaultAskWithin = 30 * time.Minute
 
-// NewServer serves each tool over MCP with tasks on: a call whose tool
-// hands back a task is answered with an MCP task, and a question the
-// tool asks reaches the client as an elicitation. With [Options.Reports]
-// it serves events too, one emit-only, pollable type named
-// [a2atool.ReportEvent], on which each tool it serves emits the further
-// answers of a held task; it is on (it is off by default, for the reason given
-// there).
+// NewServer serves each tool over MCP. Tasks are always on: a call whose
+// tool hands back a task is answered with an MCP task, and a question the
+// tool asks reaches the client as an elicitation. Reports are served only
+// with [Options.Reports]: then the server also serves one emit-only,
+// pollable event type, [a2atool.ReportEvent], on which each tool emits the
+// further answers of a held task. Without it no events are served.
 func NewServer(name, version string, o Options, tools ...agenttool.Tool) (*sdk.Server, error) {
 	mo := mcpserver.Options{Instructions: o.Instructions}
 	s, err := mo.NewServer(name, version)

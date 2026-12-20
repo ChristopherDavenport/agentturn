@@ -6,8 +6,9 @@
 // an MCP task (a handle now, the result later, cancel); an input-required
 // question is an MCP elicitation put to the caller; streamed text is
 // progress. A held task's further answers are events too, when
-// [Options.Reports] is on, which is for a server with one caller. The package adds no protocol of its own: it joins tools/a2a
-// and agenttool/mcpserver.
+// [Options.Reports] is on, which is for a server with one caller. The
+// package adds no protocol of its own: it joins tools/a2a and
+// agenttool/mcpserver.
 //
 // Experimental: it follows the experimental task and elicitation wires
 // of agenttool and may change in a minor version.
