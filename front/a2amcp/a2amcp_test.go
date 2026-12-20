@@ -143,7 +143,12 @@ func mcpRemote(t *testing.T, tool agenttool.Tool, opts ...mcpclient.Option) (*mc
 // newServer serves tool over MCP.
 func newServer(t *testing.T, tool agenttool.Tool) *sdk.Server {
 	t.Helper()
-	srv, err := a2amcp.NewServer("a2a", "0", a2amcp.Options{PollInterval: 100 * time.Millisecond}, tool)
+	return newServerWith(t, a2amcp.Options{PollInterval: 100 * time.Millisecond}, tool)
+}
+
+func newServerWith(t *testing.T, o a2amcp.Options, tool agenttool.Tool) *sdk.Server {
+	t.Helper()
+	srv, err := a2amcp.NewServer("a2a", "0", o, tool)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -590,5 +595,25 @@ func TestConversationsBelongToTheMCPSessionThatNamedThem(t *testing.T) {
 	a1, b1, a2, b2 := say(one), say(two), say(one), say(two)
 	if a1 == b1 || a1 != a2 || b1 != b2 {
 		t.Errorf("client one %q %q, client two %q %q: want each its own context, each continued", a1, a2, b1, b2)
+	}
+}
+
+// TestAQuestionNobodyAnswersIsGivenUp: a question after hand-off that the
+// client never answers is given up after AskWithin, and the task ends
+// saying what it waits on.
+func TestAQuestionNobodyAnswersIsGivenUp(t *testing.T) {
+	ask := make(chan struct{})
+	tool := bridge(t, a2asrv.NewHandler(holdsThenAsks{ask: ask}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}})
+	_, mcpt := connect(t, newServerWith(t, a2amcp.Options{PollInterval: 100 * time.Millisecond, AskWithin: 300 * time.Millisecond}, tool))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := mcpt.Execute(withTasks(ctx), args("paint"))
+	if err != nil || res.Task == nil {
+		t.Fatalf("result = %+v err = %v, want a task", res, err)
+	}
+	close(ask)
+	st := end(t, res.Task)
+	if !strings.Contains(st.Message+errText(st.Err), "needs more input") {
+		t.Errorf("the task ended %+v, want it to end saying it waits on input", st)
 	}
 }

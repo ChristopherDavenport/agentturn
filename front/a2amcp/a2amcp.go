@@ -3,6 +3,7 @@ package a2amcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -53,7 +54,8 @@ func Tool(client *a2aclient.Client, card *a2a.AgentCard, opts ...a2atool.Option)
 // follows the remote one and cancels it when it is cancelled.
 type served struct {
 	agenttool.Tool
-	events *mcpserver.EventType
+	events    *mcpserver.EventType
+	askWithin time.Duration
 }
 
 // Sequential keeps the tool's own answer.
@@ -73,7 +75,7 @@ func (r reports) Emit(_ context.Context, ev agenttool.EventOccurrence) error {
 func (reports) Gap(context.Context, string) error { return nil }
 
 func (s *served) Execute(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
-	late := &lateAsker{}
+	late := &lateAsker{within: s.askWithin}
 	ctx = context.WithValue(ctx, lateKey{}, late)
 	// The conversations a caller names are that caller's: the MCP session.
 	if session, ok := mcpserver.SessionFrom(ctx); ok {
@@ -169,11 +171,13 @@ func follow(ctx context.Context, remote agenttool.Task) (agenttool.Result, error
 // the handed call's ([a2atool.TaskInfo.Handed]) waits for ready and is
 // never put to the call's elicitor.
 type lateAsker struct {
-	mu    sync.Mutex
-	ask   agenttool.Elicitor
-	once  sync.Once
-	init  sync.Once
-	ready chan struct{}
+	// within is how long a question waits for the client's answer.
+	within time.Duration
+	mu     sync.Mutex
+	ask    agenttool.Elicitor
+	once   sync.Once
+	init   sync.Once
+	ready  chan struct{}
 }
 
 type lateKey struct{}
@@ -235,8 +239,20 @@ func elicit(ctx context.Context, info a2atool.TaskInfo, question *a2a.Message) (
 			}
 		}
 	}
+	if info.Handed {
+		if l, ok := ctx.Value(lateKey{}).(*lateAsker); ok && l.within > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, l.within)
+			defer cancel()
+		}
+	}
 	ans, err := ask(ctx, agenttool.Elicitation{Message: strings.Join(texts, "\n"), Schema: json.RawMessage(answerSchema)})
 	if err != nil {
+		if info.Handed && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// Nobody answered in time: the task ends saying what it
+			// waits on.
+			return nil, agentturn.ErrInputRequired
+		}
 		return nil, err
 	}
 	if ans.Action != agenttool.ActionAccept {
@@ -269,7 +285,15 @@ type Options struct {
 	PollInterval time.Duration
 	// Instructions is the server's guidance for whoever uses it.
 	Instructions string
+	// AskWithin is how long a question the agent asks after its task was
+	// handed back waits for the client's answer through the task; after
+	// it the question is given up and the task ends saying what it waits
+	// on. Zero is [DefaultAskWithin].
+	AskWithin time.Duration
 }
+
+// DefaultAskWithin is [Options.AskWithin] when it is zero.
+const DefaultAskWithin = 30 * time.Minute
 
 // NewServer serves each tool over MCP with tasks on: a call whose tool
 // hands back a task is answered with an MCP task, and a question the
@@ -302,9 +326,13 @@ func NewServer(name, version string, o Options, tools ...agenttool.Tool) (*sdk.S
 	if err != nil {
 		return nil, err
 	}
+	askWithin := o.AskWithin
+	if askWithin <= 0 {
+		askWithin = DefaultAskWithin
+	}
 	wrapped := make([]agenttool.Tool, len(tools))
 	for i, tl := range tools {
-		wrapped[i] = &served{Tool: tl, events: typ}
+		wrapped[i] = &served{Tool: tl, events: typ, askWithin: askWithin}
 	}
 	if err := mo.AddTools(s, wrapped...); err != nil {
 		return nil, err

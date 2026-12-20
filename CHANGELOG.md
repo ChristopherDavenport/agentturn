@@ -38,6 +38,8 @@ versions may break the API.
   harness that calls it in process is unchanged; `NewServer` wraps each
   tool it serves, for the local task, the questions and the reports, and
   mutates none, so one tool may be served by several servers.
+  `Options.AskWithin` (default 30 minutes) gives up a question after
+  hand-off that the client never answers.
 
 ## v0.0.57 - 2026-12-18
 
