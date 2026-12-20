@@ -135,7 +135,7 @@ func (s *served) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 	if session, ok := mcpserver.SessionFrom(ctx); ok {
 		ctx = a2atool.ContextWithConversationScope(ctx, s.scopes.of(session))
 	}
-	if _, ok := agenttool.EventsFrom(ctx); !ok {
+	if _, ok := agenttool.EventsFrom(ctx); !ok && s.events != nil {
 		// mcpserver puts no sink on a call's context, so the tool's
 		// reports have nowhere to go until this one.
 		ctx = agenttool.ContextWithEvents(ctx, reports{s.events})
@@ -333,6 +333,18 @@ type Options struct {
 	// it the question is given up and the task ends saying what it waits
 	// on. Zero is [DefaultAskWithin].
 	AskWithin time.Duration
+	// Reports serves the further answers of a held task as events. An
+	// agent whose task is held open for background work may answer again
+	// before the task ends; with Reports on, each such answer is emitted
+	// as an [a2atool.ReportEvent] on an emit-only, pollable event type, so
+	// a client reads it at once. Off (the default) no event type is served
+	// and the answers are in the task's final result alone.
+	//
+	// The limit, in plain words: every client of this server can poll every
+	// agent's reports, whoever made the call, because mcpserver cannot yet
+	// tell a poll's session. Turn it on only for a server with one caller,
+	// such as stdio or in memory, until events can be scoped to a session.
+	Reports bool
 }
 
 // DefaultAskWithin is [Options.AskWithin] when it is zero.
@@ -340,12 +352,11 @@ const DefaultAskWithin = 30 * time.Minute
 
 // NewServer serves each tool over MCP with tasks on: a call whose tool
 // hands back a task is answered with an MCP task, and a question the
-// tool asks reaches the client as an elicitation. It serves events too,
-// one emit-only, pollable type named [a2atool.ReportEvent], on which each
-// tool it serves emits the further answers of a held task (see its
-// documentation for the data). The events of one server are one stream:
-// every client of the server can poll every agent's reports, so serve one
-// server per caller.
+// tool asks reaches the client as an elicitation. With [Options.Reports]
+// it serves events too, one emit-only, pollable type named
+// [a2atool.ReportEvent], on which each tool it serves emits the further
+// answers of a held task; it is on (it is off by default, for the reason given
+// there).
 func NewServer(name, version string, o Options, tools ...agenttool.Tool) (*sdk.Server, error) {
 	mo := mcpserver.Options{Instructions: o.Instructions}
 	s, err := mo.NewServer(name, version)
@@ -355,19 +366,22 @@ func NewServer(name, version string, o Options, tools ...agenttool.Tool) (*sdk.S
 	if _, err := mcpserver.AddTasks(s, mcpserver.TasksOptions{TTL: o.TaskTTL, PollInterval: o.PollInterval}); err != nil {
 		return nil, err
 	}
-	ev, err := mcpserver.AddEvents(s, mcpserver.EventsOptions{})
-	if err != nil {
-		return nil, err
-	}
-	typ, err := ev.Register(mcpserver.EventDef{
-		Name:          a2atool.ReportEvent,
-		Description:   "A held A2A task's further answer, while it still waits on background work of its agent.",
-		EmitOnly:      true,
-		Delivery:      []string{mcpserver.DeliveryPoll},
-		PayloadSchema: json.RawMessage(reportSchema),
-	})
-	if err != nil {
-		return nil, err
+	var typ *mcpserver.EventType
+	if o.Reports {
+		ev, err := mcpserver.AddEvents(s, mcpserver.EventsOptions{})
+		if err != nil {
+			return nil, err
+		}
+		typ, err = ev.Register(mcpserver.EventDef{
+			Name:          a2atool.ReportEvent,
+			Description:   "A held A2A task's further answer, while it still waits on background work of its agent.",
+			EmitOnly:      true,
+			Delivery:      []string{mcpserver.DeliveryPoll},
+			PayloadSchema: json.RawMessage(reportSchema),
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	askWithin := o.AskWithin
 	if askWithin <= 0 {

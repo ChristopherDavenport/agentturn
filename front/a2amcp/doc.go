@@ -5,7 +5,8 @@
 // the same three shapes it sees from any other server: a held A2A task is
 // an MCP task (a handle now, the result later, cancel); an input-required
 // question is an MCP elicitation put to the caller; streamed text is
-// progress. The package adds no protocol of its own: it joins tools/a2a
+// progress. A held task's further answers are events too, when
+// [Options.Reports] is on, which is for a server with one caller. The package adds no protocol of its own: it joins tools/a2a
 // and agenttool/mcpserver.
 //
 // Experimental: it follows the experimental task and elicitation wires

@@ -143,7 +143,7 @@ func mcpRemote(t *testing.T, tool agenttool.Tool, opts ...mcpclient.Option) (*mc
 // newServer serves tool over MCP.
 func newServer(t *testing.T, tool agenttool.Tool) *sdk.Server {
 	t.Helper()
-	return newServerWith(t, a2amcp.Options{PollInterval: 100 * time.Millisecond}, tool)
+	return newServerWith(t, a2amcp.Options{PollInterval: 100 * time.Millisecond, Reports: true}, tool)
 }
 
 func newServerWith(t *testing.T, o a2amcp.Options, tool agenttool.Tool) *sdk.Server {

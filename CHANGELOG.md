@@ -31,9 +31,12 @@ versions may break the API.
   has handed it back. `front/a2amcp` uses it to send such a question to
   the MCP task's elicitor, which closes the window before the call's own
   `Execute` returns.
-- Added (front/a2amcp): `NewServer` serves events and one emit-only,
-  pollable type, `agent.report`, on which each served tool emits the
-  further answers of a held A2A task, so an MCP client polls them.
+- Added (front/a2amcp): with `Options.Reports` (off by default),
+  `NewServer` serves events and one emit-only, pollable type,
+  `agent.report`, on which each served tool emits the further answers of
+  a held A2A task, so an MCP client polls them. Every client of such a
+  server can poll every agent's reports, so it is for a server with one
+  caller; without it the answers are in the task's final result.
 - Changed (front/a2amcp): `Tool` returns the `tools/a2a` tool itself, so a
   harness that calls it in process is unchanged; `NewServer` wraps each
   tool it serves, for the local task, the questions and the reports, and

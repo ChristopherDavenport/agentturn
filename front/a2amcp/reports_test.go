@@ -12,6 +12,7 @@ import (
 	"github.com/ChristopherDavenport/agenttool/mcpclient"
 	"github.com/ChristopherDavenport/agentturn"
 	fronta2a "github.com/ChristopherDavenport/agentturn/front/a2a"
+	"github.com/ChristopherDavenport/agentturn/front/a2amcp"
 	a2atool "github.com/ChristopherDavenport/agentturn/tools/a2a"
 	"github.com/ChristopherDavenport/openresponses"
 	"github.com/ChristopherDavenport/openresponses/echo"
@@ -120,6 +121,9 @@ func TestAHeldTasksFurtherAnswerIsAnMCPEvent(t *testing.T) {
 	if st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.Contains(st.Result.Output.Text, "forever done") {
 		t.Errorf("the task ended %+v, want completed with the last answer", st)
 	}
+	if strings.Contains(st.Result.Output.Text, "late: a done") {
+		t.Errorf("the final result %q repeats the answer the report carried", st.Result.Output.Text)
+	}
 }
 
 func TestAPlainCallEmitsNoEvent(t *testing.T) {
@@ -145,4 +149,31 @@ func TestAPlainCallEmitsNoEvent(t *testing.T) {
 
 func a2asrvHandler(cfg agentturn.Config) a2asrv.RequestHandler {
 	return a2asrv.NewHandler(fronta2a.New(cfg))
+}
+
+// TestWithoutReportsTheFurtherAnswersAreInTheFinalResult: with Reports off
+// no event type is served, and the answer a report would have carried is
+// not lost: tools/a2a returns before it takes that text as reported
+// (report.go reportHeld, no sink), so the task's final result holds it.
+func TestWithoutReportsTheFurtherAnswersAreInTheFinalResult(t *testing.T) {
+	release := map[string]chan struct{}{"a": make(chan struct{}), "forever": make(chan struct{})}
+	srv := newServerWith(t, a2amcp.Options{PollInterval: 100 * time.Millisecond}, jobsAgent(t, release, "a", "forever"))
+	remote, tool := connect(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if listed, err := remote.ListEvents(ctx); err == nil && len(listed) != 0 {
+		t.Errorf("events listed = %+v, want none with Reports off", listed)
+	}
+	res, err := tool.Execute(withTasks(ctx), args("go"))
+	if err != nil || res.Task == nil {
+		t.Fatalf("result = %+v err = %v, want a task", res, err)
+	}
+	close(release["a"])
+	time.Sleep(300 * time.Millisecond) // the further answer has been written, so that it is not simply absent for being late
+	close(release["forever"])
+	st := end(t, res.Task)
+	t.Logf("final result: %q", st.Result.Output.Text)
+	if st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.Contains(st.Result.Output.Text, "late: a done") {
+		t.Errorf("the task ended %+v, want the further answer in the final result", st)
+	}
 }
