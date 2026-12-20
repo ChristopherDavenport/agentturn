@@ -144,3 +144,91 @@ func TestTwoFirstCallsOfALabelShareItsContext(t *testing.T) {
 		t.Errorf("contexts %q %q, want one shared", a, b)
 	}
 }
+
+func sayIn(ctx context.Context, tool agenttool.Tool, conversation string) (string, error) {
+	b, _ := json.Marshal(map[string]string{"input": "hi", "conversation": conversation})
+	res, err := tool.Execute(ctx, agenttool.Call{ID: "c", Args: b})
+	return strings.TrimPrefix(res.Output.Text, "ctx="), err
+}
+
+func TestConversationsBelongToTheirScope(t *testing.T) {
+	client, card := serve(t, &contextual{}, nil)
+	tool := New(client, card, WithConversations())
+	one := ContextWithConversationScope(context.Background(), "one")
+	two := ContextWithConversationScope(context.Background(), "two")
+	a1, _ := sayIn(one, tool, "main")
+	b1, _ := sayIn(two, tool, "main")
+	a2, _ := sayIn(one, tool, "main")
+	b2, _ := sayIn(two, tool, "main")
+	if a1 == "" || a1 == b1 || a1 != a2 || b1 != b2 {
+		t.Errorf("scope one %q %q, scope two %q %q: want each its own, each continued", a1, a2, b1, b2)
+	}
+}
+
+// TestWaitersGoOnWhenTheFirstCallFails: several calls wait for a label's
+// first call, which ends without a context id; they all end with one
+// context, and none is left spinning on the dead label.
+func TestWaitersGoOnWhenTheFirstCallFails(t *testing.T) {
+	gate := make(chan struct{})
+	agent := &contextual{gate: gate}
+	client, card := serve(t, agent, nil)
+	tool := New(client, card, WithConversations())
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	firstErr := make(chan error, 1)
+	go func() { _, err := sayIn(firstCtx, tool, "x"); firstErr <- err }()
+	waitFor(t, "the first call to reach the agent", func() bool {
+		agent.mu.Lock()
+		defer agent.mu.Unlock()
+		return len(agent.sent) == 1
+	})
+	got := make(chan string, 3)
+	for range 3 {
+		go func() { v, _ := sayIn(context.Background(), tool, "x"); got <- v }()
+	}
+	time.Sleep(100 * time.Millisecond) // the waiters are on the label before the first call ends
+	cancelFirst()
+	if err := <-firstErr; err == nil {
+		t.Fatal("the first call did not fail")
+	}
+	close(gate)
+	var ids []string
+	for range 3 {
+		select {
+		case v := <-got:
+			ids = append(ids, v)
+		case <-time.After(10 * time.Second):
+			t.Fatal("a waiter never ended")
+		}
+	}
+	if ids[0] == "" || ids[0] != ids[1] || ids[1] != ids[2] {
+		t.Errorf("contexts %q, want one shared", ids)
+	}
+	agent.mu.Lock()
+	defer agent.mu.Unlock()
+	if len(agent.sent) > 5 {
+		t.Errorf("the agent saw %d messages, want the failed first, one new first and the waiters' (at most 5)", len(agent.sent))
+	}
+}
+
+func TestLabelsOfAScopeAreCapped(t *testing.T) {
+	old := maxLabels
+	maxLabels = 3
+	defer func() { maxLabels = old }()
+	client, card := serve(t, &contextual{}, nil)
+	tool := New(client, card, WithConversations())
+	one := ContextWithConversationScope(context.Background(), "one")
+	for _, l := range []string{"a", "b", "c"} {
+		if _, err := sayIn(one, tool, l); err != nil {
+			t.Fatalf("label %s: %v", l, err)
+		}
+	}
+	if _, err := sayIn(one, tool, "d"); err == nil || !strings.Contains(err.Error(), "already in use") {
+		t.Errorf("the fourth label: err = %v, want a refusal that says the labels are used up", err)
+	}
+	if _, err := sayIn(one, tool, "a"); err != nil {
+		t.Errorf("a known label after the cap: %v", err)
+	}
+	if _, err := sayIn(ContextWithConversationScope(context.Background(), "two"), tool, "d"); err != nil {
+		t.Errorf("another scope has its own cap: %v", err)
+	}
+}

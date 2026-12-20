@@ -527,7 +527,7 @@ type remote struct {
 	// conversations is [WithConversations]; convs are its labels.
 	conversations bool
 	convMu        sync.Mutex
-	convs         map[string]*conversation
+	convs         map[convKey]*conversation
 }
 
 func (r *remote) Name() string                { return r.name }

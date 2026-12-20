@@ -27,7 +27,9 @@ var conversationLabel = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
 // one is the default conversation, which is [WithContextID]'s, as without
 // this option. Two concurrent first calls of a label: the second waits
 // for the context id the first's agent answers with, and if that call
-// ends without one, goes first itself. The labels live in the tool value
+// ends without one, goes first itself. A label belongs to the scope of the
+// call's context ([ContextWithConversationScope]), at most 256 to a
+// scope. The labels live in the tool value
 // and are not kept across a restart: a resumed task ([agenttool.TaskResumer])
 // keeps the context id it has, and a label starts a new conversation.
 // Off by default.
@@ -58,6 +60,31 @@ func (v *conversation) learn(id string) {
 // finish releases a call waiting on the label without an id.
 func (v *conversation) finish() { v.once.Do(func() { close(v.ready) }) }
 
+type scopeKey struct{}
+
+// ContextWithConversationScope returns ctx carrying the scope the
+// conversation labels of a call of a tool made [WithConversations] belong
+// to. Whoever serves one tool value to several callers gives each its own
+// scope, so one caller's labels never reach another's conversations; a
+// label is a conversation of its scope alone. The empty scope is the one
+// of a harness that is the only caller, and what a call without a scope
+// has.
+func ContextWithConversationScope(ctx context.Context, scope string) context.Context {
+	return context.WithValue(ctx, scopeKey{}, scope)
+}
+
+func scopeOf(ctx context.Context) string {
+	s, _ := ctx.Value(scopeKey{}).(string)
+	return s
+}
+
+// maxLabels is how many labels one scope holds; a variable so a test can
+// lower it.
+var maxLabels = 256
+
+// convKey is a label of a scope.
+type convKey struct{ scope, label string }
+
 func (v *conversation) get() string {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -67,18 +94,27 @@ func (v *conversation) get() string {
 // enter returns the label's conversation, and whether the caller is its
 // first, who must finish it, once its context id is known or the call
 // ended.
-func (r *remote) enter(label string) (*conversation, bool) {
+func (r *remote) enter(key convKey) (*conversation, bool, error) {
 	r.convMu.Lock()
 	defer r.convMu.Unlock()
-	if v, ok := r.convs[label]; ok {
-		return v, false
+	if v, ok := r.convs[key]; ok {
+		return v, false, nil
 	}
 	if r.convs == nil {
-		r.convs = map[string]*conversation{}
+		r.convs = map[convKey]*conversation{}
+	}
+	n := 0
+	for k := range r.convs {
+		if k.scope == key.scope {
+			n++
+		}
+	}
+	if n >= maxLabels {
+		return nil, false, fmt.Errorf("invalid arguments: conversation %q is a new label and %d are already in use; use one of them", key.label, maxLabels)
 	}
 	v := &conversation{ready: make(chan struct{})}
-	r.convs[label] = v
-	return v, true
+	r.convs[key] = v
+	return v, true, nil
 }
 
 // contextFor decodes a call of a tool made [WithConversations]: the input,
@@ -97,14 +133,21 @@ func (r *remote) contextFor(ctx context.Context, raw json.RawMessage) (input, co
 	if !conversationLabel.MatchString(args.Conversation) {
 		return "", "", nil, done, fmt.Errorf("invalid arguments: conversation %q must be lowercase letters, digits and hyphens, at most 64 bytes", args.Conversation)
 	}
+	key := convKey{scopeOf(ctx), args.Conversation}
 	for {
-		v, first := r.enter(args.Conversation)
+		v, first, err := r.enter(key)
+		if err != nil {
+			return "", "", nil, done, err
+		}
 		if first {
 			return args.Input, "", v, func() {
-				v.finish()
+				// Forgotten before the waiters are woken, so one that
+				// finds no id goes first on a label that is not there
+				// and does not spin on this one.
 				if v.get() == "" {
-					r.forget(args.Conversation, v)
+					r.forget(key, v)
 				}
+				v.finish()
 			}, nil
 		}
 		select {
@@ -120,10 +163,10 @@ func (r *remote) contextFor(ctx context.Context, raw json.RawMessage) (input, co
 }
 
 // forget drops v, which never learned an id, so the next call is first.
-func (r *remote) forget(label string, v *conversation) {
+func (r *remote) forget(key convKey, v *conversation) {
 	r.convMu.Lock()
 	defer r.convMu.Unlock()
-	if r.convs[label] == v {
-		delete(r.convs, label)
+	if r.convs[key] == v {
+		delete(r.convs, key)
 	}
 }

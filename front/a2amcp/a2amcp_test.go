@@ -137,10 +137,22 @@ func mcpTool(t *testing.T, tool agenttool.Tool, opts ...mcpclient.Option) agentt
 // mcpRemote is mcpTool with the client too.
 func mcpRemote(t *testing.T, tool agenttool.Tool, opts ...mcpclient.Option) (*mcpclient.Remote, agenttool.Tool) {
 	t.Helper()
+	return connect(t, newServer(t, tool), opts...)
+}
+
+// newServer serves tool over MCP.
+func newServer(t *testing.T, tool agenttool.Tool) *sdk.Server {
+	t.Helper()
 	srv, err := a2amcp.NewServer("a2a", "0", a2amcp.Options{PollInterval: 100 * time.Millisecond}, tool)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return srv
+}
+
+// connect makes an MCP client of srv, with tasks, elicitation and events.
+func connect(t *testing.T, srv *sdk.Server, opts ...mcpclient.Option) (*mcpclient.Remote, agenttool.Tool) {
+	t.Helper()
 	ctx := context.Background()
 	st, ct := sdk.NewInMemoryTransports()
 	ss, err := srv.Connect(ctx, st, nil)
@@ -559,5 +571,24 @@ func TestARemoteThatEndedCancelledOnItsOwnIsAnErrorResultNotAFailure(t *testing.
 	st := end(t, res.Task)
 	if st.Status == agenttool.TaskFailed || !strings.Contains(errText(st.Err), "canceled") {
 		t.Errorf("the task ended %+v, want an error result that says the agent's task was canceled", st)
+	}
+}
+
+func TestConversationsBelongToTheMCPSessionThatNamedThem(t *testing.T) {
+	tool := bridge(t, a2asrv.NewHandler(contextual{}), &a2a.AgentCard{Name: "Ctx", Capabilities: a2a.AgentCapabilities{Streaming: true}}, a2atool.WithConversations())
+	srv := newServer(t, tool)
+	_, one := connect(t, srv)
+	_, two := connect(t, srv)
+	say := func(tl agenttool.Tool) string {
+		b, _ := json.Marshal(map[string]string{"input": "hi", "conversation": "main"})
+		res, err := tl.Execute(context.Background(), agenttool.Call{ID: "c", Args: b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Output.Text
+	}
+	a1, b1, a2, b2 := say(one), say(two), say(one), say(two)
+	if a1 == b1 || a1 != a2 || b1 != b2 {
+		t.Errorf("client one %q %q, client two %q %q: want each its own context, each continued", a1, a2, b1, b2)
 	}
 }

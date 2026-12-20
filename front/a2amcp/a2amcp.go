@@ -75,6 +75,10 @@ func (reports) Gap(context.Context, string) error { return nil }
 func (s *served) Execute(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
 	late := &lateAsker{}
 	ctx = context.WithValue(ctx, lateKey{}, late)
+	// The conversations a caller names are that caller's: the MCP session.
+	if session, ok := mcpserver.SessionFrom(ctx); ok {
+		ctx = a2atool.ContextWithConversationScope(ctx, sessionScope(session))
+	}
 	if _, ok := agenttool.EventsFrom(ctx); !ok {
 		// mcpserver puts no sink on a call's context, so the tool's
 		// reports have nowhere to go until this one.
@@ -109,6 +113,17 @@ func (s *served) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 	}
 	res.Task = local
 	return res, nil
+}
+
+// sessionScope names a session for what the bridge keeps for it: the
+// session's ID where the transport has one (Streamable HTTP, which sets it
+// in mcpserver/mcp.go SessionID), else the session's pointer, unique to
+// the connection while it lives (mcpserver/mcp.go SessionFrom).
+func sessionScope(s *sdk.ServerSession) string {
+	if id := s.ID(); id != "" {
+		return id
+	}
+	return fmt.Sprintf("%p", s)
 }
 
 // follow is the work of the local task: it ends as the remote task ends.

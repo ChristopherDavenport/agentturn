@@ -23,7 +23,9 @@ versions may break the API.
 - Added (tools/a2a): `WithConversations()`, off by default: the tool's
   schema gains an optional `conversation` label, and the same label
   continues one A2A context, a new label starts another; omitted is the
-  default conversation as before.
+  default conversation as before. Labels belong to a scope
+  (`ContextWithConversationScope`, empty by default), at most 256 to a
+  scope; `front/a2amcp` scopes them to the MCP session.
 - Added (tools/a2a): `TaskInfo.Handed`, set on the info a
   `WithInputRequired` hook is given when the call that started the task
   has handed it back. `front/a2amcp` uses it to send such a question to
