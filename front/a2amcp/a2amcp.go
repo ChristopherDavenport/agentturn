@@ -155,7 +155,7 @@ func (s *served) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 		// A question the agent asks from here on is the task's to ask.
 		ask, _ := agenttool.ElicitorFrom(ctx)
 		late.set(ask)
-		return follow(ctx, remote)
+		return follow(ctx, s.Name(), remote)
 	})
 	if err != nil {
 		late.set(nil)
@@ -179,7 +179,7 @@ func (s *served) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 // task is cancelled when it is cancelled, and a remote that ended
 // cancelled on its own, which tools/a2a reports as failed (tasks.go:76-78)
 // with its error saying so, ends as an error result and not as failed.
-func follow(ctx context.Context, remote agenttool.Task) (agenttool.Result, error) {
+func follow(ctx context.Context, name string, remote agenttool.Task) (agenttool.Result, error) {
 	select {
 	case <-remote.Done():
 	case <-ctx.Done():
@@ -192,13 +192,13 @@ func follow(ctx context.Context, remote agenttool.Task) (agenttool.Result, error
 	}
 	st, err := remote.State(ctx)
 	if err != nil {
-		// A read that failed after Done is tried once more.
-		st, err = remote.State(ctx)
-	}
-	if err != nil {
-		return agenttool.Result{}, err
+		return agenttool.Result{}, fmt.Errorf("a2amcp: the agent's task ended and its state could not be read: %w", err)
 	}
 	switch {
+	case errors.Is(st.Err, a2atool.ErrAgentCanceled):
+		// Said so a model can tell it from a cancel of its own.
+		prefix := strings.TrimSuffix(st.Err.Error(), a2atool.ErrAgentCanceled.Error())
+		return agenttool.Result{}, fmt.Errorf("%sagent %q cancelled its own task; this was not a cancel from here", prefix, name)
 	case st.Result != nil:
 		return *st.Result, st.Err
 	case st.Err != nil:

@@ -127,6 +127,12 @@ type TaskInfo struct {
 	RecordErr error
 }
 
+// ErrAgentCanceled is what a call ends with when the remote agent ended
+// its task cancelled: the caller did not cancel it. Its text is "the
+// agent's task was canceled", and a call that had answers not yet given
+// carries them before it, so test with errors.Is.
+var ErrAgentCanceled = errors.New("the agent's task was canceled")
+
 // InputRequiredError is returned when the remote agent needs more input
 // before it can finish. The model sees the message. A host can resume a
 // peer's task with the IDs; a subsession's task left in input-required
@@ -1495,9 +1501,9 @@ func (o *outcome) result() (agenttool.Result, error) {
 	case a2a.TaskStateCanceled:
 		if early != "" {
 			// The answers not yet given come before the cancellation.
-			return res, fmt.Errorf("%s\n\nthe agent's task was canceled", early)
+			return res, fmt.Errorf("%s\n\n%w", early, ErrAgentCanceled)
 		}
-		return res, errors.New("the agent's task was canceled")
+		return res, ErrAgentCanceled
 	case a2a.TaskStateRejected:
 		text := o.answer(early)
 		if filtered := (!o.partial && text == fronta2a.FilteredText) || (o.partial && o.finalText() == fronta2a.FilteredText); filtered {

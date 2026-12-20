@@ -26,6 +26,9 @@ versions may break the API.
   default conversation as before. Labels belong to a scope
   (`ContextWithConversationScope`, empty by default), at most 256 to a
   scope; `front/a2amcp` scopes them to the MCP session.
+- Added (tools/a2a): `ErrAgentCanceled`, what a call ends with when the
+  remote agent ended its task cancelled (its text is unchanged);
+  `front/a2amcp` turns it into an error result that names the agent.
 - Added (tools/a2a): `TaskInfo.Handed`, set on the info a
   `WithInputRequired` hook is given when the call that started the task
   has handed it back. `front/a2amcp` uses it to send such a question to

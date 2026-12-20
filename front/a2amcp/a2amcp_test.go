@@ -574,8 +574,8 @@ func TestARemoteThatEndedCancelledOnItsOwnIsAnErrorResultNotAFailure(t *testing.
 	}
 	close(stop)
 	st := end(t, res.Task)
-	if st.Status == agenttool.TaskFailed || !strings.Contains(errText(st.Err), "canceled") {
-		t.Errorf("the task ended %+v, want an error result that says the agent's task was canceled", st)
+	if st.Status == agenttool.TaskFailed || !strings.Contains(errText(st.Err), `agent "agent" cancelled its own task`) {
+		t.Errorf("the task ended %+v, want an error result that says the agent cancelled its own task", st)
 	}
 }
 
@@ -613,7 +613,7 @@ func TestAQuestionNobodyAnswersIsGivenUp(t *testing.T) {
 	}
 	close(ask)
 	st := end(t, res.Task)
-	if !strings.Contains(st.Message+errText(st.Err), "needs more input") {
+	if !strings.Contains(errText(st.Err), "needs more input") || !strings.Contains(errText(st.Err), "which colour?") {
 		t.Errorf("the task ended %+v, want it to end saying it waits on input", st)
 	}
 }
@@ -635,5 +635,38 @@ func TestALaterSessionDoesNotInheritAnEndedSessionsConversation(t *testing.T) {
 	_, two := connect(t, srv)
 	if b1 := say(two); b1 == a1 {
 		t.Errorf("a later session got the ended session's context %q", a1)
+	}
+}
+
+// TestInProcessAQuestionAfterHandOffEndsAsWithoutTheOption: the tool used
+// directly ends a handed-back task's question as tools/a2a does with no
+// options (a2a.go follow: the hook's ErrInputRequired breaks the loop at
+// the line the old `if c.handed` break went to), so the two tasks end in
+// the same state with the same text.
+func TestInProcessAQuestionAfterHandOffEndsAsWithoutTheOption(t *testing.T) {
+	ended := func(mk func(*a2aclient.Client, *a2a.AgentCard) agenttool.Tool) agenttool.TaskState {
+		ask := make(chan struct{})
+		card := a2atool.InProcessCard(&a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}})
+		client, err := a2aclient.NewFromCard(context.Background(), card, a2atool.WithInProcessHTTP(a2atool.InProcessJSONRPC(a2asrv.NewHandler(holdsThenAsks{ask: ask}))))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = client.Destroy() }()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		res, err := mk(client, card).Execute(withTasks(ctx), args("paint"))
+		if err != nil || res.Task == nil {
+			t.Fatalf("result = %+v err = %v, want a task", res, err)
+		}
+		close(ask)
+		st := end(t, res.Task)
+		st.ID, st.Created, st.Updated = "", time.Time{}, time.Time{}
+		return st
+	}
+	opts := []a2atool.Option{a2atool.WithName("agent"), a2atool.WithPollInterval(a2atool.MinPollInterval)}
+	plain := ended(func(c *a2aclient.Client, card *a2a.AgentCard) agenttool.Tool { return a2atool.New(c, card, opts...) })
+	ours := ended(func(c *a2aclient.Client, card *a2a.AgentCard) agenttool.Tool { return a2amcp.Tool(c, card, opts...) })
+	if plain.Status != ours.Status || plain.Message != ours.Message || errText(plain.Err) != errText(ours.Err) || plain.Status != agenttool.TaskFailed {
+		t.Errorf("without options %+v\nwith Tool     %+v\nwant the same failed task", plain, ours)
 	}
 }
