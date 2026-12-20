@@ -20,6 +20,10 @@ versions may break the API.
 - Fixed (front/a2amcp): a question a held task asks in the first instant
   after hand-off waits for the MCP task's elicitor and is never put to the
   call's, which has gone.
+- Added (tools/a2a): `WithConversations()`, off by default: the tool's
+  schema gains an optional `conversation` label, and the same label
+  continues one A2A context, a new label starts another; omitted is the
+  default conversation as before.
 
 ## v0.0.57 - 2026-12-18
 

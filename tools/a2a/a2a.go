@@ -476,6 +476,13 @@ func New(client *a2aclient.Client, card *a2a.AgentCard, opts ...Option) agenttoo
 		r.name = "agent"
 	}
 	r.schema = argsSchema
+	if r.conversations {
+		schema, err := agenttool.SchemaFor[conversationArgs]()
+		if err != nil {
+			panic("a2a: reflect conversation args: " + err.Error())
+		}
+		r.schema = schema
+	}
 	return r
 }
 
@@ -512,6 +519,10 @@ type remote struct {
 	agent     string
 	askCaller bool
 	sendBy    bool
+	// conversations is [WithConversations]; convs are its labels.
+	conversations bool
+	convMu        sync.Mutex
+	convs         map[string]*conversation
 }
 
 func (r *remote) Name() string                { return r.name }
@@ -519,18 +530,31 @@ func (r *remote) Description() string         { return r.description }
 func (r *remote) Parameters() json.RawMessage { return r.schema }
 func (r *remote) Sequential() bool            { return r.sequential }
 func (r *remote) Execute(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
-	args, err := agenttool.Decode[Args](call.Args)
-	if err != nil {
-		return agenttool.Result{}, err
+	input, contextID := "", r.contextID
+	var learn *conversation
+	if r.conversations {
+		var done func()
+		var err error
+		input, contextID, learn, done, err = r.contextFor(ctx, call.Args)
+		defer done()
+		if err != nil {
+			return agenttool.Result{}, err
+		}
+	} else {
+		args, err := agenttool.Decode[Args](call.Args)
+		if err != nil {
+			return agenttool.Result{}, err
+		}
+		input = args.Input
 	}
-	if strings.TrimSpace(args.Input) == "" {
+	if strings.TrimSpace(input) == "" {
 		return agenttool.Result{}, errors.New("invalid arguments: input is required")
 	}
-	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: args.Input})
-	msg.ContextID = r.contextID
+	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: input})
+	msg.ContextID = contextID
 
 	ep := &endpoint{}
-	c := &callState{remote: r, ep: ep}
+	c := &callState{remote: r, ep: ep, learn: learn}
 	if r.detach != nil {
 		return r.detached(ctx, call, msg, c)
 	}
@@ -763,7 +787,10 @@ func (r *remote) detached(ctx context.Context, call agenttool.Call, msg *a2a.Mes
 // callState is what one call knows about the callee it reached.
 type callState struct {
 	remote *remote
-	ep     *endpoint
+	// learn, for the first call of a [WithConversations] label, is told
+	// the context id the agent answers with.
+	learn *conversation
+	ep    *endpoint
 	// tasks are the tasks the call reached, in the order it reached them.
 	tasks []*task
 	// reportedM is whether the [Callee] record of a message answer is
@@ -975,6 +1002,7 @@ func (r *remote) send(ctx context.Context, call agenttool.Call, params *a2a.Mess
 			return fmt.Errorf("a2a: %w", err)
 		}
 		final := out.absorb(res)
+		c.learn.learn(out.contextID)
 		c.detachOn(out, final)
 		if err := out.recorded(c.report(ctx, out), final); err != nil || final || !c.detached || out.taskID == "" {
 			return err
@@ -987,6 +1015,7 @@ func (r *remote) send(ctx context.Context, call agenttool.Call, params *a2a.Mess
 			return fmt.Errorf("a2a: %w", err)
 		}
 		final := out.absorb(ev)
+		c.learn.learn(out.contextID)
 		c.detachOn(out, final)
 		if err := out.recorded(c.report(ctx, out), final); err != nil {
 			return err

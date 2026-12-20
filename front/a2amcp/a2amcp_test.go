@@ -385,3 +385,37 @@ func TestAHeldTaskAsksAfterTheCallReturned(t *testing.T) {
 		t.Errorf("the task ended %+v, want completed with the agent's answer", st)
 	}
 }
+
+// contextual answers each message with the context id it arrived on.
+type contextual struct{}
+
+func (contextual) Execute(ctx context.Context, rc *a2asrv.RequestContext, q eventqueue.Queue) error {
+	ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateCompleted, a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: "ctx=" + rc.ContextID}))
+	ev.Final = true
+	return q.Write(ctx, ev)
+}
+
+func (contextual) Cancel(ctx context.Context, rc *a2asrv.RequestContext, q eventqueue.Queue) error {
+	ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateCanceled, nil)
+	ev.Final = true
+	return q.Write(ctx, ev)
+}
+
+func TestTheConversationArgumentTravelsThroughMCP(t *testing.T) {
+	tool := mcpTool(t, bridge(t, a2asrv.NewHandler(contextual{}), &a2a.AgentCard{Name: "Ctx", Capabilities: a2a.AgentCapabilities{Streaming: true}}, a2atool.WithConversations()))
+	if !strings.Contains(string(tool.Parameters()), `"conversation"`) {
+		t.Fatalf("the MCP schema %s has no conversation", tool.Parameters())
+	}
+	say := func(label string) string {
+		b, _ := json.Marshal(map[string]string{"input": "hi", "conversation": label})
+		res, err := tool.Execute(context.Background(), agenttool.Call{ID: "c", Args: b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Output.Text
+	}
+	a1, b1, a2 := say("a"), say("b"), say("a")
+	if a1 == b1 || a1 != a2 {
+		t.Errorf("contexts a %q %q, b %q: want one per label, each continued", a1, a2, b1)
+	}
+}
