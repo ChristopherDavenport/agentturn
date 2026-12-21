@@ -52,6 +52,9 @@ func Tool(client *a2aclient.Client, card *a2a.AgentCard, opts ...a2atool.Option)
 // Known limits:
 //   - A Streamable HTTP session that is never closed keeps its
 //     conversation scope and the goroutine that waits for its end.
+//   - A client that reconnects gets a new session and so a new scope: it
+//     no longer receives the reports of a task it started before; the task
+//     itself stays readable by its id.
 //   - A conversation label is not reset when the agent has dropped its
 //     context.
 //   - An agent's own cancel of its task ends as an error result, not as a
@@ -234,6 +237,7 @@ func (a *asking) State(ctx context.Context) (agenttool.TaskState, error) {
 		return st, fmt.Errorf("a2amcp: the agent's task state could not be read: %w", err)
 	}
 	if errors.Is(st.Err, a2atool.ErrAgentCanceled) {
+		// Completed with an error result, where the raw remote task is Failed, on purpose: only mcpserver reads this State.
 		prefix := strings.TrimSuffix(st.Err.Error(), a2atool.ErrAgentCanceled.Error())
 		e := fmt.Errorf("%sagent %q cancelled its own task; this was not a cancel from here", prefix, a.name)
 		r := agenttool.ErrorResult(e)

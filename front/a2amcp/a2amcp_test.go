@@ -670,3 +670,97 @@ func TestInProcessAQuestionAfterHandOffEndsAsWithoutTheOption(t *testing.T) {
 		t.Errorf("without options %+v\nwith Tool     %+v\nwant the same failed task", plain, ours)
 	}
 }
+
+// askedTask serves the question-after-hand-off agent with o, calls it,
+// and returns the MCP task once it has asked, with the question's key.
+func askedTask(t *testing.T, o a2amcp.Options) (agenttool.Task, string) {
+	t.Helper()
+	ask := make(chan struct{})
+	tool := bridge(t, a2asrv.NewHandler(holdsThenAsks{ask: ask}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}})
+	o.PollInterval = 100 * time.Millisecond
+	_, mcpt := connect(t, newServerWith(t, o, tool))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	res, err := mcpt.Execute(withTasks(ctx), args("paint"))
+	if err != nil || res.Task == nil {
+		t.Fatalf("result = %+v err = %v, want a task", res, err)
+	}
+	close(ask)
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		st, err := res.Task.State(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for k := range st.Questions {
+			return res.Task, k
+		}
+	}
+	t.Fatal("the task never asked")
+	return nil, ""
+}
+
+// within fails the test if f blocks.
+func within(t *testing.T, what string, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { f(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s blocked", what)
+	}
+}
+
+// TestADeclinedAnswerEndsTheTaskInputRequired: a decline through the
+// adopted task is the hook's ErrInputRequired, so the task ends saying
+// what it waits on.
+func TestADeclinedAnswerEndsTheTaskInputRequired(t *testing.T) {
+	task, key := askedTask(t, a2amcp.Options{})
+	ans := task.(agenttool.TaskAnswerer)
+	within(t, "the decline", func() {
+		if err := ans.Answer(context.Background(), key, agenttool.Answer{Action: agenttool.ActionDecline}); err != nil {
+			t.Error(err)
+		}
+	})
+	st := end(t, task)
+	if !strings.Contains(errText(st.Err), "needs more input") || !strings.Contains(errText(st.Err), "which colour?") {
+		t.Errorf("the task ended %+v, want it to say it needs input: which colour?", st)
+	}
+}
+
+// TestALateAndADuplicateAnswerAreIgnoredWithoutBlocking: an answer after
+// AskWithin passed finds the question gone and changes nothing; so does a
+// second answer to a question already answered.
+func TestALateAndADuplicateAnswerAreIgnoredWithoutBlocking(t *testing.T) {
+	blue := agenttool.Answer{Action: agenttool.ActionAccept, Content: json.RawMessage(`{"answer":"blue"}`)}
+	t.Run("late", func(t *testing.T) {
+		task, key := askedTask(t, a2amcp.Options{AskWithin: 200 * time.Millisecond})
+		st := end(t, task)
+		if !strings.Contains(errText(st.Err), "needs more input") {
+			t.Fatalf("the task ended %+v, want it given up", st)
+		}
+		within(t, "the late answer", func() {
+			if err := task.(agenttool.TaskAnswerer).Answer(context.Background(), key, blue); err != nil {
+				t.Error(err)
+			}
+		})
+		if after, _ := task.State(context.Background()); after.Status != st.Status || errText(after.Err) != errText(st.Err) {
+			t.Errorf("the late answer changed the ended task: %+v, then %+v", st, after)
+		}
+	})
+	t.Run("duplicate", func(t *testing.T) {
+		task, key := askedTask(t, a2amcp.Options{})
+		ans := task.(agenttool.TaskAnswerer)
+		for range 2 {
+			within(t, "an answer", func() {
+				if err := ans.Answer(context.Background(), key, blue); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		st := end(t, task)
+		if st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.Contains(st.Result.Output.Text, "painted blue") {
+			t.Errorf("the task ended %+v, want the agent's answer to the first answer", st)
+		}
+	})
+}

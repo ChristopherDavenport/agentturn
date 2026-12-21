@@ -216,4 +216,11 @@ func TestEachClientPollsOnlyItsOwnReports(t *testing.T) {
 		t.Errorf("A read %d reports (task %q), B read %d (task %q): want one each, of different tasks", len(gotA), idOf(gotA[0].Data), len(gotB), idOf(gotB[0].Data))
 	}
 	close(relA["forever"])
+	// What a client reads carries nothing of the scope that routed it.
+	for _, ev := range append(gotA, gotB...) {
+		all, _ := json.Marshal(ev)
+		if strings.Contains(string(all), "a2amcp-scope") || len(ev.Meta) != 0 {
+			t.Errorf("a polled report shows the routing key: %s", all)
+		}
+	}
 }
