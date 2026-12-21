@@ -177,3 +177,43 @@ func TestWithoutReportsTheFurtherAnswersAreInTheFinalResult(t *testing.T) {
 		t.Errorf("the task ended %+v, want the further answer in the final result", st)
 	}
 }
+
+// TestEachClientPollsOnlyItsOwnReports: two clients of one server each hold
+// a task that reports; each polls its own report and not the other's.
+func TestEachClientPollsOnlyItsOwnReports(t *testing.T) {
+	relA := map[string]chan struct{}{"a": make(chan struct{}), "forever": make(chan struct{})}
+	srv := newServerWith(t, a2amcp.Options{PollInterval: 100 * time.Millisecond, Reports: true}, jobsAgent(t, relA, "a", "forever"))
+	remoteA, toolA := connect(t, srv)
+	remoteB, toolB := connect(t, srv)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	firstA, err := remoteA.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstB, err := remoteB.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resA, err := toolA.Execute(withTasks(ctx), args("go"))
+	if err != nil || resA.Task == nil {
+		t.Fatalf("A: %+v %v", resA, err)
+	}
+	// B's call reports through the same job, which both share: one release.
+	resB, err := toolB.Execute(withTasks(ctx), args("go"))
+	if err != nil || resB.Task == nil {
+		t.Fatalf("B: %+v %v", resB, err)
+	}
+	close(relA["a"])
+	gotA := waitReports(t, ctx, remoteA, firstA.Cursor, 1)
+	gotB := waitReports(t, ctx, remoteB, firstB.Cursor, 1)
+	idOf := func(raw json.RawMessage) string {
+		var d struct{ Task string }
+		_ = json.Unmarshal(raw, &d)
+		return d.Task
+	}
+	if len(gotA) != 1 || len(gotB) != 1 || idOf(gotA[0].Data) == idOf(gotB[0].Data) {
+		t.Errorf("A read %d reports (task %q), B read %d (task %q): want one each, of different tasks", len(gotA), idOf(gotA[0].Data), len(gotB), idOf(gotB[0].Data))
+	}
+	close(relA["forever"])
+}

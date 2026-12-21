@@ -26,6 +26,10 @@ versions may break the API.
   default conversation as before. Labels belong to a scope
   (`ContextWithConversationScope`, empty by default), at most 256 to a
   scope; `front/a2amcp` scopes them to the MCP session.
+- Changed (front/a2amcp): requires agenttool v0.0.42, whose mcpserver
+  adopts a tool's own task: the bridge no longer starts a local task that
+  follows the A2A one, and hands the A2A task back as its own, adding the
+  questions a held task asks after hand-off.
 - Added (tools/a2a): `ErrAgentCanceled`, what a call ends with when the
   remote agent ended its task cancelled (its text is unchanged);
   `front/a2amcp` turns it into an error result that names the agent.
@@ -37,9 +41,10 @@ versions may break the API.
 - Added (front/a2amcp): with `Options.Reports` (off by default),
   `NewServer` serves events and one emit-only, pollable type,
   `agent.report`, on which each served tool emits the further answers of
-  a held A2A task, so an MCP client polls them. Every client of such a
-  server can poll every agent's reports, so it is for a server with one
-  caller; without it the answers are in the task's final result.
+  a held A2A task, so an MCP client polls them. Each client of such a
+  server polls only the reports of calls its own session made
+  (`EventsOptions.PrincipalOf`); without it the answers are in the task's
+  final result.
 - Changed (front/a2amcp): `Tool` returns the `tools/a2a` tool itself, so a
   harness that calls it in process is unchanged; `NewServer` wraps each
   tool it serves, for the local task, the questions and the reports, and
