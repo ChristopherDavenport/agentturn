@@ -116,11 +116,22 @@ type TaskInfo struct {
 	TaskID    a2a.TaskID
 	ContextID string
 	State     a2a.TaskState
+	// Handed is whether the call that started this task has handed it
+	// back (agenttool.Result.Task), so a question is no longer the call's
+	// to ask. It is set only on the info a [WithInputRequired] hook is
+	// given; a result's Details are false, where the call returned.
+	Handed bool
 	// RecordErr is a failure to write the call's [Callee] record after
 	// the remote agent had answered: the answer is returned, and a host
 	// learns here that the record does not name the callee.
 	RecordErr error
 }
+
+// ErrAgentCanceled is what a call ends with when the remote agent ended
+// its task cancelled: the caller did not cancel it. Its text is "the
+// agent's task was canceled", and a call that had answers not yet given
+// carries them before it, so test with errors.Is.
+var ErrAgentCanceled = errors.New("the agent's task was canceled")
 
 // InputRequiredError is returned when the remote agent needs more input
 // before it can finish. The model sees the message. A host can resume a
@@ -288,6 +299,16 @@ type InputRequired func(ctx context.Context, info TaskInfo, question *a2a.Messag
 // to answer or out of rounds, cancels the task as a call without fn
 // does, unless the callee is a peer.
 func WithInputRequired(fn InputRequired) Option { return func(r *remote) { r.inputRequired = fn } }
+
+// WithInputRequiredAfterHandOff has a question the remote agent asks
+// after the call handed its task back (agenttool.Result.Task) put to
+// [WithInputRequired] too, where it ends the task as failed, saying what
+// it waits on. The hook runs in the background, on a context that carries
+// the call's values and is cancelled by the task's cancel: it is for a
+// harness whose task can carry a question, and for the hook to find the
+// elicitor of that task, since the call's own has gone with the call. Off
+// by default.
+func WithInputRequiredAfterHandOff() Option { return func(r *remote) { r.askAfterHandOff = true } }
 
 // WithAskCaller answers a task that waits only on calls the remote
 // agent's own policy escalated to its caller, as front/a2a's
@@ -466,6 +487,13 @@ func New(client *a2aclient.Client, card *a2a.AgentCard, opts ...Option) agenttoo
 		r.name = "agent"
 	}
 	r.schema = argsSchema
+	if r.conversations {
+		schema, err := agenttool.SchemaFor[conversationArgs]()
+		if err != nil {
+			panic("a2a: reflect conversation args: " + err.Error())
+		}
+		r.schema = schema
+	}
 	return r
 }
 
@@ -491,15 +519,21 @@ type remote struct {
 	sequential    bool
 	peer          bool
 	inputRequired InputRequired
-	inputRounds   int
-	detach        func(callID string, info TaskInfo, final *a2a.Task, err error)
-	pollInterval  time.Duration
-	schema        json.RawMessage
+	// askAfterHandOff is [WithInputRequiredAfterHandOff].
+	askAfterHandOff bool
+	inputRounds     int
+	detach          func(callID string, info TaskInfo, final *a2a.Task, err error)
+	pollInterval    time.Duration
+	schema          json.RawMessage
 	// agent is the remote agent's name, from its card, which a question
 	// [WithAskCaller] asks names.
 	agent     string
 	askCaller bool
 	sendBy    bool
+	// conversations is [WithConversations]; convs are its labels.
+	conversations bool
+	convMu        sync.Mutex
+	convs         map[convKey]*conversation
 }
 
 func (r *remote) Name() string                { return r.name }
@@ -507,18 +541,31 @@ func (r *remote) Description() string         { return r.description }
 func (r *remote) Parameters() json.RawMessage { return r.schema }
 func (r *remote) Sequential() bool            { return r.sequential }
 func (r *remote) Execute(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
-	args, err := agenttool.Decode[Args](call.Args)
-	if err != nil {
-		return agenttool.Result{}, err
+	input, contextID := "", r.contextID
+	var learn *conversation
+	if r.conversations {
+		var done func()
+		var err error
+		input, contextID, learn, done, err = r.contextFor(ctx, call.Args)
+		defer done()
+		if err != nil {
+			return agenttool.Result{}, err
+		}
+	} else {
+		args, err := agenttool.Decode[Args](call.Args)
+		if err != nil {
+			return agenttool.Result{}, err
+		}
+		input = args.Input
 	}
-	if strings.TrimSpace(args.Input) == "" {
+	if strings.TrimSpace(input) == "" {
 		return agenttool.Result{}, errors.New("invalid arguments: input is required")
 	}
-	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: args.Input})
-	msg.ContextID = r.contextID
+	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: input})
+	msg.ContextID = contextID
 
 	ep := &endpoint{}
-	c := &callState{remote: r, ep: ep}
+	c := &callState{remote: r, ep: ep, learn: learn}
 	if r.detach != nil {
 		return r.detached(ctx, call, msg, c)
 	}
@@ -562,7 +609,7 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 		if out.state != a2a.TaskStateInputRequired || out.taskID == "" || rounds >= r.inputRounds {
 			break
 		}
-		if c.handed {
+		if c.handed && !r.askAfterHandOff {
 			// The call has returned, and whoever would have answered was
 			// the call's to ask: the task's end says what it waits on.
 			break
@@ -581,7 +628,7 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 		if r.inputRequired == nil {
 			break
 		}
-		info := TaskInfo{TaskID: out.taskID, ContextID: out.contextID, State: out.state}
+		info := TaskInfo{TaskID: out.taskID, ContextID: out.contextID, State: out.state, Handed: c.handed}
 		question := out.status
 		if question == nil {
 			question = a2a.NewMessageForTask(a2a.MessageRoleAgent, a2a.TaskInfo{TaskID: out.taskID, ContextID: out.contextID})
@@ -751,7 +798,10 @@ func (r *remote) detached(ctx context.Context, call agenttool.Call, msg *a2a.Mes
 // callState is what one call knows about the callee it reached.
 type callState struct {
 	remote *remote
-	ep     *endpoint
+	// learn, for the first call of a [WithConversations] label, is told
+	// the context id the agent answers with.
+	learn *conversation
+	ep    *endpoint
 	// tasks are the tasks the call reached, in the order it reached them.
 	tasks []*task
 	// reportedM is whether the [Callee] record of a message answer is
@@ -963,6 +1013,7 @@ func (r *remote) send(ctx context.Context, call agenttool.Call, params *a2a.Mess
 			return fmt.Errorf("a2a: %w", err)
 		}
 		final := out.absorb(res)
+		c.learn.learn(out.contextID)
 		c.detachOn(out, final)
 		if err := out.recorded(c.report(ctx, out), final); err != nil || final || !c.detached || out.taskID == "" {
 			return err
@@ -975,6 +1026,7 @@ func (r *remote) send(ctx context.Context, call agenttool.Call, params *a2a.Mess
 			return fmt.Errorf("a2a: %w", err)
 		}
 		final := out.absorb(ev)
+		c.learn.learn(out.contextID)
 		c.detachOn(out, final)
 		if err := out.recorded(c.report(ctx, out), final); err != nil {
 			return err
@@ -1449,9 +1501,9 @@ func (o *outcome) result() (agenttool.Result, error) {
 	case a2a.TaskStateCanceled:
 		if early != "" {
 			// The answers not yet given come before the cancellation.
-			return res, fmt.Errorf("%s\n\nthe agent's task was canceled", early)
+			return res, fmt.Errorf("%s\n\n%w", early, ErrAgentCanceled)
 		}
-		return res, errors.New("the agent's task was canceled")
+		return res, ErrAgentCanceled
 	case a2a.TaskStateRejected:
 		text := o.answer(early)
 		if filtered := (!o.partial && text == fronta2a.FilteredText) || (o.partial && o.finalText() == fronta2a.FilteredText); filtered {

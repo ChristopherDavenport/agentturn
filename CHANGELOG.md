@@ -5,6 +5,53 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (experimental): nested module `front/a2amcp`, an A2A agent served
+  as an MCP tool. `Tool(client, card, opts...)` is `tools/a2a.New` whose
+  input-required questions are put to the caller's elicitor, and
+  `NewServer` serves tools over MCP with tasks on (`mcpserver.AddTasks`),
+  so a held A2A task is an MCP task, a question an elicitation and
+  streamed text progress.
+- Added (tools/a2a): `WithInputRequiredAfterHandOff()`, off by default,
+  puts a question a held task asks after the call handed it back to
+  `WithInputRequired`; `front/a2amcp` turns it on and routes the question
+  through the MCP task.
+- Fixed (front/a2amcp): a question a held task asks in the first instant
+  after hand-off waits for the MCP task's elicitor and is never put to the
+  call's, which has gone.
+- Added (tools/a2a): `WithConversations()`, off by default: the tool's
+  schema gains an optional `conversation` label, and the same label
+  continues one A2A context, a new label starts another; omitted is the
+  default conversation as before. Labels belong to a scope
+  (`ContextWithConversationScope`, empty by default), at most 256 to a
+  scope; `front/a2amcp` scopes them to the MCP session.
+- Changed (front/a2amcp): requires agenttool v0.0.42, whose mcpserver
+  adopts a tool's own task: the bridge no longer starts a local task that
+  follows the A2A one, and hands the A2A task back as its own, adding the
+  questions a held task asks after hand-off.
+- Added (tools/a2a): `ErrAgentCanceled`, what a call ends with when the
+  remote agent ended its task cancelled (its text is unchanged);
+  `front/a2amcp` turns it into an error result that names the agent.
+- Added (tools/a2a): `TaskInfo.Handed`, set on the info a
+  `WithInputRequired` hook is given when the call that started the task
+  has handed it back. `front/a2amcp` uses it to send such a question to
+  the MCP task's elicitor, which closes the window before the call's own
+  `Execute` returns.
+- Added (front/a2amcp): with `Options.Reports` (off by default),
+  `NewServer` serves events and one emit-only, pollable type,
+  `agent.report`, on which each served tool emits the further answers of
+  a held A2A task, so an MCP client polls them. Each client of such a
+  server polls only the reports of calls its own session made
+  (`EventsOptions.PrincipalOf`); without it the answers are in the task's
+  final result.
+- Changed (front/a2amcp): `Tool` returns the `tools/a2a` tool itself, so a
+  harness that calls it in process is unchanged; `NewServer` wraps each
+  tool it serves, for the local task, the questions and the reports, and
+  mutates none, so one tool may be served by several servers.
+  `Options.AskWithin` (default 30 minutes) gives up a question after
+  hand-off that the client never answers.
+
 ## v0.0.57 - 2026-12-18
 
 - Added (experimental, agenttool RFC 0002): a tool's error result is

@@ -13,7 +13,7 @@ GOVULNCHECK ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@latest
 # builds against the tree, and every module shares one version: see
 # release. ./... from the root covers only the root module, so every
 # target loops over them.
-SUBMODULES = front/a2a tools/a2a session
+SUBMODULES = front/a2a front/a2amcp tools/a2a session
 
 .PHONY: build deps replaces test vet fmt tidy tidy-check lint vuln check \
 	extracted release-guard release clean
@@ -131,7 +131,7 @@ RELEASE_TAGS = $(VERSION) $(patsubst %,%/$(VERSION),$(SUBMODULES))
 #
 # The tags go one at a time rather than in one --atomic push, because
 # GitHub creates no events for a push of more than three tags and there
-# are four here: an atomic push would land every tag and then silently
+# are five here: an atomic push would land every tag and then silently
 # never run the release workflow. The window this opens is benign under
 # the one-version rule — each tag is already correct and self-consistent
 # when it lands, so a consumer inside the window gets "no matching
