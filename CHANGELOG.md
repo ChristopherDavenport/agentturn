@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.58 - 2026-12-20
 
 - Added (experimental): nested module `front/a2amcp`, an A2A agent served
   as an MCP tool. `Tool(client, card, opts...)` is `tools/a2a.New` whose
