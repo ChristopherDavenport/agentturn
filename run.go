@@ -1515,7 +1515,7 @@ func (r *runner) loop(ctx context.Context, prompts openresponses.Items, approved
 				return err
 			}
 		}
-		tools := r.cfg.tools(ctx)
+		tools := r.offered(ctx)
 		if r.cfg.ToolProvider != nil {
 			// A provided list is checked as Config.Tools was before the
 			// run, once per turn, since it may change between turns.
@@ -3188,6 +3188,19 @@ func (r *runner) attributed(ctx context.Context) context.Context {
 	return context.WithValue(ContextWithReasoningModels(withoutPersons(ctx), r.reasoning), quarantineKey{}, r.quarantine)
 }
 
+// offered is the turn's tools: the configuration's, and under
+// [Config.AskTaskQuestions] the agent's [TaskAnswerTool].
+func (r *runner) offered(ctx context.Context) agenttool.Set {
+	tools := r.cfg.tools(ctx)
+	if r.tasks == nil || !r.cfg.AskTaskQuestions {
+		return tools
+	}
+	if _, ok := tools.Lookup(TaskAnswerTool); ok {
+		return tools
+	}
+	return append(slices.Clip(tools), r.tasks.answerTool())
+}
+
 // toolContext is the context hooks and tools run under: ctx with a
 // snapshot of the working transcript attached, the run's reasoning
 // attribution, so a run a tool starts over the parent's items leaves
@@ -3641,7 +3654,7 @@ func (r *runner) collect(batch []*callState) ([]agenttool.Result, []*openrespons
 // batch, which runs before the run's first model call. It returns the
 // results and the calls the hook deferred.
 func (r *runner) approvedBatch(ctx context.Context, approved []approval) ([]agenttool.Result, []*openresponses.FunctionCall, error) {
-	tools := r.cfg.tools(ctx)
+	tools := r.offered(ctx)
 	ctx = r.toolContext(ctx, tools)
 	calls := make([]*openresponses.FunctionCall, len(approved))
 	for i, ap := range approved {

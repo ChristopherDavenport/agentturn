@@ -35,6 +35,15 @@ versions may break the API.
   a question asks for a permission: the elicitor is then asked with the
   `AskedCall` on its context. A `tools/a2a` task does for a call its
   agent escalated to its caller.
+- Added (experimental): `task_answer` (`TaskAnswerTool`), the tool the
+  agent offers under `Config.AskTaskQuestions` for the model to answer a
+  held task's question. It answers only tasks of calls its conversation
+  holds, checks the content against the question's form, and refuses a
+  permission, a URL question and a `ReplyTask`'s. Its facts claim names
+  the tool whose task asks.
+- Added (experimental): `ReplyTask`, a task whose questions a later call
+  of its tool answers; a `tools/a2a` task is one where such a call can
+  reach its conversation.
 - Dependencies: every module requires agenttool v0.0.43, up from v0.0.40
   (v0.0.42 in `front/a2amcp`, its `mcpclient` and `mcpserver` with it),
   for `agenttool.TaskNotifier`.

@@ -591,6 +591,12 @@ func (r *remote) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 
 	ep := &endpoint{}
 	c := &callState{remote: r, ep: ep, learn: learn}
+	if r.conversations {
+		// contextFor has checked the arguments.
+		if args, err := agenttool.Decode[conversationArgs](call.Args); err == nil {
+			c.label = args.Conversation
+		}
+	}
 	if r.detach != nil {
 		return r.detached(ctx, call, msg, c)
 	}
@@ -869,6 +875,8 @@ type callState struct {
 	// goroutine's.
 	hand   func(*outcome)
 	handed bool
+	// label is the conversation the call named, empty for none.
+	label string
 	// task is the handed-back task, which carries the questions asked
 	// after the hand-off. It is the following goroutine's.
 	task *remoteTask

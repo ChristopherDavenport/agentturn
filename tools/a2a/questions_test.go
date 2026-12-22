@@ -416,3 +416,38 @@ func TestACallToAWaitingConversationAnswersIt(t *testing.T) {
 		t.Errorf("task = %+v", st)
 	}
 }
+
+// TestWhichHandedBackTasksTakeAReply: a later call reaches a task's
+// conversation when it names it, by a label or by being on WithContextID.
+func TestWhichHandedBackTasksTakeAReply(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		opts  []Option
+		args  string
+		ok    bool
+		label string
+	}{
+		{"no conversation", nil, `{"input":"paint"}`, false, ""},
+		{"a context id", []Option{WithContextID("c-1")}, `{"input":"paint"}`, true, ""},
+		{"a label", []Option{WithConversations()}, `{"input":"paint","conversation":"walls"}`, true, "walls"},
+		{"no label", []Option{WithConversations()}, `{"input":"paint"}`, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+			close(release)
+			client, card := serve(t, askingLater{release: release}, nil)
+			tool := New(client, card, append(tc.opts, WithTaskQuestions())...)
+			var local agenttool.LocalTasks
+			res, err := tool.Execute(agenttool.ContextWithTasks(context.Background(), &local), agenttool.Call{ID: "c1", Args: json.RawMessage(tc.args)})
+			if err != nil || res.Task == nil {
+				t.Fatalf("result = %+v err = %v", res, err)
+			}
+			defer func() { _ = res.Task.Cancel(context.Background()) }()
+			key, _ := question(t, res.Task)
+			label, ok := res.Task.(agentturn.ReplyTask).ReplyTo(key)
+			if ok != tc.ok || label != tc.label {
+				t.Errorf("ReplyTo = %q, %v; want %q, %v", label, ok, tc.label, tc.ok)
+			}
+		})
+	}
+}

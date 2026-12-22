@@ -213,6 +213,8 @@ type liveTask struct {
 	// abort, and a task a resume found lost.
 	quiet bool
 	notes []openresponses.Item
+	// answered are the questions [TaskAnswerTool] answered, under mu.
+	answered map[string]bool
 }
 
 func (lt *liveTask) cancel(why string, quiet bool) {

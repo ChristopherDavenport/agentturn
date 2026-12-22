@@ -37,6 +37,10 @@ type remoteTask struct {
 	// contextID is the conversation the task is of, set before the task
 	// is shared.
 	contextID string
+	// label is the conversation a later call names to reach the task, and
+	// reachable whether one can.
+	label     string
+	reachable bool
 	done      chan struct{}
 	// cut ends the following of the task, with the cause.
 	cut context.CancelCauseFunc
@@ -205,6 +209,26 @@ func (t *remoteTask) ask(ctx context.Context, q agenttool.Elicitation) (agenttoo
 		t.mu.Unlock()
 		return agenttool.Answer{}, ctx.Err()
 	}
+}
+
+// reachable is whether a later call of the tool can be of the
+// conversation contextID: one that names label, or, naming none, is on
+// [WithContextID]'s.
+func (r *remote) reachable(contextID, label string) bool {
+	return contextID != "" && (label != "" || contextID == r.contextID)
+}
+
+// ReplyTo implements agentturn.ReplyTask: a question of the remote
+// agent's own is answered by a later call to the task's conversation,
+// where one can reach it.
+func (t *remoteTask) ReplyTo(key string) (string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	q, ok := t.questions[key]
+	if !ok || !t.reachable || string(q.Schema) != answerSchema {
+		return "", false
+	}
+	return t.label, true
 }
 
 // follows keeps t, until it ends, where a later call to its conversation
@@ -492,6 +516,7 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 	c.hand = func(out *outcome) {
 		t = newRemoteTask(out.taskID, cut, "waiting on work the agent started in the background")
 		t.contextID = out.contextID
+		t.label, t.reachable = c.label, r.reachable(t.contextID, c.label)
 		r.follows(t)
 		c.task = t
 		text := out.artifactText()
@@ -546,6 +571,8 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 	pctx, cut := context.WithCancelCause(context.WithoutCancel(ctx))
 	t := newRemoteTask(id, cut, "")
 	t.contextID = first.ContextID
+	// Labels are not kept across a restart.
+	t.reachable = r.reachable(t.contextID, "")
 	r.follows(t)
 	// The call's Callee record is on the session's record already.
 	c := &callState{remote: r, ep: &endpoint{}, handed: true, task: t, tasks: []*task{{id: id, contextID: first.ContextID, running: true, reported: true}}}
