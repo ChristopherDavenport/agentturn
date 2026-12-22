@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -125,8 +126,8 @@ func TestACallHandsBackAHeldTask(t *testing.T) {
 	if task == nil {
 		t.Fatalf("the agent holds tasks %v, want the call's", a.Tasks())
 	}
-	if !strings.Contains(out, task.ID()) {
-		t.Errorf("the call's output %q does not name the task %s", out, task.ID())
+	if !strings.Contains(out, fmt.Sprintf("its task %q waits", task.ID())) {
+		t.Errorf("the call's output %q does not name the task %s, quoted", out, task.ID())
 	}
 	if st, _ := task.State(ctx); st.Status != agenttool.TaskWorking {
 		t.Errorf("the task is %s, want working", st.Status)

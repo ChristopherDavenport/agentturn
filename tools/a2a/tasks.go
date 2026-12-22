@@ -412,7 +412,7 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 		if text != "" {
 			text += "\n\n"
 		}
-		text += fmt.Sprintf("[agent %s is still working: its task %s waits on work it started in the background. Its answer will follow as this call's late result; cancelling this call's task stops it.]", strconv.Quote(r.agentName()), out.taskID)
+		text += fmt.Sprintf("[agent %s is still working: its task %q waits on work it started in the background. Its answer will follow as this call's late result; cancelling this call's task stops it.]", strconv.Quote(r.agentName()), out.taskID)
 		handed <- agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: text}, Details: out.info(), Task: t}
 	}
 	type ended struct {

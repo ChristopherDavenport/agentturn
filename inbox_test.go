@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -168,7 +169,7 @@ func TestEventConsentStartsARunWhenIdle(t *testing.T) {
 				w.end(t)
 			}
 			got := eventTexts(a, end.Items)
-			if len(got) != 1 || !strings.Contains(got[0], "id e1") || !strings.Contains(got[0], `tool "watch"`) {
+			if len(got) != 1 || !strings.Contains(got[0], `id "e1"`) || !strings.Contains(got[0], `tool "watch"`) {
 				t.Fatalf("event messages = %q, want e1's from watch", got)
 			}
 			ins := w.events(TriggerToolEvent)
@@ -207,7 +208,7 @@ func TestEventDuringARunIsAFollowUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := eventTexts(a, end.Items)
-	if len(got) != 2 || !strings.Contains(got[0], "id e1") || !strings.Contains(got[1], "id e2") {
+	if len(got) != 2 || !strings.Contains(got[0], `id "e1"`) || !strings.Contains(got[1], `id "e2"`) {
 		t.Fatalf("event messages = %q, want e1 and e2 once each", got)
 	}
 	for _, in := range w.events(TriggerToolEvent) {
@@ -254,7 +255,7 @@ func TestEventBoundAndDropNote(t *testing.T) {
 	w.end(t)
 	// A run's items are its own: the next run holds ez alone.
 	got := eventTexts(a, end.Items)
-	if len(got) != 2 || !strings.Contains(got[0], "[2 earlier event(s)") || !strings.Contains(got[1], "id ez") {
+	if len(got) != 2 || !strings.Contains(got[0], "[2 earlier event(s)") || !strings.Contains(got[1], `id "ez"`) {
 		t.Errorf("event messages = %q, want the drop note's gap item, then ez's", got)
 	}
 	// The gap is an item of its own, and the event whole.
@@ -378,7 +379,7 @@ func TestWatchedSource(t *testing.T) {
 				}
 				w.end(t)
 			}
-			if got := eventTexts(a, end.Items); len(got) != 1 || !strings.Contains(got[0], `watched source "the repo" (id src-1)`) {
+			if got := eventTexts(a, end.Items); len(got) != 1 || !strings.Contains(got[0], `watched source "the repo" (id "src-1")`) {
 				t.Errorf("event messages = %q, want e1's from the source", got)
 			}
 			if c, _ := cursors.Load(context.Background(), "src-1"); c != "c1" {
@@ -430,7 +431,7 @@ func TestWatchedSource(t *testing.T) {
 				}
 				w.end(t)
 			}
-			if got := eventTexts(a, end.Items); len(got) != 2 || !strings.Contains(got[0], "may have been lost") || !strings.Contains(got[1], "id e2") {
+			if got := eventTexts(a, end.Items); len(got) != 2 || !strings.Contains(got[0], "may have been lost") || !strings.Contains(got[1], `id "e2"`) {
 				t.Errorf("event messages = %q, want the gap note's item, then e2's", got)
 			}
 			if err := a.Unwatch(context.Background(), "src-1"); err != nil {
@@ -509,7 +510,7 @@ func TestWatchedSourceFullResumesFromTheLastCursor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := eventTexts(a, end.Items); len(got) != 1 || !strings.Contains(got[0], "id over") {
+	if got := eventTexts(a, end.Items); len(got) != 1 || !strings.Contains(got[0], `id "over"`) {
 		t.Errorf("event messages = %q, want over's", got)
 	}
 	if c, _ := cursors.Load(context.Background(), "s"); c != "over" {
@@ -654,7 +655,7 @@ func TestCallInboxStartsNoRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.end(t)
-	if got := eventTexts(a, end.Items); len(got) != 1 || !strings.Contains(got[0], "id e9") {
+	if got := eventTexts(a, end.Items); len(got) != 1 || !strings.Contains(got[0], `id "e9"`) {
 		t.Fatalf("event messages = %q, want e9's in the next run", got)
 	}
 }
@@ -907,14 +908,14 @@ func TestAbortHoldsTheProducer(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.end(t)
-	if got := eventTexts(a, end.Items); len(got) != 1 || !strings.Contains(got[0], "id e2") {
+	if got := eventTexts(a, end.Items); len(got) != 1 || !strings.Contains(got[0], `id "e2"`) {
 		t.Errorf("the person's run took %q, want e2", got)
 	}
 	// A person's run has run: the producer's next event starts one.
 	if err := src.send(t, occurrence("e3")); err != nil {
 		t.Fatal(err)
 	}
-	if got := eventTexts(a, w.end(t).Items); len(got) != 1 || !strings.Contains(got[0], "id e3") {
+	if got := eventTexts(a, w.end(t).Items); len(got) != 1 || !strings.Contains(got[0], `id "e3"`) {
 		t.Errorf("the event's run took %q, want e3", got)
 	}
 }
@@ -1399,7 +1400,7 @@ func TestWatchedSourceSeen(t *testing.T) {
 	}
 	w.end(t)
 	got := eventTexts(a, end.Items)
-	if len(got) != 1 || !strings.Contains(got[0], "id e2") {
+	if len(got) != 1 || !strings.Contains(got[0], `id "e2"`) {
 		t.Errorf("event messages = %q, want e2's alone", got)
 	}
 	if err := a.CloseEvents(context.Background()); err != nil {
@@ -1494,8 +1495,8 @@ func TestWatchingAgainTakesTheEarlierWatchsSeenIDs(t *testing.T) {
 	w.end(t)
 	var ones, twos int
 	for _, txt := range eventTexts(a, end.Items) {
-		ones += strings.Count(txt, "id e1")
-		twos += strings.Count(txt, "id e2")
+		ones += strings.Count(txt, `id "e1"`)
+		twos += strings.Count(txt, `id "e2"`)
 	}
 	if ones != 1 || twos != 1 {
 		t.Errorf("e1 handed over %d times, e2 %d; want once each", ones, twos)
@@ -1602,7 +1603,7 @@ func TestAForeignTasksCallInboxGoesOnAsTheTasks(t *testing.T) {
 			}
 			// An event emitted before the call returned stays the call's.
 			early := eventTexts(a, end.Items)
-			if len(early) != 1 || !strings.Contains(early[0], "id e0") || strings.Contains(early[0], "task "+taskID) {
+			if len(early) != 1 || !strings.Contains(early[0], `id "e0"`) || strings.Contains(early[0], fmt.Sprintf("task %q", taskID)) {
 				t.Fatalf("early events = %q, want e0 of the call, not of the task", early)
 			}
 			if got := producerCount(a); got != 1 {
@@ -1624,7 +1625,7 @@ func TestAForeignTasksCallInboxGoesOnAsTheTasks(t *testing.T) {
 				w.end(t)
 				got = eventTexts(a, e.Items)
 			}
-			if len(got) != 1 || !strings.Contains(got[0], "id e1") || !strings.Contains(got[0], "task "+taskID) {
+			if len(got) != 1 || !strings.Contains(got[0], `id "e1"`) || !strings.Contains(got[0], fmt.Sprintf("task %q", taskID)) {
 				t.Fatalf("events after the call = %q, want e1 of the task %s", got, taskID)
 			}
 
@@ -1825,7 +1826,7 @@ func TestAnEventTheCallQueuedBeforeTheHandOffMayStartTheRunOnceBound(t *testing.
 			}
 			second := w.end(t)
 			got := eventTexts(a, second.Items)
-			if len(got) != 1 || !strings.Contains(got[0], "id e0") || strings.Contains(got[0], "task ") {
+			if len(got) != 1 || !strings.Contains(got[0], `id "e0"`) || strings.Contains(got[0], "task ") {
 				t.Fatalf("the run the event started took %q, want e0, the call's", got)
 			}
 			evs := w.events(TriggerToolEvent)
@@ -1861,7 +1862,7 @@ func TestAnEventIsTheCallsAndMayStartOnceBound(t *testing.T) {
 	if len(evs) != 1 || evs[0].Trigger.Extra["task_id"] != nil {
 		t.Errorf("event inputs = %+v, want one of the call's trigger", evs)
 	}
-	if got := eventTexts(a, end.Items); len(got) != 1 || !strings.Contains(got[0], "id e1") || strings.Contains(got[0], "task task1") {
+	if got := eventTexts(a, end.Items); len(got) != 1 || !strings.Contains(got[0], `id "e1"`) || strings.Contains(got[0], `task "task1"`) {
 		t.Errorf("the run took %q, want e1 as the call's", got)
 	}
 }

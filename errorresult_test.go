@@ -97,10 +97,10 @@ func TestTheLateFrameIsExactlyAsBefore(t *testing.T) {
 	}
 	unmarked := LateResult{CallID: "c1", Tool: "slow", State: st("fine", false)}
 	marked := LateResult{CallID: "c1", Tool: "slow", State: st("Error: x", true)}
-	if got, want := lateResultMessage(unmarked).Text(), "[The late result of your call c1 (slow), task t1: completed.]\nfine"; got != want {
+	if got, want := lateResultMessage(unmarked).Text(), "[The late result of your call \"c1\" (\"slow\"), task \"t1\": completed.]\nfine"; got != want {
 		t.Errorf("unmarked frame = %q, want %q", got, want)
 	}
-	if got, want := lateResultMessage(marked).Text(), "[The late result of your call c1 (slow), task t1: completed, with an error.]\nError: x"; got != want {
+	if got, want := lateResultMessage(marked).Text(), "[The late result of your call \"c1\" (\"slow\"), task \"t1\": completed, with an error.]\nError: x"; got != want {
 		t.Errorf("marked frame = %q, want %q", got, want)
 	}
 
@@ -114,12 +114,12 @@ func TestTheLateFrameIsExactlyAsBefore(t *testing.T) {
 		t.Fatal("test item is marked")
 	}
 	back := ts.lateResultOf(item, openresponses.Late{Status: openresponses.LateCompleted, Task: "t1"}, "slow", nil)
-	if got, want := lateResultMessage(back).Text(), "[The late result of your call c1 (slow), task t1: completed.]\nError: x"; got != want {
+	if got, want := lateResultMessage(back).Text(), "[The late result of your call \"c1\" (\"slow\"), task \"t1\": completed.]\nError: x"; got != want {
 		t.Errorf("frame of an unmarked item = %q, want %q", got, want)
 	}
 	// And the marked item's follows its mark.
 	back = ts.lateResultOf(openresponses.MarkError(item), openresponses.Late{Status: openresponses.LateCompleted, Task: "t1"}, "slow", nil)
-	if got, want := lateResultMessage(back).Text(), "[The late result of your call c1 (slow), task t1: completed, with an error.]\nError: x"; got != want {
+	if got, want := lateResultMessage(back).Text(), "[The late result of your call \"c1\" (\"slow\"), task \"t1\": completed, with an error.]\nError: x"; got != want {
 		t.Errorf("frame of a marked item = %q, want %q", got, want)
 	}
 }

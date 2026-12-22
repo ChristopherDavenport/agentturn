@@ -855,7 +855,7 @@ func (r *remote) detached(ctx context.Context, call agenttool.Call, msg *a2a.Mes
 	select {
 	case info := <-started:
 		return agenttool.Result{
-			Output:  openresponses.FunctionCallOutputData{Text: fmt.Sprintf("agent %s is working on it in the background as task %s; its answer will follow", strconv.Quote(r.agentName()), info.TaskID)},
+			Output:  openresponses.FunctionCallOutputData{Text: fmt.Sprintf("agent %s is working on it in the background as task %q; its answer will follow", strconv.Quote(r.agentName()), info.TaskID)},
 			Details: info,
 		}, nil
 	case e := <-done:

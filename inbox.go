@@ -147,7 +147,9 @@ type EventOrigin struct {
 	SourceID, Source string
 }
 
-// says is the origin as the model reads it.
+// says is the origin as the model reads it. It stands outside the
+// untrusted-data markers and a remote may choose any of its strings, a
+// task's ID among them, so each is quoted.
 func (o EventOrigin) says() string {
 	if o == (EventOrigin{}) {
 		return "an origin the agent no longer knows"
@@ -157,11 +159,11 @@ func (o EventOrigin) says() string {
 		if src == "" {
 			src = o.SourceID
 		}
-		return fmt.Sprintf("watched source %q (id %s)", oneLine(src), oneLine(o.SourceID))
+		return fmt.Sprintf("watched source %q (id %q)", oneLine(src), oneLine(o.SourceID))
 	}
-	s := fmt.Sprintf("tool %q, call %s", oneLine(o.Tool), oneLine(o.CallID))
+	s := fmt.Sprintf("tool %q, call %q", oneLine(o.Tool), oneLine(o.CallID))
 	if o.TaskID != "" {
-		s += ", task " + oneLine(o.TaskID)
+		s += fmt.Sprintf(", task %q", oneLine(o.TaskID))
 	}
 	return s
 }
@@ -626,12 +628,12 @@ func eventText(de DeliveredEvent) string {
 	if de.Note != "" {
 		b.WriteString(de.Note + "\n")
 	}
-	fmt.Fprintf(&b, "[Event from %s: type %s, id %s", de.Origin.says(), oneLine(ev.Name), oneLine(ev.ID))
+	fmt.Fprintf(&b, "[Event from %s: type %q, id %q", de.Origin.says(), oneLine(ev.Name), oneLine(ev.ID))
 	if !ev.Time.IsZero() {
 		fmt.Fprintf(&b, ", at %s", ev.Time.UTC().Format(time.RFC3339))
 	}
 	if ev.Cause != "" {
-		fmt.Fprintf(&b, ", caused by call %s", oneLine(ev.Cause))
+		fmt.Fprintf(&b, ", caused by call %q", oneLine(ev.Cause))
 	}
 	b.WriteString("]\n")
 	b.WriteString(eventNotice + "\n")

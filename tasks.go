@@ -736,16 +736,18 @@ func mergeLabels(a, b []agenttool.Label) []agenttool.Label {
 
 // lateResultMessage is a task's end as the model reads it. The call
 // already has its output, the immediate one, so the message names the
-// call, then gives the result's parts as they are, or its text.
+// call, then gives the result's parts as they are, or its text. The
+// header quotes the call, the tool and the task, whose strings are a
+// provider's, a tool's or a remote's to choose.
 func lateResultMessage(late LateResult) *openresponses.Message {
 	st := late.State
 	status := string(st.Status)
 	if st.Status == agenttool.TaskCompleted && st.Result != nil && st.Result.IsError {
 		status += ", with an error"
 	}
-	head := fmt.Sprintf("[The late result of your call %s (%s), task %s: %s.]", late.CallID, late.Tool, st.ID, status)
+	head := fmt.Sprintf("[The late result of your call %q (%q), task %q: %s.]", oneLine(late.CallID), oneLine(late.Tool), oneLine(st.ID), status)
 	if late.Tool == "" {
-		head = fmt.Sprintf("[The late result of your call %s, task %s: %s.]", late.CallID, st.ID, status)
+		head = fmt.Sprintf("[The late result of your call %q, task %q: %s.]", oneLine(late.CallID), oneLine(st.ID), status)
 	}
 	switch st.Status {
 	case agenttool.TaskCompleted:

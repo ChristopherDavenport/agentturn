@@ -195,8 +195,8 @@ func TestDetachedCallsLeaveTheBatch(t *testing.T) {
 				case *openresponses.FunctionCall:
 					calls[v.CallID] = v.Name
 				case *openresponses.FunctionCallOutput:
-					if !strings.Contains(v.Output.Text, "working on it in the background") {
-						t.Errorf("output of %s = %q, want it running", v.CallID, v.Output.Text)
+					if !strings.Contains(v.Output.Text, `working on it in the background as task "`) {
+						t.Errorf("output of %s = %q, want it running, its task quoted", v.CallID, v.Output.Text)
 					}
 				}
 			}

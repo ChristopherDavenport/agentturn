@@ -5,6 +5,15 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed: the call, task, source and event IDs and names that agentturn
+  writes for the model outside the untrusted-data markers (an event
+  frame's header, a gap note, a late result's header, the note of an
+  answer a task never took, and the lines naming a background task in
+  `tools/a2a` and `session`) are quoted, so one a remote chose cannot
+  pass for another header.
+
 ## v0.0.59 - 2026-12-21
 
 - Added (experimental): `Config.AskTaskQuestions` puts the questions a

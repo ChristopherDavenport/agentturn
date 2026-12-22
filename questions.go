@@ -406,7 +406,7 @@ func lostAnswerNote(lt *liveTask, ans agenttool.Answer, why string) openresponse
 	case agenttool.ByAgent:
 		whose = "Another agent's"
 	}
-	text := fmt.Sprintf("%s answer to a question of your call %s (%s) did not reach the task: %s.", whose, lt.callID, lt.tool, why)
+	text := fmt.Sprintf("%s answer to a question of your call %q (%q) did not reach the task: %s.", whose, oneLine(lt.callID), oneLine(lt.tool), why)
 	if ans.Note != "" {
 		text += " " + saidBy(ans.By, ans.Note)
 	}

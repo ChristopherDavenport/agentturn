@@ -21,7 +21,7 @@ import (
 // before.
 func TestReplayAnswersAndOpenTasks(t *testing.T) {
 	const (
-		notRun = "[task t1 was started before the session stopped; its result follows when the task ends]"
+		notRun = `[task "t1" was started before the session stopped; its result follows when the task ends]`
 		reason = "not run again: started as task t1"
 	)
 	cases := []struct {
