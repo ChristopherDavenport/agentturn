@@ -100,93 +100,11 @@ func ended(t *testing.T, task agenttool.Task) agenttool.TaskState {
 	return st
 }
 
-func TestAHandedBackTaskCarriesItsQuestion(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		answer agenttool.Answer
-		want   string // the result, "" for a task that ends input-required
-	}{
-		{"accept", agenttool.Answer{Action: agenttool.ActionAccept, Content: json.RawMessage(`{"answer":"blue"}`)}, "painted blue"},
-		{"decline", agenttool.Answer{Action: agenttool.ActionDecline}, ""},
-		{"cancel", agenttool.Answer{Action: agenttool.ActionCancel}, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			release := make(chan struct{})
-			client, card := serve(t, askingLater{release: release}, nil)
-			task := handed(t, New(client, card, WithTaskQuestions(), WithPollInterval(MinPollInterval)))
-			changed := task.(agenttool.TaskNotifier).Changed()
-			close(release)
-			select {
-			case <-changed:
-			case <-time.After(10 * time.Second):
-				t.Fatal("Changed did not wake")
-			}
-			key, q := question(t, task)
-			if q.Message != "which colour?" || len(q.Schema) == 0 {
-				t.Errorf("question = %+v", q)
-			}
-			if err := task.(agenttool.TaskAnswerer).Answer(context.Background(), "no such key", tc.answer); err == nil {
-				t.Error("an answer to no question was taken")
-			}
-			if err := task.(agenttool.TaskAnswerer).Answer(context.Background(), key, tc.answer); err != nil {
-				t.Fatal(err)
-			}
-			st := ended(t, task)
-			var ire *InputRequiredError
-			if tc.want == "" {
-				if !errors.As(st.Err, &ire) || st.Status != agenttool.TaskFailed || len(st.Questions) != 0 {
-					t.Errorf("task = %+v, want failed input-required", st)
-				}
-				return
-			}
-			if st.Status != agenttool.TaskCompleted || st.Result == nil || st.Result.Output.Text != tc.want {
-				t.Errorf("task = %+v, want %q", st, tc.want)
-			}
-		})
-	}
-}
-
-func TestCancellingATaskWithAnOpenQuestion(t *testing.T) {
+func TestAHandedBackTaskEndsOnAQuestionItCannotCarry(t *testing.T) {
 	release := make(chan struct{})
 	close(release)
 	client, card := serve(t, askingLater{release: release}, nil)
-	task := handed(t, New(client, card, WithTaskQuestions()))
-	question(t, task)
-	if err := task.Cancel(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if st := ended(t, task); st.Status != agenttool.TaskCancelled || len(st.Questions) != 0 {
-		t.Errorf("task = %+v, want cancelled", st)
-	}
-}
-
-func TestAResumedTaskCarriesItsQuestion(t *testing.T) {
-	release := make(chan struct{})
-	close(release)
-	client, card := serve(t, askingLater{release: release}, nil)
-	tool := New(client, card, WithTaskQuestions(), WithPollInterval(MinPollInterval))
-	first := handed(t, tool)
-	question(t, first)
-	// The process that held first ends; a new handle finds the task.
-	task, err := agenttool.ResumeTaskOf(context.Background(), tool, agenttool.Background{ID: first.ID()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, _ := question(t, task)
-	if err := task.(agenttool.TaskAnswerer).Answer(context.Background(), key, agenttool.Answer{Action: agenttool.ActionAccept, Content: json.RawMessage(`{"answer":"red"}`)}); err != nil {
-		t.Fatal(err)
-	}
-	if st := ended(t, task); st.Status != agenttool.TaskCompleted || st.Result.Output.Text != "painted red" {
-		t.Errorf("task = %+v", st)
-	}
-	_ = first.Cancel(context.Background())
-}
-
-func TestWithoutTaskQuestionsAHandedBackTaskFails(t *testing.T) {
-	release := make(chan struct{})
-	close(release)
-	client, card := serve(t, askingLater{release: release}, nil)
-	task := handed(t, New(client, card, WithPollInterval(MinPollInterval)))
+	task := handed(t, New(client, card, WithTaskPermissions(), WithPollInterval(MinPollInterval)))
 	st := ended(t, task)
 	var ire *InputRequiredError
 	if st.Status != agenttool.TaskFailed || !errors.As(st.Err, &ire) || ire.Message != "which colour?" || len(st.Questions) != 0 {
@@ -194,7 +112,7 @@ func TestWithoutTaskQuestionsAHandedBackTaskFails(t *testing.T) {
 	}
 }
 
-func TestAnAfterHandOffHookAnswersBesideTaskQuestions(t *testing.T) {
+func TestAnAfterHandOffHookAnswersBesideTaskPermissions(t *testing.T) {
 	release := make(chan struct{})
 	client, card := serve(t, askingLater{release: release}, nil)
 	listed := make(chan int, 1)
@@ -206,7 +124,7 @@ func TestAnAfterHandOffHookAnswersBesideTaskQuestions(t *testing.T) {
 		listed <- len(st.Questions)
 		return []a2a.Part{a2a.TextPart{Text: "green"}}, nil
 	}
-	task = handed(t, New(client, card, WithTaskQuestions(), WithInputRequiredAfterHandOff(), WithInputRequired(hook)))
+	task = handed(t, New(client, card, WithTaskPermissions(), WithInputRequiredAfterHandOff(), WithInputRequired(hook)))
 	close(ready)
 	close(release)
 	st := ended(t, task)
@@ -215,50 +133,6 @@ func TestAnAfterHandOffHookAnswersBesideTaskQuestions(t *testing.T) {
 	}
 	if n := <-listed; n != 0 {
 		t.Errorf("the task listed %d questions beside the hook", n)
-	}
-}
-
-// TestAQuestionTheRemoteTaskLeavesIsWithdrawn: the remote task is read
-// while its question waits, so one cancelled, or answered by another, is
-// seen without an answer from here.
-func TestAQuestionTheRemoteTaskLeavesIsWithdrawn(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		leave func(context.Context, *a2aclient.Client, a2a.TaskID) error
-		want  agenttool.TaskStatus
-	}{
-		{"cancelled there", func(ctx context.Context, c *a2aclient.Client, id a2a.TaskID) error {
-			_, err := c.CancelTask(ctx, &a2a.TaskIDParams{ID: id})
-			return err
-		}, agenttool.TaskFailed},
-		{"answered there", func(ctx context.Context, c *a2aclient.Client, id a2a.TaskID) error {
-			first, err := c.GetTask(ctx, &a2a.TaskQueryParams{ID: id})
-			if err != nil {
-				return err
-			}
-			_, err = c.SendMessage(ctx, &a2a.MessageSendParams{Message: a2a.NewMessageForTask(a2a.MessageRoleUser, first, a2a.TextPart{Text: "pink"})})
-			return err
-		}, agenttool.TaskCompleted},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			release := make(chan struct{})
-			close(release)
-			client, card := serve(t, askingLater{release: release}, nil)
-			task := handed(t, New(client, card, WithTaskQuestions(), WithPollInterval(MinPollInterval)))
-			question(t, task)
-			changed := task.(agenttool.TaskNotifier).Changed()
-			if err := tc.leave(context.Background(), client, a2a.TaskID(task.ID())); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case <-changed:
-			case <-time.After(10 * time.Second):
-				t.Fatal("Changed did not wake")
-			}
-			if st := ended(t, task); st.Status != tc.want || len(st.Questions) != 0 {
-				t.Errorf("task = %+v, want %s", st, tc.want)
-			}
-		})
 	}
 }
 
@@ -286,27 +160,6 @@ func TestAnAnswerTakenAsTheAskEndsIsUsed(t *testing.T) {
 	task.mu.Unlock()
 	if err := <-got; err != nil || answer.Action != agenttool.ActionAccept {
 		t.Errorf("ask = %+v, %v; want the answer", answer, err)
-	}
-}
-
-// TestAnAnswerAsTheRemoteTaskMovesOnIsRefused: the remote task left the
-// question before its answer was sent, and Answer says so.
-func TestAnAnswerAsTheRemoteTaskMovesOnIsRefused(t *testing.T) {
-	release := make(chan struct{})
-	close(release)
-	client, card := serve(t, askingLater{release: release}, nil)
-	// No poll sees the move before the answer.
-	task := handed(t, New(client, card, WithTaskQuestions(), WithPollInterval(time.Hour)))
-	key, _ := question(t, task)
-	if _, err := client.CancelTask(context.Background(), &a2a.TaskIDParams{ID: a2a.TaskID(task.ID())}); err != nil {
-		t.Fatal(err)
-	}
-	err := task.(agenttool.TaskAnswerer).Answer(context.Background(), key, agenttool.Answer{Action: agenttool.ActionAccept, Content: json.RawMessage(`{"answer":"blue"}`)})
-	if !errors.Is(err, errQuestionGone) {
-		t.Errorf("answer err = %v, want the question gone", err)
-	}
-	if st := ended(t, task); st.Status != agenttool.TaskFailed {
-		t.Errorf("task = %+v", st)
 	}
 }
 
@@ -357,7 +210,7 @@ func TestAnEscalatedPermissionOfAHandedBackTaskIsAskedAsOne(t *testing.T) {
 		t.Run(string(tc.action), func(t *testing.T) {
 			release := make(chan struct{})
 			client, card := serve(t, escalatingLater{askingLater{release: release}}, nil)
-			tool := New(client, card, WithName("worker"), WithTaskQuestions(), WithAskCaller(), WithPollInterval(MinPollInterval))
+			tool := New(client, card, WithName("worker"), WithTaskPermissions(), WithAskCaller(), WithPollInterval(MinPollInterval))
 			asked := make(chan agentturn.AskedCall, 1)
 			a := agentturn.New(agentturn.Config{Model: relays{tool: "worker"}, Tools: []agenttool.Tool{tool}, Tasks: true, AskTaskQuestions: true,
 				ToolElicitor: func(ctx context.Context, _ agenttool.Elicitation) (agenttool.Answer, error) {
@@ -390,29 +243,82 @@ func TestAnEscalatedPermissionOfAHandedBackTaskIsAskedAsOne(t *testing.T) {
 	}
 }
 
-// TestACallToAWaitingConversationAnswersIt: the caller's next message to
-// the conversation is the answer the handed-back task waits for.
-func TestACallToAWaitingConversationAnswersIt(t *testing.T) {
+// permitted serves an agent that escalates a call after the hand-off once
+// release closes, and returns the task handed back for it.
+func permitted(t *testing.T, release chan struct{}, opts ...Option) (*a2aclient.Client, agenttool.Tool, agenttool.Task) {
+	t.Helper()
+	client, card := serve(t, escalatingLater{askingLater{release: release}}, nil)
+	tool := New(client, card, append([]Option{WithTaskPermissions(), WithAskCaller()}, opts...)...)
+	return client, tool, handed(t, tool)
+}
+
+var approve = agenttool.Answer{Action: agenttool.ActionAccept}
+
+func TestAPermissionTheRemoteTaskLeavesIsWithdrawn(t *testing.T) {
 	release := make(chan struct{})
 	close(release)
-	client, card := serve(t, askingLater{release: release}, nil)
-	tool := New(client, card, WithContextID("conversation-1"), WithTaskQuestions(), WithPollInterval(MinPollInterval))
-	task := handed(t, tool)
+	client, _, task := permitted(t, release, WithPollInterval(MinPollInterval))
 	question(t, task)
 	changed := task.(agenttool.TaskNotifier).Changed()
-	res, err := tool.Execute(context.Background(), agenttool.Call{ID: "c2", Args: json.RawMessage(`{"input":"teal"}`)})
-	if err != nil || res.Task != nil || !strings.Contains(res.Output.Text, task.ID()) {
-		t.Fatalf("result = %+v err = %v, want the message taken as the answer", res, err)
+	if _, err := client.CancelTask(context.Background(), &a2a.TaskIDParams{ID: a2a.TaskID(task.ID())}); err != nil {
+		t.Fatal(err)
 	}
 	select {
 	case <-changed:
 	case <-time.After(10 * time.Second):
 		t.Fatal("Changed did not wake")
 	}
-	if st, _ := task.State(context.Background()); len(st.Questions) != 0 {
-		t.Errorf("questions = %v after the call answered", st.Questions)
+	if st := ended(t, task); st.Status != agenttool.TaskFailed || len(st.Questions) != 0 {
+		t.Errorf("task = %+v, want failed", st)
 	}
-	if st := ended(t, task); st.Status != agenttool.TaskCompleted || st.Result.Output.Text != "painted teal" {
+}
+
+// TestAnApprovalAsTheRemoteTaskMovesOnIsRefused: the remote task left the
+// question before its answer was sent, and Answer says so.
+func TestAnApprovalAsTheRemoteTaskMovesOnIsRefused(t *testing.T) {
+	release := make(chan struct{})
+	close(release)
+	// No poll sees the move before the answer.
+	client, _, task := permitted(t, release, WithPollInterval(time.Hour))
+	key, _ := question(t, task)
+	if _, err := client.CancelTask(context.Background(), &a2a.TaskIDParams{ID: a2a.TaskID(task.ID())}); err != nil {
+		t.Fatal(err)
+	}
+	if err := task.(agenttool.TaskAnswerer).Answer(context.Background(), key, approve); !errors.Is(err, errQuestionGone) {
+		t.Errorf("answer err = %v, want the question gone", err)
+	}
+	ended(t, task)
+}
+
+func TestCancellingATaskWithAnOpenPermission(t *testing.T) {
+	release := make(chan struct{})
+	close(release)
+	_, _, task := permitted(t, release)
+	question(t, task)
+	if err := task.Cancel(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := ended(t, task); st.Status != agenttool.TaskCancelled || len(st.Questions) != 0 {
+		t.Errorf("task = %+v, want cancelled", st)
+	}
+}
+
+func TestAResumedTaskCarriesItsPermission(t *testing.T) {
+	release := make(chan struct{})
+	close(release)
+	_, tool, first := permitted(t, release, WithPollInterval(MinPollInterval))
+	question(t, first)
+	// The process that held first ends; a new handle finds the task.
+	task, err := agenttool.ResumeTaskOf(context.Background(), tool, agenttool.Background{ID: first.ID()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := question(t, task)
+	if err := task.(agenttool.TaskAnswerer).Answer(context.Background(), key, approve); err != nil {
+		t.Fatal(err)
+	}
+	if st := ended(t, task); st.Status != agenttool.TaskCompleted || !strings.Contains(st.Result.Output.Text, `"approve":true`) {
 		t.Errorf("task = %+v", st)
 	}
+	_ = first.Cancel(context.Background())
 }

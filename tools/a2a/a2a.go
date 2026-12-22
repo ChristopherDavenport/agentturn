@@ -27,8 +27,8 @@
 // task again by its ID after a restart (agenttool.TaskResumer),
 // following it with tasks/get. A question the task asks after the call
 // returned is nobody's to answer from there, and ends the call's task
-// as failed, saying what it waits on, unless [WithTaskQuestions] has the
-// task carry it or [WithInputRequiredAfterHandOff] a hook answer it. Each
+// as failed, saying what it waits on, unless [WithTaskPermissions] has the
+// task carry a permission it asks for. Each
 // time the agent answers again while work it started still runs, front/a2a
 // writes another held status, and the text that arrived since the last one, the hand-off
 // before it, is emitted as a [ReportEvent] on the call's inbox
@@ -303,27 +303,22 @@ func WithInputRequired(fn InputRequired) Option { return func(r *remote) { r.inp
 
 // WithInputRequiredAfterHandOff has a question the remote agent asks
 // after the call handed its task back (agenttool.Result.Task) put to
-// [WithInputRequired] too. It is for a host with no watcher of its tasks'
-// questions, which answers them itself; [WithTaskQuestions] is the general
-// path, and where both are set the hook wins. The hook runs in the
+// [WithInputRequired] too. The hook runs in the
 // background, on a context that carries the call's values and is cancelled
 // by the task's cancel, and finds the elicitor of the task for itself,
 // since the call's own has gone with the call. Off by default.
 func WithInputRequiredAfterHandOff() Option { return func(r *remote) { r.askAfterHandOff = true } }
 
-// WithTaskQuestions has a handed-back task carry a question the remote
-// agent asks after the call returned (agenttool.TaskState.Questions) and
-// take its answer (agenttool.TaskAnswerer), for a harness that answers a
-// task's questions, such as agentturn's Config.AskTaskQuestions. Where
-// [WithInputRequiredAfterHandOff] and [WithInputRequired] are both set the
-// hook answers and the task lists none. While the task waits on a question
-// of the remote agent's own, a call of the tool to the same conversation
-// ([WithContextID], or a label of [WithConversations]) is its answer: its
-// input is sent on the task, and the call returns saying so. A call the
-// remote agent escalated is a permission, which the task says it is
-// (agentturn.PermissionTask), and no call answers it.
-// Off by default: the task then ends failed, saying what it waits on.
-func WithTaskQuestions() Option { return func(r *remote) { r.taskQuestions = true } }
+// WithTaskPermissions has a handed-back task carry the permissions the
+// remote agent asks its caller for after the call returned: each call its
+// policy escalated is a question of the task (agenttool.TaskState.Questions)
+// that says it asks for a permission (agentturn.PermissionTask) and takes
+// the answer (agenttool.TaskAnswerer), for a harness that asks a task's
+// questions of its host, such as agentturn's Config.AskTaskQuestions. It
+// needs [WithAskCaller]. Where [WithInputRequiredAfterHandOff] and
+// [WithInputRequired] are both set the hook answers and the task lists
+// none. Off by default: the task then ends failed, saying what it waits on.
+func WithTaskPermissions() Option { return func(r *remote) { r.taskPermissions = true } }
 
 // WithAskCaller answers a task that waits only on calls the remote
 // agent's own policy escalated to its caller, as front/a2a's
@@ -536,14 +531,12 @@ type remote struct {
 	inputRequired InputRequired
 	// askAfterHandOff is [WithInputRequiredAfterHandOff].
 	askAfterHandOff bool
-	// taskQuestions is [WithTaskQuestions], and waitingTasks the
-	// handed-back tasks a later call may answer.
-	taskQuestions bool
-	waitingTasks  sync.Map
-	inputRounds   int
-	detach        func(callID string, info TaskInfo, final *a2a.Task, err error)
-	pollInterval  time.Duration
-	schema        json.RawMessage
+	// taskPermissions is [WithTaskPermissions].
+	taskPermissions bool
+	inputRounds     int
+	detach          func(callID string, info TaskInfo, final *a2a.Task, err error)
+	pollInterval    time.Duration
+	schema          json.RawMessage
 	// agent is the remote agent's name, from its card, which a question
 	// [WithAskCaller] asks names.
 	agent     string
@@ -582,12 +575,6 @@ func (r *remote) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 	}
 	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: input})
 	msg.ContextID = contextID
-
-	// A message to a conversation whose task waits on a question is the
-	// answer to it ([WithTaskQuestions]).
-	if res, ok := r.answerWaiting(ctx, contextID, input); ok {
-		return res, nil
-	}
 
 	ep := &endpoint{}
 	c := &callState{remote: r, ep: ep, learn: learn}
@@ -634,9 +621,9 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 		if out.state != a2a.TaskStateInputRequired || out.taskID == "" || rounds >= r.inputRounds {
 			break
 		}
-		if c.handed && r.carriesQuestions() {
+		if c.handed && r.carriesPermissions() && escalatedIn(out.status) > 0 {
 			// The call has returned, and whoever would have answered was
-			// the call's to ask: the task carries the question.
+			// the call's to ask: the task carries the permission.
 			answer, ok, err := r.askOnTask(ctx, out, c)
 			if err != nil {
 				if ctx.Err() != nil {

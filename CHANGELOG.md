@@ -21,16 +21,15 @@ versions may break the API.
   to call when somebody who can answer arrives. After five failures in a
   row the agent otherwise asks again only on a change of the task, or
   every ten minutes.
-- Added (tools/a2a): `WithTaskQuestions()`, off by default, has a
-  handed-back task, or a resumed one, carry the question its agent asks:
-  its state is input-required with the question, a form with one `answer`
-  field, and it takes the answer (`agenttool.TaskAnswerer`) and says when
-  it changes (`agenttool.TaskNotifier`). The remote task is read while the
-  question waits, and a question it leaves is withdrawn. A decline or a
-  cancel ends the task failed input-required. A
-  `WithInputRequiredAfterHandOff` hook, where set, answers instead. A new
-  call to the same conversation while the task waits on a question is its
-  answer.
+- Added (tools/a2a): `WithTaskPermissions()`, off by default, has a
+  handed-back task, or a resumed one, carry a permission its agent asks its
+  caller for (a call it escalated, under `WithAskCaller`): its state is
+  input-required with the question, it takes the answer
+  (`agenttool.TaskAnswerer`), says it asks for a permission
+  (`PermissionTask`) and says when it changes (`agenttool.TaskNotifier`).
+  The remote task is read while the question waits, and a question it leaves
+  is withdrawn. A `WithInputRequiredAfterHandOff` hook, where set, answers
+  instead.
 - Added (experimental): `PermissionTask`, which a task implements to say
   a question asks for a permission: the elicitor is then asked with the
   `AskedCall` on its context. A `tools/a2a` task does for a call its

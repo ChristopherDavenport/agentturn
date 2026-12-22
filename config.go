@@ -273,6 +273,10 @@ type Config struct {
 	// after its call returned. A task of the agent's own lists none: its
 	// work asks the elicitor of its call directly.
 	//
+	// These are the host's questions, a remote server's task's and a
+	// permission another agent's task asks: the model is never told of
+	// them and answers none.
+	//
 	// Who is asked: [Config.ToolElicitor] when set; otherwise the
 	// elicitor of the run that made the call, which may end with that run
 	// or its request, after which nobody is asked. A host that wants a
