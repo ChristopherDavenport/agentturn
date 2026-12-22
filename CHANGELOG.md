@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.60 - 2026-12-22
 
 - Fixed: the call, task, source and event IDs and names that agentturn
   writes for the model outside the untrusted-data markers (an event
