@@ -1754,6 +1754,11 @@ func (r *runner) appendOne(item openresponses.Item, mode InputMode, trigger, end
 		// under, for it alone, as it does on its queued report.
 		trigger = prov.Source
 	}
+	// A task's question is told only to a transcript that holds the call
+	// that started the task, whatever became of the one it was queued for.
+	if trigger.Kind == TriggerCallee && trigger.Extra["status"] == statusAsking && !holdsCall(Transcript(r.transcript), trigger.Ref) {
+		return nil
+	}
 	item, hidden, copied := marks(item)
 	if err := r.emit(&ItemStart{RunID: r.runID, Turn: r.turn, Item: item, Hidden: hidden, Copied: copied, Provenance: prov}); err != nil {
 		return err

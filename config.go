@@ -314,6 +314,15 @@ type Config struct {
 	//
 	// Experimental: agenttool RFC 0002.
 	AskTaskQuestions bool
+	// TaskQuestionForHost, under [Config.AskTaskQuestions], keeps a
+	// question for the host: one it reports true of goes to the
+	// elicitor, and not to the model. It can only move a question that
+	// way; a permission and a URL question are the host's whatever it
+	// says. It may be called more than once for a question and must
+	// answer the same.
+	//
+	// Experimental: agenttool RFC 0002.
+	TaskQuestionForHost func(ctx context.Context, q TaskQuestion, e agenttool.Elicitation) bool
 	// TaskQuestionPoll is how often a task that does not implement
 	// agenttool.TaskNotifier is read for questions under
 	// [Config.AskTaskQuestions]. Zero means one second.

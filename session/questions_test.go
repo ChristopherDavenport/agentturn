@@ -52,6 +52,7 @@ func TestATaskQuestionAskedAfterTheCallIsFiledUnderIt(t *testing.T) {
 	var callID string
 	a := agentturn.New(agentturn.Config{
 		Model: &echo.Adapter{}, Tools: []agenttool.Tool{ask}, Tasks: true, AskTaskQuestions: true,
+		TaskQuestionForHost: func(context.Context, agentturn.TaskQuestion, agenttool.Elicitation) bool { return true },
 		ToolElicitor: rec.Elicitor("human", func(ctx context.Context, _ agenttool.Elicitation) (agenttool.Answer, error) {
 			q, _ := agentturn.TaskQuestionFrom(ctx)
 			callID = q.CallID

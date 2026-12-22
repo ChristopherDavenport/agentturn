@@ -95,11 +95,28 @@ func questionsOf(lt *liveTask, cfg Config, ctx context.Context) {
 	if !cfg.AskTaskQuestions {
 		return
 	}
+	lt.watched = true
+	lt.forHost = cfg.TaskQuestionForHost
 	lt.elicit = toolElicitor(cfg, ctx)
 	lt.poll = cfg.TaskQuestionPoll
 	if lt.poll <= 0 {
 		lt.poll = taskQuestionPoll
 	}
+}
+
+// hostRouted reports whether the question key of lt's task is the host's
+// to answer rather than the model's: a permission, a URL, or one
+// [Config.TaskQuestionForHost] keeps.
+func (lt *liveTask) hostRouted(ctx context.Context, key string, q agenttool.Elicitation) bool {
+	if p, ok := lt.task.(PermissionTask); ok {
+		if _, permission := p.Permission(key); permission {
+			return true
+		}
+	}
+	if q.URL != "" {
+		return true
+	}
+	return lt.forHost != nil && lt.forHost(ctx, TaskQuestion{CallID: lt.callID, Tool: lt.tool, TaskID: lt.task.ID(), Key: key}, q)
 }
 
 // askedQuestion is what the agent remembers of one question of a task.
@@ -156,8 +173,11 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 	// What the answerer says with an answer is kept until the task has the
 	// answer, then held with the task for its late result.
 	var said openresponses.Item
-	elicit := answerNoting(lt.elicit, func(note openresponses.Item, _ string) { said = note })
-	ctx = agenttool.ContextWithElicitor(ctx, elicit)
+	var elicit agenttool.Elicitor
+	if lt.elicit != nil {
+		elicit = answerNoting(lt.elicit, func(note openresponses.Item, _ string) { said = note })
+		ctx = agenttool.ContextWithElicitor(ctx, elicit)
+	}
 	first, most := ts.askRetry()
 	asked := map[string]*askedQuestion{}
 	// lost tells the model of an answer the task never took.
@@ -223,6 +243,7 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 				if _, ok := st.Questions[k]; !ok {
 					lost(q, lostWithdrawn)
 					delete(asked, k)
+					lt.unclaim(k)
 				}
 			}
 			switch {
@@ -259,6 +280,19 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 				later := func() {
 					q.wait = min(max(2*q.wait, first), most)
 					q.at = time.Now().Add(q.wait)
+				}
+				if q.answer == nil && !lt.hostRouted(ctx, key, st.Questions[key]) {
+					// The model's: told once, and answered by a call.
+					if err := ts.announce(lt, key, st.Questions[key]); err != nil {
+						later()
+					} else {
+						q.done = true
+					}
+					continue
+				}
+				if q.answer == nil && lt.elicit == nil {
+					q.done = true
+					continue
 				}
 				if q.answer == nil {
 					qctx := context.WithValue(ctx, taskQuestionKey{}, TaskQuestion{CallID: lt.callID, Tool: lt.tool, TaskID: lt.task.ID(), Key: key})

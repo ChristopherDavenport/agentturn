@@ -14,6 +14,9 @@ import (
 	"github.com/ChristopherDavenport/openresponses"
 )
 
+// toHost keeps every question for the elicitor.
+func toHost(context.Context, TaskQuestion, agenttool.Elicitation) bool { return true }
+
 // questionTask is a task another owner runs that asks. It has no
 // Changed: notifyingTask adds it.
 type questionTask struct {
@@ -216,7 +219,7 @@ func TestAskTaskQuestions(t *testing.T) {
 	for _, action := range []agenttool.Action{agenttool.ActionAccept, agenttool.ActionDecline, agenttool.ActionCancel} {
 		t.Run(string(action), func(t *testing.T) {
 			task, s := newQuestionTask(), newScripted()
-			askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, ToolElicitor: s.elicit})
+			askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit})
 			task.askFor("k1")
 			p := s.next(t)
 			want := TaskQuestion{CallID: p.call, Tool: "slow", TaskID: "task_q", Key: "k1"}
@@ -233,7 +236,7 @@ func TestAskTaskQuestions(t *testing.T) {
 func TestAskTaskQuestionsInOrderAndOnce(t *testing.T) {
 	task, s := newQuestionTask(), newScripted()
 	task.keep = true // answered keys stay listed
-	askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, ToolElicitor: s.elicit})
+	askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit})
 	task.askFor("b", "a")
 	for _, key := range []string{"a", "b"} {
 		if p := s.next(t); p.info.Key != key {
@@ -248,7 +251,7 @@ func TestAskTaskQuestionsInOrderAndOnce(t *testing.T) {
 
 func TestAskTaskQuestionsElicitorError(t *testing.T) {
 	task, s := newQuestionTask(), newScripted()
-	askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, ToolElicitor: s.elicit})
+	askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit})
 	task.askFor("k")
 	for range 3 {
 		s.next(t)
@@ -264,7 +267,7 @@ func TestAskTaskQuestionsElicitorError(t *testing.T) {
 
 func TestAskTaskQuestionsReusedKey(t *testing.T) {
 	task, s := newQuestionTask(), newScripted()
-	askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, ToolElicitor: s.elicit})
+	askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit})
 	task.askFor("k")
 	s.next(t)
 	s.say(agenttool.ActionAccept)
@@ -279,7 +282,7 @@ func TestAskTaskQuestionsReusedKey(t *testing.T) {
 func TestAskTaskQuestionsStopsAskingAFailingElicitor(t *testing.T) {
 	task, s := newQuestionTask(), newScripted()
 	failed := make(chan string, 8)
-	askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, ToolElicitor: s.elicit, OnWatchError: func(id string, _ error) { failed <- id }})
+	askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit, OnWatchError: func(id string, _ error) { failed <- id }})
 	fail := func() {
 		for range elicitorFailures {
 			s.next(t)
@@ -323,7 +326,7 @@ func TestAskTaskQuestionsNotes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			task, s := newQuestionTask(), newScripted()
-			a := askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, ToolElicitor: s.elicit})
+			a := askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit})
 			task.askFor("k")
 			s.next(t)
 			tc.play(t, task, s)
@@ -357,7 +360,7 @@ func TestAskTaskQuestionsStalledIsAskedAgain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			task, s := newQuestionTask(), newScripted()
 			failed := make(chan string, 8)
-			a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task})}, Tasks: true, AskTaskQuestions: true, ToolElicitor: s.elicit, OnWatchError: func(id string, _ error) { failed <- id }})
+			a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task})}, Tasks: true, AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit, OnWatchError: func(id string, _ error) { failed <- id }})
 			ts := a.taskState()
 			ts.retryFirst, ts.retryMost, ts.rearmAfter = time.Millisecond, 2*time.Millisecond, tc.rearm
 			if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
@@ -389,7 +392,7 @@ func TestAskTaskQuestionsStalledIsAskedAgain(t *testing.T) {
 
 func TestRetryTaskQuestionsEndsABackOff(t *testing.T) {
 	task, s := newQuestionTask(), newScripted()
-	a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task})}, Tasks: true, AskTaskQuestions: true, ToolElicitor: s.elicit})
+	a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task})}, Tasks: true, AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit})
 	ts := a.taskState()
 	ts.retryFirst, ts.retryMost = time.Hour, time.Hour
 	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
@@ -409,7 +412,7 @@ func TestRetryTaskQuestionsEndsABackOff(t *testing.T) {
 func TestAskTaskQuestionsStoppedTaskNote(t *testing.T) {
 	task, s := newQuestionTask(), newScripted()
 	task.refuse = 100
-	a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task})}, Tasks: true, AskTaskQuestions: true, ToolElicitor: s.elicit})
+	a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task})}, Tasks: true, AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit})
 	ts := a.taskState()
 	ts.retryFirst, ts.retryMost = time.Hour, time.Hour
 	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
@@ -449,7 +452,7 @@ func TestAskTaskQuestionsStoppedTaskNote(t *testing.T) {
 func TestAskTaskQuestionsAnswerToAWithdrawnQuestion(t *testing.T) {
 	task := newQuestionTask()
 	asked, reply := make(chan context.Context), make(chan struct{})
-	a := askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, ToolElicitor: func(ctx context.Context, _ agenttool.Elicitation) (agenttool.Answer, error) {
+	a := askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: func(ctx context.Context, _ agenttool.Elicitation) (agenttool.Answer, error) {
 		asked <- ctx
 		<-reply
 		return agenttool.Answer{Action: agenttool.ActionAccept, By: agenttool.ByPolicy, Note: "go on"}, nil
@@ -506,7 +509,7 @@ func TestAskTaskQuestionsRefusedAnswer(t *testing.T) {
 			task, s := newQuestionTask(), newScripted()
 			task.refuse = tc.refuse
 			failed := make(chan string, 1)
-			askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, ToolElicitor: s.elicit, OnWatchError: func(id string, _ error) { failed <- id }})
+			askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit, OnWatchError: func(id string, _ error) { failed <- id }})
 			task.askFor("k")
 			s.next(t)
 			s.say(agenttool.ActionAccept)
@@ -529,7 +532,7 @@ func TestAskTaskQuestionsEndWithdraws(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			task, s := newQuestionTask(), newScripted()
-			a := askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, ToolElicitor: s.elicit})
+			a := askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit})
 			task.askFor("k")
 			p := s.next(t)
 			tc.end(a, task)
@@ -555,7 +558,7 @@ func TestAskTaskQuestionsDroppedQuestion(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			task, s := newQuestionTask(), newScripted()
-			askAgent(t, tc.task(task), Config{AskTaskQuestions: true, ToolElicitor: s.elicit, TaskQuestionPoll: 5 * time.Millisecond})
+			askAgent(t, tc.task(task), Config{AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit, TaskQuestionPoll: 5 * time.Millisecond})
 			task.askFor("k")
 			p := s.next(t)
 			task.drop("k")
@@ -584,7 +587,7 @@ func TestAskTaskQuestionsAbortWithdraws(t *testing.T) {
 		<-ctx.Done()
 		return "", ctx.Err()
 	})
-	a = New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task}), hold}, Tasks: true, AskTaskQuestions: true, ToolElicitor: s.elicit})
+	a = New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task}), hold}, Tasks: true, AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit})
 	asked := make(chan put, 1)
 	go func() {
 		p := <-s.asked
@@ -618,7 +621,7 @@ func TestAskTaskQuestionsOff(t *testing.T) {
 
 func TestAskTaskQuestionsPolls(t *testing.T) {
 	task, s := newQuestionTask(), newScripted()
-	askAgent(t, task, Config{AskTaskQuestions: true, ToolElicitor: s.elicit, TaskQuestionPoll: 5 * time.Millisecond})
+	askAgent(t, task, Config{AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit, TaskQuestionPoll: 5 * time.Millisecond})
 	task.askFor("k")
 	s.next(t)
 	s.say(agenttool.ActionAccept)
@@ -628,7 +631,7 @@ func TestAskTaskQuestionsPolls(t *testing.T) {
 func TestAskTaskQuestionsInheritedElicitorAndResume(t *testing.T) {
 	t.Run("run context", func(t *testing.T) {
 		task, s := newQuestionTask(), newScripted()
-		a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task})}, Tasks: true, AskTaskQuestions: true})
+		a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task})}, Tasks: true, AskTaskQuestions: true, TaskQuestionForHost: toHost})
 		ctx, cancel := context.WithCancel(agenttool.ContextWithElicitor(context.Background(), s.elicit))
 		if _, err := a.Prompt(ctx, openresponses.UserText("go")); err != nil {
 			t.Fatal(err)
@@ -647,7 +650,7 @@ func TestAskTaskQuestionsInheritedElicitorAndResume(t *testing.T) {
 	})
 	t.Run("resumed", func(t *testing.T) {
 		task, s := newQuestionTask(), newScripted()
-		a := New(Config{Model: &taskModel{}, Tasks: true, AskTaskQuestions: true, ToolElicitor: s.elicit})
+		a := New(Config{Model: &taskModel{}, Tasks: true, AskTaskQuestions: true, TaskQuestionForHost: toHost, ToolElicitor: s.elicit})
 		err := a.ResumeTask(context.Background(), "call_1", questionTool(notifyingTask{task}), agenttool.Background{ID: "task_q"})
 		if err != nil {
 			t.Fatal(err)

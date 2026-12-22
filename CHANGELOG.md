@@ -44,6 +44,12 @@ versions may break the API.
 - Added (experimental): `ReplyTask`, a task whose questions a later call
   of its tool answers; a `tools/a2a` task is one where such a call can
   reach its conversation.
+- Changed (experimental): under `Config.AskTaskQuestions` a held task's
+  information question is told to the model of the run that made the call,
+  once, as an untrusted input naming the call, which starts a run when the
+  agent is idle, and is answered with `task_answer` or by a later call of
+  the task's tool. A permission and a URL question go to the elicitor, as
+  does what `Config.TaskQuestionForHost` keeps for the host.
 - Dependencies: every module requires agenttool v0.0.43, up from v0.0.40
   (v0.0.42 in `front/a2amcp`, its `mcpclient` and `mcpserver` with it),
   for `agenttool.TaskNotifier`.

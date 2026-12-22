@@ -198,6 +198,8 @@ type liveTask struct {
 	// answered ([Config.AskTaskQuestions]), and stopAsking, set by watch,
 	// ends the asking and withdraws an open question.
 	elicit     agenttool.Elicitor
+	watched    bool
+	forHost    func(context.Context, TaskQuestion, agenttool.Elicitation) bool
 	poll       time.Duration
 	stopAsking context.CancelFunc
 	// asked is closed once the asking has returned, nil when none began.
@@ -356,7 +358,7 @@ func (ts *agentTasks) watch(lt *liveTask) {
 		return
 	}
 	var askCtx context.Context
-	if _, ok := lt.task.(agenttool.TaskAnswerer); ok && lt.elicit != nil {
+	if _, ok := lt.task.(agenttool.TaskAnswerer); ok && lt.watched {
 		// The call has returned: the question is asked under its record
 		// context, which nothing cancels but stopAsking.
 		askCtx, lt.stopAsking = context.WithCancel(withoutBatchValues(lt.rec, ts.a))
