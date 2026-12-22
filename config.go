@@ -267,59 +267,75 @@ type Config struct {
 	//
 	// Experimental: agenttool RFC 0002, The harness's part, step 5.
 	KeepTasksOnAbort bool
-	// AskTaskQuestions, when set with [Config.Tasks], has the agent ask
+	// AskTaskQuestions, when set with [Config.Tasks], has the agent answer
 	// what a held task waits on: a task that implements
 	// agenttool.TaskAnswerer and lists agenttool.TaskState.Questions
 	// after its call returned. A task of the agent's own lists none: its
-	// work asks the elicitor of its call directly.
+	// work asks the elicitor of its call directly, as every question a
+	// tool asks during its call is asked.
 	//
-	// Who is asked: [Config.ToolElicitor] when set; otherwise the
-	// elicitor of the run that made the call, which may end with that run
-	// or its request, after which nobody is asked. A host that wants a
-	// held task's questions answered sets ToolElicitor, which is also the
-	// only way after a resume. The call is on the elicitor's context for
-	// agenttool.CallFrom, so a session recorder's elicitor files the
-	// question under it, and [TaskQuestionFrom] tells the elicitor the
-	// question is a task's.
+	// The rule: a request for information goes to the model of the run
+	// that made the call; a permission and a URL question go to the host.
+	// Never the other way.
 	//
-	// A task's questions are asked one at a time in the order of their
-	// keys, and each key once. A key the task stops listing is forgotten,
-	// so one listed again is a new question; a task's State must
-	// therefore not go back to listing an answered key from an older
-	// read, or the key is asked again. An answer, an accept, a decline or
-	// a cancel, goes to the task's Answer. An elicitor's error is no
-	// answer: it means nobody is there, and the question waits, so a host
-	// must not turn "nobody there" into a cancel. A question that asks
-	// for a permission ([PermissionTask]) has the call on the elicitor's
-	// context ([AskedCallFrom]). The question is asked
-	// again after 2 seconds and then twice as long each time to a minute.
-	// After five failures in a row for a task it is asked again only once
-	// the task's status or questions change, once more every ten minutes,
-	// or when the host calls [Agent.RetryTaskQuestions], which it does
-	// when somebody who can answer arrives; [Config.OnWatchError] is told
-	// of the stop. An answer the task refuses is sent again three times,
+	// The model is told of a question once, as an input naming the call,
+	// untrusted, delivered as a late result is: it starts a run when the
+	// agent is idle, waits while calls are pending, and reaches only a
+	// transcript that holds the call. It answers with [TaskAnswerTool],
+	// which the agent offers, or, for a [ReplyTask], by a later call of
+	// the task's tool. A resumed task's questions are told again.
+	//
+	// The host's are those of a [PermissionTask], with the call on the
+	// elicitor's context ([AskedCallFrom]), those with a URL, and those
+	// [Config.TaskQuestionForHost] keeps, by default the ones
+	// [AsksForCredential] flags. They go to [Config.ToolElicitor] when
+	// set; otherwise to the elicitor of the run that made the call, which
+	// may end with that run or its request, after which nobody is asked.
+	// A host that wants them answered sets ToolElicitor, which is also
+	// the only way after a resume. With no elicitor such a question is
+	// left waiting and [Config.OnWatchError] is told once. The call is on
+	// the elicitor's context for agenttool.CallFrom, so a session
+	// recorder's elicitor files the question under it, and
+	// [TaskQuestionFrom] says the question is a task's.
+	//
+	// The host's questions of one task are asked one at a time in the
+	// order of their keys, and each key once. A key the task stops
+	// listing is forgotten, so one listed again is a new question; a
+	// task's State must therefore not go back to listing an answered key
+	// from an older read. An answer, an accept, a decline or a cancel,
+	// goes to the task's Answer. An elicitor's error is no answer: it
+	// means nobody is there, and the question waits, so a host must not
+	// turn "nobody there" into a cancel. The question is asked again
+	// after 2 seconds and then twice as long each time to a minute. After
+	// five failures in a row for a task it is asked again only once the
+	// task's status or questions change, once more every ten minutes, or
+	// when the host calls [Agent.RetryTaskQuestions], which it does when
+	// somebody who can answer arrives; [Config.OnWatchError] is told of
+	// the stop. An answer the task refuses is sent again three times,
 	// then given up and told to it too. The open question's context is
 	// cancelled when the task no longer lists the question, which is then
-	// not answered. What the user says with an answer
+	// not answered. What the person says with an answer
 	// ([agenttool.Answer.Note]) is held until the task has taken the
 	// answer and follows the task's late result, as a note said under the
-	// call; where the task never took an answer the model is told that
-	// instead. A task with no late result, one no longer followed or
-	// ended by [Agent.CloseTasks], takes its notes with it.
+	// call; where the task never took an answer to a request for
+	// information the model is told that instead.
 	//
-	// A task's asking ends only when the task ends, when it is cancelled
-	// or when the agent's tasks are closed, so a host that sets this must
-	// call [Agent.CloseTasks]. With no elicitor nothing is asked. Unset,
-	// the questions are left to the host, through [Agent.Tasks].
+	// A task's watching ends only when the task ends, when it is
+	// cancelled or when the agent's tasks are closed, so a host that sets
+	// this must call [Agent.CloseTasks]. Unset, the questions are left to
+	// the host, through [Agent.Tasks].
 	//
 	// Experimental: agenttool RFC 0002.
 	AskTaskQuestions bool
 	// TaskQuestionForHost, under [Config.AskTaskQuestions], keeps a
 	// question for the host: one it reports true of goes to the
-	// elicitor, and not to the model. It can only move a question that
-	// way; a permission and a URL question are the host's whatever it
-	// says. It may be called more than once for a question and must
-	// answer the same.
+	// elicitor, and never to the model. This is where a host keeps a
+	// request for a credential, or for anything else private, from the
+	// model. It can only move a question that way; a permission and a URL
+	// question are the host's whatever it says. Unset,
+	// [AsksForCredential] is the rule; a hook that is set replaces it,
+	// and calls it to keep it. It may be called more than once for a
+	// question and must answer the same.
 	//
 	// Experimental: agenttool RFC 0002.
 	TaskQuestionForHost func(ctx context.Context, q TaskQuestion, e agenttool.Elicitation) bool

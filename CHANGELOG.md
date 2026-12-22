@@ -50,6 +50,10 @@ versions may break the API.
   agent is idle, and is answered with `task_answer` or by a later call of
   the task's tool. A permission and a URL question go to the elicitor, as
   does what `Config.TaskQuestionForHost` keeps for the host.
+- Added (experimental): `AsksForCredential`, which flags a question that
+  asks for a credential; with no `Config.TaskQuestionForHost` such a
+  question goes to the elicitor and not the model. A question of the
+  host's with no elicitor to ask waits, and `OnWatchError` is told once.
 - Dependencies: every module requires agenttool v0.0.43, up from v0.0.40
   (v0.0.42 in `front/a2amcp`, its `mcpclient` and `mcpserver` with it),
   for `agenttool.TaskNotifier`.

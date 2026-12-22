@@ -100,3 +100,65 @@ func TestTaskQuestionNotAnnouncedToAnotherTranscript(t *testing.T) {
 		t.Errorf("announcements = %d, steering %d", n, a.State().Steering)
 	}
 }
+
+func TestTaskQuestionRouting(t *testing.T) {
+	password := agenttool.Elicitation{Message: "sign in", Schema: json.RawMessage(`{"type":"object","properties":{"password":{"type":"string"}}}`)}
+	plain := agenttool.Elicitation{Message: "which colour?"}
+	url := agenttool.Elicitation{Message: "open", URL: "https://example.com"}
+	for _, tc := range []struct {
+		name string
+		q    agenttool.Elicitation
+		hook func(context.Context, TaskQuestion, agenttool.Elicitation) bool
+		wrap func(*questionTask) agenttool.Task
+		host bool
+	}{
+		{name: "information", q: plain},
+		{name: "a credential", q: password, host: true},
+		{name: "a url", q: url, host: true},
+		{name: "a url the hook lets go", q: url, hook: func(context.Context, TaskQuestion, agenttool.Elicitation) bool { return false }, host: true},
+		{name: "the hook keeps", q: plain, hook: toHost, host: true},
+		{name: "a hook replaces the default", q: password, hook: func(context.Context, TaskQuestion, agenttool.Elicitation) bool { return false }},
+		{name: "a permission", q: plain, wrap: func(q *questionTask) agenttool.Task { return permissionTask{notifyingTask{q}} }, host: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, s := newQuestionTask(), newScripted()
+			var task agenttool.Task = notifyingTask{q}
+			if tc.wrap != nil {
+				task = tc.wrap(q)
+			}
+			a := askAgent(t, task, Config{AskTaskQuestions: true, ToolElicitor: s.elicit, TaskQuestionForHost: tc.hook})
+			q.mu.Lock()
+			q.questions["k"], q.status = tc.q, agenttool.TaskInputRequired
+			q.notify()
+			q.mu.Unlock()
+			if tc.host {
+				s.next(t)
+				time.Sleep(20 * time.Millisecond)
+				if n := len(announced(a.State().Transcript)); n != 0 {
+					t.Errorf("the model was told of the host's question")
+				}
+				return
+			}
+			eventually(t, "the announcement", func() bool { return len(announced(a.State().Transcript)) == 1 })
+			s.none(t)
+		})
+	}
+}
+
+func TestTaskQuestionOfTheHostsWithNoElicitor(t *testing.T) {
+	q := newQuestionTask()
+	failed := make(chan string, 8)
+	a := askAgent(t, notifyingTask{q}, Config{AskTaskQuestions: true, OnWatchError: func(id string, _ error) { failed <- id }})
+	q.mu.Lock()
+	for _, k := range []string{"a", "b"} {
+		q.questions[k] = agenttool.Elicitation{Message: "your password?"}
+	}
+	q.status = agenttool.TaskInputRequired
+	q.notify()
+	q.mu.Unlock()
+	eventually(t, "the report", func() bool { return len(failed) == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if len(failed) != 1 || len(announced(a.State().Transcript)) != 0 || len(q.log()) != 0 {
+		t.Errorf("reports %d, announcements %d, answers %v", len(failed), len(announced(a.State().Transcript)), q.log())
+	}
+}

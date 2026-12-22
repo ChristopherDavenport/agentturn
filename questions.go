@@ -97,6 +97,9 @@ func questionsOf(lt *liveTask, cfg Config, ctx context.Context) {
 	}
 	lt.watched = true
 	lt.forHost = cfg.TaskQuestionForHost
+	if lt.forHost == nil {
+		lt.forHost = func(_ context.Context, _ TaskQuestion, q agenttool.Elicitation) bool { return AsksForCredential(q) }
+	}
 	lt.elicit = toolElicitor(cfg, ctx)
 	lt.poll = cfg.TaskQuestionPoll
 	if lt.poll <= 0 {
@@ -116,7 +119,10 @@ func (lt *liveTask) hostRouted(ctx context.Context, key string, q agenttool.Elic
 	if q.URL != "" {
 		return true
 	}
-	return lt.forHost != nil && lt.forHost(ctx, TaskQuestion{CallID: lt.callID, Tool: lt.tool, TaskID: lt.task.ID(), Key: key}, q)
+	if lt.forHost == nil {
+		return AsksForCredential(q)
+	}
+	return lt.forHost(ctx, TaskQuestion{CallID: lt.callID, Tool: lt.tool, TaskID: lt.task.ID(), Key: key}, q)
 }
 
 // askedQuestion is what the agent remembers of one question of a task.
@@ -212,6 +218,8 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 	var rearm time.Time
 	reported := false
 	retries, _ := ts.retrying()
+	// nobody is set once a question with no one to ask is told of.
+	nobody := false
 	// again has every waiting question asked at once.
 	again := func() {
 		gaveUp = ""
@@ -291,7 +299,12 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 					continue
 				}
 				if q.answer == nil && lt.elicit == nil {
+					// Nobody to ask: it waits, and the host is told.
 					q.done = true
+					if !nobody {
+						nobody = true
+						ts.questionFailed(lt, fmt.Errorf("agentturn: task %s: question %q is the host's and there is no elicitor to ask", lt.task.ID(), key))
+					}
 					continue
 				}
 				if q.answer == nil {
