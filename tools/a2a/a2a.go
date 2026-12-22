@@ -307,6 +307,11 @@ func WithInputRequired(fn InputRequired) Option { return func(r *remote) { r.inp
 // background, on a context that carries the call's values and is cancelled
 // by the task's cancel, and finds the elicitor of the task for itself,
 // since the call's own has gone with the call. Off by default.
+//
+// Deprecated: a remote agent's question after a hand-off is conversation,
+// which a peer's task ends on and the next call replies to (see
+// [WithQuestionsAsResults]), and a permission is carried by the task under
+// [WithTaskPermissions].
 func WithInputRequiredAfterHandOff() Option { return func(r *remote) { r.askAfterHandOff = true } }
 
 // WithTaskPermissions has a handed-back task carry the permissions the

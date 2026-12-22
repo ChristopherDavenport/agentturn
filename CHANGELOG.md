@@ -40,6 +40,12 @@ versions may break the API.
 - Added (tools/a2a): `WithQuestionsAsResults()` does the same inside the
   call too, and whatever the relation; `WithWaitingExpiry`,
   `DefaultWaitingExpiry`.
+- Changed (front/a2amcp): the agent's question is the MCP call's, or
+  task's, result, inside the call and after a hand-off, and the client's
+  next call replies on the same A2A task; it is no longer put to the client
+  as an elicitation. A session that ends has its waiting tasks cancelled.
+  Removed: `Options.AskWithin` and `DefaultAskWithin`.
+- Deprecated (tools/a2a): `WithInputRequiredAfterHandOff`.
 - Added (experimental): `PermissionTask`, which a task implements to say
   a question asks for a permission: the elicitor is then asked with the
   `AskedCall` on its context. A `tools/a2a` task does for a call its
