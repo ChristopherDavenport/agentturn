@@ -16,6 +16,11 @@ versions may break the API.
   `TaskQuestionFrom` tells the elicitor which task and key it is asked
   for. A note said with an answer follows the task's late result. Off by
   default; a host that sets it must call `CloseTasks`.
+- Added (experimental): `Agent.RetryTaskQuestions` asks again at once the
+  held tasks' questions that wait because the elicitor failed, for a host
+  to call when somebody who can answer arrives. After five failures in a
+  row the agent otherwise asks again only on a change of the task, or
+  every ten minutes.
 - Added (tools/a2a): `WithTaskQuestions()`, off by default, has a
   handed-back task, or a resumed one, carry the question its agent asks:
   its state is input-required with the question, a form with one `answer`
@@ -23,7 +28,12 @@ versions may break the API.
   it changes (`agenttool.TaskNotifier`). The remote task is read while the
   question waits, and a question it leaves is withdrawn. A decline or a
   cancel ends the task failed input-required. A
-  `WithInputRequiredAfterHandOff` hook, where set, answers instead.
+  `WithInputRequiredAfterHandOff` hook, where set, answers instead. A new
+  call to the same conversation while the task waits on a question is its
+  answer.
+- Added (experimental): `ErrQuestionPassedOn`, which an elicitor returns
+  for a task's question it passed on to be answered by other means: the
+  agent does not answer it or ask it again.
 - Dependencies: every module requires agenttool v0.0.43, up from v0.0.40
   (v0.0.42 in `front/a2amcp`, its `mcpclient` and `mcpserver` with it),
   for `agenttool.TaskNotifier`.

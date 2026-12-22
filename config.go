@@ -270,33 +270,47 @@ type Config struct {
 	// AskTaskQuestions, when set with [Config.Tasks], has the agent ask
 	// what a held task waits on: a task that implements
 	// agenttool.TaskAnswerer and lists agenttool.TaskState.Questions
-	// after its call returned. Each question is put to
-	// [Config.ToolElicitor], or else the elicitor the run's context
-	// carried, with the call on the elicitor's context for
-	// agenttool.CallFrom and [TaskQuestionFrom], so a session recorder's
-	// elicitor files it under the call. The answer, an accept, a decline
-	// or a cancel, goes to the task's Answer. A task's questions are
-	// asked one at a time in the order of their keys, and each key once.
-	// A key the task stops listing is forgotten, so one listed again is
-	// a new question. An elicitor that fails answered nothing: the
-	// question waits and is asked again, after 2 seconds and then twice
-	// as long each time to a minute, and after five failures in a row for
-	// a task only once its status or its questions change, which
-	// [Config.OnWatchError] is told. An answer the task refuses is sent
-	// again three times, then given up and told to it too. The open
-	// question's context is cancelled when the task no longer lists the
-	// question, which is then not answered. What the user says with an
-	// answer ([agenttool.Answer.Note]) is held until the task has taken
-	// the answer and follows the task's late result, as a note said under
-	// the call; where the task never took an answer the model is told
-	// that instead. A task with no late result, one no longer followed or
+	// after its call returned. A task of the agent's own lists none: its
+	// work asks the elicitor of its call directly.
+	//
+	// Who is asked: [Config.ToolElicitor] when set; otherwise the
+	// elicitor of the run that made the call, which may end with that run
+	// or its request, after which nobody is asked. A host that wants a
+	// held task's questions answered sets ToolElicitor, which is also the
+	// only way after a resume. The call is on the elicitor's context for
+	// agenttool.CallFrom, so a session recorder's elicitor files the
+	// question under it, and [TaskQuestionFrom] tells the elicitor the
+	// question is a task's.
+	//
+	// A task's questions are asked one at a time in the order of their
+	// keys, and each key once. A key the task stops listing is forgotten,
+	// so one listed again is a new question; a task's State must
+	// therefore not go back to listing an answered key from an older
+	// read, or the key is asked again. An answer, an accept, a decline or
+	// a cancel, goes to the task's Answer. An elicitor's error is no
+	// answer: it means nobody is there, and the question waits, so a host
+	// must not turn "nobody there" into a cancel. An elicitor that passed
+	// the question on, to be answered by other means, returns
+	// [ErrQuestionPassedOn]. The question is asked
+	// again after 2 seconds and then twice as long each time to a minute.
+	// After five failures in a row for a task it is asked again only once
+	// the task's status or questions change, once more every ten minutes,
+	// or when the host calls [Agent.RetryTaskQuestions], which it does
+	// when somebody who can answer arrives; [Config.OnWatchError] is told
+	// of the stop. An answer the task refuses is sent again three times,
+	// then given up and told to it too. The open question's context is
+	// cancelled when the task no longer lists the question, which is then
+	// not answered. What the user says with an answer
+	// ([agenttool.Answer.Note]) is held until the task has taken the
+	// answer and follows the task's late result, as a note said under the
+	// call; where the task never took an answer the model is told that
+	// instead. A task with no late result, one no longer followed or
 	// ended by [Agent.CloseTasks], takes its notes with it.
 	//
 	// A task's asking ends only when the task ends, when it is cancelled
 	// or when the agent's tasks are closed, so a host that sets this must
-	// call [Agent.CloseTasks]. With no elicitor nothing is asked. Unset, the questions are left to the
-	// host, through [Agent.Tasks]. A task of the agent's own lists none:
-	// its work asks the elicitor of its call directly.
+	// call [Agent.CloseTasks]. With no elicitor nothing is asked. Unset,
+	// the questions are left to the host, through [Agent.Tasks].
 	//
 	// Experimental: agenttool RFC 0002.
 	AskTaskQuestions bool

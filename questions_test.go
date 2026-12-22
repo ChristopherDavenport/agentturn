@@ -3,6 +3,7 @@ package agentturn
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -342,6 +343,123 @@ func TestAskTaskQuestionsNotes(t *testing.T) {
 				t.Errorf("notes after the late output = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestAskTaskQuestionsStalledIsAskedAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rearm time.Duration
+		wake  func(*Agent)
+	}{
+		{"after a while", 150 * time.Millisecond, func(*Agent) {}},
+		{"on retry", time.Hour, func(a *Agent) { a.RetryTaskQuestions() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, s := newQuestionTask(), newScripted()
+			failed := make(chan string, 8)
+			a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task})}, Tasks: true, AskTaskQuestions: true, ToolElicitor: s.elicit, OnWatchError: func(id string, _ error) { failed <- id }})
+			ts := a.taskState()
+			ts.retryFirst, ts.retryMost, ts.rearmAfter = time.Millisecond, 2*time.Millisecond, tc.rearm
+			if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _, _ = a.CloseTasks(context.Background()) }()
+			nobody := func() {
+				s.next(t)
+				s.replies <- reply{err: errors.New("nobody there")}
+			}
+			task.askFor("k")
+			for range elicitorFailures {
+				nobody()
+			}
+			tc.wake(a)
+			if tc.rearm < time.Hour {
+				nobody() // one try, and stopped again
+				s.none(t)
+				if len(failed) != 1 {
+					t.Errorf("reports = %d, want 1", len(failed))
+				}
+			}
+			s.next(t)
+			s.say(agenttool.ActionAccept)
+			eventually(t, "the answer", func() bool { return len(task.log()) == 1 })
+		})
+	}
+}
+
+func TestRetryTaskQuestionsEndsABackOff(t *testing.T) {
+	task, s := newQuestionTask(), newScripted()
+	a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task})}, Tasks: true, AskTaskQuestions: true, ToolElicitor: s.elicit})
+	ts := a.taskState()
+	ts.retryFirst, ts.retryMost = time.Hour, time.Hour
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = a.CloseTasks(context.Background()) }()
+	task.askFor("k")
+	s.next(t)
+	s.replies <- reply{err: errors.New("nobody there")}
+	s.none(t)
+	a.RetryTaskQuestions()
+	s.next(t)
+}
+
+func TestAskTaskQuestionsPassedOn(t *testing.T) {
+	task, s := newQuestionTask(), newScripted()
+	a := askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, ToolElicitor: s.elicit})
+	task.askFor("k")
+	s.next(t)
+	s.replies <- reply{err: fmt.Errorf("to the model: %w", ErrQuestionPassedOn)}
+	s.none(t) // no retry after the backoff
+	a.RetryTaskQuestions()
+	s.none(t)
+	if got := task.log(); len(got) != 0 {
+		t.Fatalf("answers = %v for a question passed on", got)
+	}
+	task.drop("k")
+	s.none(t)
+	task.askFor("k")
+	s.next(t)
+}
+
+// TestAskTaskQuestionsStoppedTaskNote: an answer still unsent when the
+// agent stops the task says so, and no note is kept once tasks close.
+func TestAskTaskQuestionsStoppedTaskNote(t *testing.T) {
+	task, s := newQuestionTask(), newScripted()
+	task.refuse = 100
+	a := New(Config{Model: &taskModel{}, Tools: []agenttool.Tool{questionTool(notifyingTask{task})}, Tasks: true, AskTaskQuestions: true, ToolElicitor: s.elicit})
+	ts := a.taskState()
+	ts.retryFirst, ts.retryMost = time.Hour, time.Hour
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	task.askFor("k")
+	s.next(t)
+	s.say(agenttool.ActionAccept)
+	eventually(t, "the first try", func() bool { return len(task.log()) == 1 })
+	ts.mu.Lock()
+	lt := ts.live["task_q"]
+	ts.mu.Unlock()
+	lt.cancel(CancelReasonAborted, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := a.WaitForTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := notesIn(a); len(got) != 1 || !strings.Contains(got[0], "did not reach the task: the task was stopped.") {
+		t.Errorf("notes = %q", got)
+	}
+	ts.mu.Lock()
+	ts.notes = map[string]lateNotes{"call": {}}
+	ts.mu.Unlock()
+	if _, err := a.CloseTasks(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if len(ts.notes) != 0 {
+		t.Errorf("notes kept after CloseTasks: %v", ts.notes)
 	}
 }
 

@@ -144,6 +144,13 @@ type agentTasks struct {
 	// retryFirst and retryMost bound the waits between tries of a task's
 	// question, zero for the defaults. Tests set them.
 	retryFirst, retryMost time.Duration
+	// rearmAfter is how long a stopped asking waits to be tried again,
+	// zero for the default. Tests set it.
+	rearmAfter time.Duration
+	// retries counts the calls of [Agent.RetryTaskQuestions], and retry
+	// is closed at the next.
+	retries int
+	retry   chan struct{}
 	// notes are what a late output still to be appended is followed by,
 	// by call id.
 	notes map[string]lateNotes
@@ -457,6 +464,9 @@ func (ts *agentTasks) end(lt *liveTask) {
 		} else {
 			err = ts.a.Redeliver(ctx, late.Item)
 		}
+		if err != nil {
+			ts.takeNotes(late.CallID, late.State.ID)
+		}
 		ts.report(late, nil, err)
 		return
 	}
@@ -469,6 +479,10 @@ func (ts *agentTasks) end(lt *liveTask) {
 				continue
 			case <-ts.closed.Done():
 			}
+		}
+		if d == nil {
+			// Never delivered: its notes go with it.
+			ts.takeNotes(late.CallID, late.State.ID)
 		}
 		ts.report(late, d, err)
 		if d != nil {
@@ -846,6 +860,8 @@ func (a *Agent) CloseTasks(ctx context.Context) ([]KeptTask, error) {
 	ts := a.taskState()
 	ts.mu.Lock()
 	ts.isClosed = true
+	// No late output will be appended for a note still held.
+	ts.notes = nil
 	var kept []KeptTask
 	for id, lt := range ts.live {
 		if lt.foreign {

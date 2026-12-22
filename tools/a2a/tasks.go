@@ -32,8 +32,11 @@ var errTaskCancelled = errors.New("a2a: the task was cancelled")
 // A2A task's, which is how a resumed session asks for it again
 // (remote.ResumeTask).
 type remoteTask struct {
-	id   string
-	done chan struct{}
+	id string
+	// contextID is the conversation the task is of, set before the task
+	// is shared.
+	contextID string
+	done      chan struct{}
 	// cut ends the following of the task, with the cause.
 	cut context.CancelCauseFunc
 
@@ -131,12 +134,77 @@ func (t *remoteTask) ask(ctx context.Context, q agenttool.Elicitation) (agenttoo
 		return a, nil
 	case <-ctx.Done():
 		t.mu.Lock()
+		select {
+		case a := <-ch:
+			// Answer took it as ctx ended, and said so.
+			t.mu.Unlock()
+			return a, nil
+		default:
+		}
 		delete(t.questions, key)
 		delete(t.waiting, key)
 		t.notifyLocked()
 		t.mu.Unlock()
 		return agenttool.Answer{}, ctx.Err()
 	}
+}
+
+// follows keeps t, until it ends, where a later call to its conversation
+// finds it ([remote.answerWaiting]).
+func (r *remote) follows(t *remoteTask) {
+	if !r.carriesQuestions() {
+		return
+	}
+	r.waitingTasks.Store(t, nil)
+	go func() {
+		<-t.done
+		r.waitingTasks.Delete(t)
+	}()
+}
+
+// answerWaiting gives input to a handed-back task of the conversation
+// contextID that waits on a question of the remote agent's own, and
+// returns the call's result, or false when none does. An escalated call
+// waits for a permission, which a message is not.
+func (r *remote) answerWaiting(contextID, input string) (agenttool.Result, bool) {
+	var res agenttool.Result
+	found := false
+	if contextID == "" {
+		return res, false
+	}
+	content, err := json.Marshal(map[string]string{"answer": input})
+	if err != nil {
+		return res, false
+	}
+	r.waitingTasks.Range(func(k, _ any) bool {
+		t := k.(*remoteTask)
+		if t.contextID != contextID || !t.answerText(agenttool.Answer{Action: agenttool.ActionAccept, Content: content}) {
+			return true
+		}
+		found = true
+		res.Output = openresponses.FunctionCallOutputData{Text: fmt.Sprintf("[Your message answered what agent %s was waiting on in its task %s. What it does next follows as the late result of the call that started that task.]", strconv.Quote(r.agentName()), t.id)}
+		res.Details = TaskInfo{TaskID: a2a.TaskID(t.id), ContextID: t.contextID, State: a2a.TaskStateWorking, Handed: true}
+		return false
+	})
+	return res, found
+}
+
+// answerText answers the free-text question t waits on, if it waits on
+// one, and reports whether it did.
+func (t *remoteTask) answerText(a agenttool.Answer) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for key, q := range t.questions {
+		if string(q.Schema) != answerSchema {
+			continue
+		}
+		t.waiting[key] <- a
+		delete(t.waiting, key)
+		delete(t.questions, key)
+		t.notifyLocked()
+		return true
+	}
+	return false
 }
 
 // answerSchema is the form a remote agent's question is asked with: one
@@ -347,6 +415,8 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 	handed := make(chan agenttool.Result, 1)
 	c.hand = func(out *outcome) {
 		t = newRemoteTask(out.taskID, cut, "waiting on work the agent started in the background")
+		t.contextID = out.contextID
+		r.follows(t)
 		c.task = t
 		text := out.artifactText()
 		if text != "" {
@@ -399,6 +469,8 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 	}
 	pctx, cut := context.WithCancelCause(context.WithoutCancel(ctx))
 	t := newRemoteTask(id, cut, "")
+	t.contextID = first.ContextID
+	r.follows(t)
 	// The call's Callee record is on the session's record already.
 	c := &callState{remote: r, ep: &endpoint{}, handed: true, task: t, tasks: []*task{{id: id, contextID: first.ContextID, running: true, reported: true}}}
 	go func() {

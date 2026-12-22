@@ -5,6 +5,7 @@ package agentturn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -33,6 +34,9 @@ const answerRetries = 3
 // for hours with nobody to ask writes no more records of asking.
 const elicitorFailures = 5
 
+// askRearm is how long after the agent stops asking it tries once more.
+const askRearm = 10 * time.Minute
+
 // askSettle is how long a task's end waits for its asking to stop, so the
 // notes of its answers go with the late result.
 const askSettle = time.Second
@@ -49,6 +53,16 @@ type TaskQuestion struct {
 	// TaskID is the task's, and Key the question's in its state.
 	TaskID, Key string
 }
+
+// ErrQuestionPassedOn is what an elicitor returns for a task's question
+// ([TaskQuestionFrom]) it passed on to whoever answers it by other means,
+// such as the calling model's next message to the task. The agent does
+// not call the task's Answer, does not ask again and counts no failure;
+// the key is left alone while the task lists it, and forgotten, as an
+// answered one is, once it does not.
+//
+// Experimental: agenttool RFC 0002.
+var ErrQuestionPassedOn = errors.New("agentturn: the question was passed on")
 
 type taskQuestionKey struct{}
 
@@ -99,6 +113,34 @@ type askedQuestion struct {
 	failed int
 }
 
+// RetryTaskQuestions asks again, at once, every held task's question that
+// waits because the elicitor failed, those the agent stopped asking
+// included ([Config.AskTaskQuestions]): for a host to call when somebody
+// who can answer arrives.
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) RetryTaskQuestions() {
+	ts := a.taskState()
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.retries++
+	if ts.retry != nil {
+		close(ts.retry)
+		ts.retry = nil
+	}
+}
+
+// retrying is how many times [Agent.RetryTaskQuestions] has been called,
+// and a channel closed at the next call.
+func (ts *agentTasks) retrying() (int, <-chan struct{}) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.retry == nil {
+		ts.retry = make(chan struct{})
+	}
+	return ts.retries, ts.retry
+}
+
 // ask puts the questions of lt's task to lt's elicitor, one at a time in
 // the order of their keys, until the task ends or ctx is done: the task
 // was cancelled or the agent's tasks closed.
@@ -119,15 +161,42 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 			q.answer, q.note = nil, nil
 		}
 	}
+	// why is why an answer given now would not reach the task.
+	why := func() string {
+		lt.mu.Lock()
+		defer lt.mu.Unlock()
+		if lt.why != "" || ts.closed.Err() != nil {
+			return lostStopped
+		}
+		return lostWithdrawn
+	}
 	defer func() {
 		for _, k := range slices.Sorted(maps.Keys(asked)) {
-			lost(asked[k], lostWithdrawn)
+			lost(asked[k], why())
 		}
 	}()
 	// failures counts the elicitor's in a row, and gaveUp is the state at
 	// which the agent stopped asking, empty while it asks.
 	failures, gaveUp := 0, ""
+	// rearm is when a stopped asking is tried once more, reported whether
+	// the stop has been told, and retries the calls of
+	// RetryTaskQuestions seen.
+	var rearm time.Time
+	reported := false
+	retries, _ := ts.retrying()
+	// again has every waiting question asked at once.
+	again := func() {
+		gaveUp = ""
+		for _, q := range asked {
+			q.at, q.wait = time.Time{}, 0
+		}
+	}
 	for ctx.Err() == nil {
+		n, retryAsked := ts.retrying()
+		if n != retries {
+			retries, failures, reported = n, 0, false
+			again()
+		}
 		// The channel before the state, so no change is missed.
 		var changed <-chan struct{}
 		if notifier != nil {
@@ -148,11 +217,15 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 					delete(asked, k)
 				}
 			}
-			if gaveUp != "" && gaveUp != stateOfAsking(st) {
-				failures, gaveUp = 0, ""
-				for _, q := range asked {
-					q.at, q.wait = time.Time{}, 0
-				}
+			switch {
+			case gaveUp == "":
+			case gaveUp != stateOfAsking(st):
+				failures, reported = 0, false
+				again()
+			case !time.Now().Before(rearm):
+				// One try: another failure stops it again.
+				failures = elicitorFailures - 1
+				again()
 			}
 			key, ok := "", false
 			now := time.Now()
@@ -187,7 +260,7 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 						// The task no longer asks it. An answer given all
 						// the same reaches nothing.
 						if err == nil && ans.Action != agenttool.ActionCancel {
-							lt.hold(lostAnswerNote(lt, ans, lostWithdrawn))
+							lt.hold(lostAnswerNote(lt, ans, why()))
 						}
 						delete(asked, key)
 						continue
@@ -198,12 +271,20 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 						}
 						return
 					}
+					if errors.Is(err, ErrQuestionPassedOn) {
+						failures, q.done = 0, true
+						continue
+					}
 					if err != nil {
 						// Nobody answered: the question waits.
 						later()
 						if failures++; failures >= elicitorFailures {
 							gaveUp = stateOfAsking(st)
-							ts.questionFailed(lt, fmt.Errorf("agentturn: task %s: asking question %q failed %d times, waiting for the task to change: %w", lt.task.ID(), key, failures, err))
+							rearm = time.Now().Add(ts.askStall())
+							if !reported {
+								reported = true
+								ts.questionFailed(lt, fmt.Errorf("agentturn: task %s: asking question %q failed %d times, waiting for the task to change: %w", lt.task.ID(), key, failures, err))
+							}
 						}
 						continue
 					}
@@ -235,6 +316,9 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 				retry = at
 			}
 		}
+		if err == nil && gaveUp != "" && (retry.IsZero() || rearm.Before(retry)) {
+			retry = rearm
+		}
 		var timer <-chan time.Time
 		if !retry.IsZero() {
 			timer = time.After(time.Until(retry))
@@ -248,12 +332,21 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 				}
 			}
 		case <-timer:
+		case <-retryAsked:
 		case <-lt.task.Done():
 			return
 		case <-ctx.Done():
 			return
 		}
 	}
+}
+
+// askStall is how long after the asking stops it is tried again.
+func (ts *agentTasks) askStall() time.Duration {
+	if ts.rearmAfter > 0 {
+		return ts.rearmAfter
+	}
+	return askRearm
 }
 
 // stateOfAsking is what of a task's state a change of starts asking again:
@@ -266,6 +359,7 @@ func stateOfAsking(st agenttool.TaskState) string {
 const (
 	lostWithdrawn = "the question was withdrawn"
 	lostRefused   = "the task refused it"
+	lostStopped   = "the task was stopped"
 )
 
 // lostAnswerNote is what the model reads of an answer its task never took:
@@ -320,6 +414,9 @@ func (ts *agentTasks) keepTaskNotes(lt *liveTask) {
 	}
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+	if ts.isClosed {
+		return
+	}
 	if ts.notes == nil {
 		ts.notes = map[string]lateNotes{}
 	}
@@ -348,13 +445,18 @@ func (r *runner) sayAfterLate(item openresponses.Item) error {
 		return nil
 	}
 	late, ok := openresponses.ItemLate(out)
-	if !ok || !slices.ContainsFunc(r.transcript, func(it openresponses.Item) bool {
+	if !ok {
+		return nil
+	}
+	// Taken whether or not they are said, so none is kept for good.
+	notes := r.tasks.takeNotes(out.CallID, late.Task)
+	if !slices.ContainsFunc(r.transcript, func(it openresponses.Item) bool {
 		call, ok := it.(*openresponses.FunctionCall)
 		return ok && call.CallID == out.CallID
 	}) {
 		return nil
 	}
-	for _, note := range r.tasks.takeNotes(out.CallID, late.Task) {
+	for _, note := range notes {
 		n := Note{Item: note, Mode: InputTool, CallID: out.CallID}
 		r.hold(n)
 		if err := r.notesHeld(); err != nil {

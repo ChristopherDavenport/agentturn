@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -256,5 +257,59 @@ func TestAQuestionTheRemoteTaskLeavesIsWithdrawn(t *testing.T) {
 				t.Errorf("task = %+v, want %s", st, tc.want)
 			}
 		})
+	}
+}
+
+// TestAnAnswerTakenAsTheAskEndsIsUsed: Answer returned nil, so the ask
+// does not drop what it was given.
+func TestAnAnswerTakenAsTheAskEndsIsUsed(t *testing.T) {
+	task := newRemoteTask("t", nil, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got := make(chan error, 1)
+	var answer agenttool.Answer
+	go func() {
+		var err error
+		answer, err = task.ask(ctx, agenttool.Elicitation{Message: "?"})
+		got <- err
+	}()
+	question(t, task)
+	task.mu.Lock()
+	cancel()
+	time.Sleep(50 * time.Millisecond) // the ask is in its ctx.Done branch
+	// What Answer does under the lock.
+	task.waiting["q1"] <- agenttool.Answer{Action: agenttool.ActionAccept}
+	delete(task.waiting, "q1")
+	delete(task.questions, "q1")
+	task.mu.Unlock()
+	if err := <-got; err != nil || answer.Action != agenttool.ActionAccept {
+		t.Errorf("ask = %+v, %v; want the answer", answer, err)
+	}
+}
+
+// TestACallToAWaitingConversationAnswersIt: the caller's next message to
+// the conversation is the answer the handed-back task waits for.
+func TestACallToAWaitingConversationAnswersIt(t *testing.T) {
+	release := make(chan struct{})
+	close(release)
+	client, card := serve(t, askingLater{release: release}, nil)
+	tool := New(client, card, WithContextID("conversation-1"), WithTaskQuestions(), WithPollInterval(MinPollInterval))
+	task := handed(t, tool)
+	question(t, task)
+	changed := task.(agenttool.TaskNotifier).Changed()
+	res, err := tool.Execute(context.Background(), agenttool.Call{ID: "c2", Args: json.RawMessage(`{"input":"teal"}`)})
+	if err != nil || res.Task != nil || !strings.Contains(res.Output.Text, task.ID()) {
+		t.Fatalf("result = %+v err = %v, want the message taken as the answer", res, err)
+	}
+	select {
+	case <-changed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Changed did not wake")
+	}
+	if st, _ := task.State(context.Background()); len(st.Questions) != 0 {
+		t.Errorf("questions = %v after the call answered", st.Questions)
+	}
+	if st := ended(t, task); st.Status != agenttool.TaskCompleted || st.Result.Output.Text != "painted teal" {
+		t.Errorf("task = %+v", st)
 	}
 }

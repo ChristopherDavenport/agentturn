@@ -316,7 +316,11 @@ func WithInputRequiredAfterHandOff() Option { return func(r *remote) { r.askAfte
 // take its answer (agenttool.TaskAnswerer), for a harness that answers a
 // task's questions, such as agentturn's Config.AskTaskQuestions. Where
 // [WithInputRequiredAfterHandOff] and [WithInputRequired] are both set the
-// hook answers and the task lists none. Off by default: the task then ends
+// hook answers and the task lists none. While the task waits on a question
+// of the remote agent's own, a call of the tool to the same conversation
+// ([WithContextID], or a label of [WithConversations]) is its answer: its
+// input is sent on the task, and the call returns saying so. A call the
+// remote escalated is not answered so. Off by default: the task then ends
 // failed, saying what it waits on.
 func WithTaskQuestions() Option { return func(r *remote) { r.taskQuestions = true } }
 
@@ -531,8 +535,10 @@ type remote struct {
 	inputRequired InputRequired
 	// askAfterHandOff is [WithInputRequiredAfterHandOff].
 	askAfterHandOff bool
-	// taskQuestions is [WithTaskQuestions].
+	// taskQuestions is [WithTaskQuestions], and waitingTasks the
+	// handed-back tasks a later call may answer.
 	taskQuestions bool
+	waitingTasks  sync.Map
 	inputRounds   int
 	detach        func(callID string, info TaskInfo, final *a2a.Task, err error)
 	pollInterval  time.Duration
@@ -575,6 +581,12 @@ func (r *remote) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 	}
 	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: input})
 	msg.ContextID = contextID
+
+	// A message to a conversation whose task waits on a question is the
+	// answer to it ([WithTaskQuestions]).
+	if res, ok := r.answerWaiting(contextID, input); ok {
+		return res, nil
+	}
 
 	ep := &endpoint{}
 	c := &callState{remote: r, ep: ep, learn: learn}
