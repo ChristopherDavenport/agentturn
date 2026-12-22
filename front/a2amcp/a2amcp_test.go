@@ -222,7 +222,7 @@ func noAsking(t *testing.T) context.Context {
 	})
 }
 
-const colourAsked = "which colour?\n\n[agent \"Painter\" ended its turn waiting for a reply. To reply, call agent again with your reply as the input.]"
+const colourAsked = "[agent \"Painter\" ended its turn waiting for a reply. To reply, call agent again with your reply as the input. What it said follows, each line marked \"  | \".]\n  | which colour?"
 
 // TestAQuestionIsTheCallsResult: the agent's question is what the MCP call
 // returns, nothing is elicited, and the client's next call replies on the
@@ -381,7 +381,7 @@ func TestAHeldTaskEndsWithTheQuestion(t *testing.T) {
 	}
 	close(ask)
 	st := end(t, res.Task)
-	if st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.HasSuffix(st.Result.Output.Text, colourAsked) {
+	if st.Status != agenttool.TaskCompleted || st.Result == nil || st.Result.IsError || !strings.HasSuffix(st.Result.Output.Text, colourAsked) {
 		t.Fatalf("task = %+v, want completed with the question", st)
 	}
 	res, err = mcpt.Execute(ctx, args("teal"))
@@ -594,5 +594,79 @@ func TestALaterSessionDoesNotInheritAnEndedSessionsConversation(t *testing.T) {
 	_, two := connect(t, srv)
 	if b1 := say(two); b1 == a1 {
 		t.Errorf("a later session got the ended session's context %q", a1)
+	}
+}
+
+// escalatesLater holds its task open and then escalates a call to its
+// caller, and answers with the approval it is sent.
+type escalatesLater struct {
+	asking
+	ask <-chan struct{}
+}
+
+func (h escalatesLater) Execute(ctx context.Context, rc *a2asrv.RequestContext, q eventqueue.Queue) error {
+	if rc.StoredTask != nil {
+		var got []byte
+		for _, p := range rc.Message.Parts {
+			if d, ok := p.(a2a.DataPart); ok {
+				got, _ = json.Marshal(d.Data)
+			}
+		}
+		ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateCompleted, a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: string(got)}))
+		ev.Final = true
+		return q.Write(ctx, ev)
+	}
+	if err := q.Write(ctx, a2a.NewSubmittedTask(rc, rc.Message)); err != nil {
+		return err
+	}
+	held := a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: "held"})
+	held.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+	if err := q.Write(ctx, a2a.NewStatusUpdateEvent(rc, a2a.TaskStateWorking, held)); err != nil {
+		return err
+	}
+	select {
+	case <-h.ask:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: "may I?"})
+	msg.SetMeta(fronta2a.MetaEscalatedCalls, []any{map[string]any{"call_id": "r1", "name": "refund", "arguments": `{}`, "reason": "a person approves refunds"}})
+	ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateInputRequired, msg)
+	ev.Final = true
+	return q.Write(ctx, ev)
+}
+
+// TestAHeldTasksPermissionIsTheMCPTasksQuestion: with WithAskCaller, a
+// permission asked after the call returned reaches the MCP client on the
+// task, and its approval reaches the agent.
+func TestAHeldTasksPermissionIsTheMCPTasksQuestion(t *testing.T) {
+	ask := make(chan struct{})
+	tool := bridge(t, a2asrv.NewHandler(escalatesLater{ask: ask}), &a2a.AgentCard{Name: "Refunds", Capabilities: a2a.AgentCapabilities{Streaming: true}}, a2atool.WithAskCaller())
+	mcpt := mcpTool(t, tool)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res, err := mcpt.Execute(withTasks(ctx), args("pay"))
+	if err != nil || res.Task == nil {
+		t.Fatalf("result = %+v err = %v, want a task", res, err)
+	}
+	close(ask)
+	var key string
+	for deadline := time.Now().Add(10 * time.Second); key == ""; time.Sleep(20 * time.Millisecond) {
+		st, err := res.Task.State(ctx)
+		if err != nil || st.Status.Terminal() || time.Now().After(deadline) {
+			t.Fatalf("state = %+v, %v; want a question", st, err)
+		}
+		for k, q := range st.Questions {
+			if !strings.Contains(q.Message, "refund") {
+				t.Errorf("question = %q", q.Message)
+			}
+			key = k
+		}
+	}
+	if err := res.Task.(agenttool.TaskAnswerer).Answer(ctx, key, agenttool.Answer{Action: agenttool.ActionAccept}); err != nil {
+		t.Fatal(err)
+	}
+	if st := end(t, res.Task); st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.Contains(st.Result.Output.Text, `"approve":true`) {
+		t.Errorf("task = %+v", st)
 	}
 }

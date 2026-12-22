@@ -663,3 +663,37 @@ func TestAskTaskQuestionsInheritedElicitorAndResume(t *testing.T) {
 		}
 	})
 }
+
+// droppingTask has one answer it could not deliver.
+type droppingTask struct {
+	notifyingTask
+	told chan struct{}
+}
+
+func (d droppingTask) DroppedAnswers() []error {
+	select {
+	case <-d.told:
+		return []error{errors.New("lost")}
+	default:
+		return nil
+	}
+}
+
+func TestAskTaskQuestionsTellsOfDroppedAnswers(t *testing.T) {
+	task := newQuestionTask()
+	d := droppingTask{notifyingTask{task}, make(chan struct{}, 1)}
+	failed := make(chan error, 4)
+	askAgent(t, d, Config{AskTaskQuestions: true, ToolElicitor: newScripted().elicit, OnWatchError: func(_ string, err error) { failed <- err }})
+	d.told <- struct{}{}
+	task.mu.Lock()
+	task.notify()
+	task.mu.Unlock()
+	select {
+	case err := <-failed:
+		if !strings.Contains(err.Error(), "lost") {
+			t.Errorf("err = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the dropped answer was not told")
+	}
+}

@@ -67,6 +67,28 @@ type PermissionTask interface {
 	Permission(key string) (AskedCall, bool)
 }
 
+// AnswerDropper is a task that may take an answer and then be unable to
+// deliver it, as one whose answers go on together is. Under
+// [Config.AskTaskQuestions] each such answer is told to
+// [Config.OnWatchError].
+//
+// Experimental: agenttool RFC 0002.
+type AnswerDropper interface {
+	agenttool.Task
+	// DroppedAnswers returns an error for each answer Answer took that
+	// will not be delivered, each once.
+	DroppedAnswers() []error
+}
+
+// tellDropped reports the answers lt's task took and dropped.
+func (ts *agentTasks) tellDropped(lt *liveTask) {
+	if d, ok := lt.task.(AnswerDropper); ok {
+		for _, err := range d.DroppedAnswers() {
+			ts.questionFailed(lt, fmt.Errorf("agentturn: task %s: %w", lt.task.ID(), err))
+		}
+	}
+}
+
 type taskQuestionKey struct{}
 
 // TaskQuestionFrom returns the task question the elicitor on ctx is
@@ -182,6 +204,7 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 		for _, k := range slices.Sorted(maps.Keys(asked)) {
 			lost(asked[k], why())
 		}
+		ts.tellDropped(lt)
 	}()
 	// failures counts the elicitor's in a row, and gaveUp is the state at
 	// which the agent stopped asking, empty while it asks.
@@ -211,6 +234,7 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 			changed = notifier.Changed()
 		}
 		st, err := lt.task.State(ctx)
+		ts.tellDropped(lt)
 		if ctx.Err() != nil || err == nil && st.Status.Terminal() {
 			return
 		}

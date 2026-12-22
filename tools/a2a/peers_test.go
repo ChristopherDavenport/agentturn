@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -293,11 +294,11 @@ func TestTheInputRequiredHookAnswersOnTheSameTask(t *testing.T) {
 				t.Errorf("cancel records = %d for a task that completed", n)
 			}
 
-			_, err = New(client, card, opts...).Execute(context.Background(), agenttool.Call{ID: "c2", Args: json.RawMessage(`{"input":"paint"}`)})
-			var ir *InputRequiredError
-			if !errors.As(err, &ir) || ir.Message != "which colour?" {
-				t.Errorf("without a hook err = %v", err)
+			res, err = New(client, card, opts...).Execute(context.Background(), agenttool.Call{ID: "c2", Args: json.RawMessage(`{"input":"paint"}`)})
+			if err != nil || !strings.HasSuffix(res.Output.Text, "\n  | which colour?") {
+				t.Errorf("without a hook result = %+v err = %v, want the question", res.Output, err)
 			}
+			var ir *InputRequiredError
 			declining := func(context.Context, TaskInfo, *a2a.Message) ([]a2a.Part, error) {
 				return nil, agentturn.ErrInputRequired
 			}
@@ -614,12 +615,9 @@ func TestACallLeftAskingCancelsItsTask(t *testing.T) {
 		opts   []Option
 		cancel bool
 	}{
-		{"no hook", "", nil, true},
-		{"no hook blocking", "", []Option{WithBlocking()}, true},
 		{"hook declines", "", []Option{WithInputRequired(declining)}, true},
 		{"rounds spent", "", []Option{WithInputRequired(answering), WithInputRounds(2)}, true},
 		{"rounds spent blocking", "", []Option{WithBlocking(), WithInputRequired(answering), WithInputRounds(2)}, true},
-		{"peer", "", []Option{WithoutCancelOnAbort()}, false},
 		{"peer hook declines", "", []Option{WithoutCancelOnAbort(), WithInputRequired(declining)}, false},
 		{"auth", a2a.TaskStateAuthRequired, nil, true},
 		{"auth blocking", a2a.TaskStateAuthRequired, []Option{WithBlocking()}, true},
@@ -874,7 +872,7 @@ func TestACallLeftAskingDoesNotWaitForTheCancel(t *testing.T) {
 	ctx := agenttool.ContextWithRecorder(context.Background(), recs.fn)
 	ret := make(chan error, 1)
 	go func() {
-		_, err := New(client, card).Execute(ctx, agenttool.Call{ID: "c1", Args: json.RawMessage(`{"input":"go"}`)})
+		_, err := New(client, card, WithInputRequired(cannotAnswer)).Execute(ctx, agenttool.Call{ID: "c1", Args: json.RawMessage(`{"input":"go"}`)})
 		ret <- err
 	}()
 	select {

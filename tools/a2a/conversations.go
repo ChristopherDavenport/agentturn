@@ -183,7 +183,7 @@ func ForgetConversationScope(tool agenttool.Tool, scope string) {
 	if !ok {
 		return
 	}
-	r.drop(func(k convKey) bool { return k.scope == scope })
+	r.forgetWaiting(func(k convKey) bool { return k.scope == scope })
 	if !r.conversations {
 		return
 	}

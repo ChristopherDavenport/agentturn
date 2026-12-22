@@ -308,7 +308,9 @@ type Config struct {
 	// ([agenttool.Answer.Note]) is held until the task has taken the
 	// answer and follows the task's late result, as a note said under the
 	// call; where the task never took an answer the model is told that
-	// instead. A task with no late result, one no longer followed or
+	// instead. That is a task's request for information, an MCP server's;
+	// a note on a permission goes with the approval itself, and an answer
+	// an [AnswerDropper] drops is told to [Config.OnWatchError] alone. A task with no late result, one no longer followed or
 	// ended by [Agent.CloseTasks], takes its notes with it.
 	//
 	// A task's asking ends only when the task ends, when it is cancelled

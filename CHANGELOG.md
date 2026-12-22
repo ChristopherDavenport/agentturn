@@ -30,22 +30,27 @@ versions may break the API.
   The remote task is read while the question waits, and a question it leaves
   is withdrawn. A `WithInputRequiredAfterHandOff` hook, where set, answers
   instead.
-- Changed (tools/a2a): when a peer's (`WithoutCancelOnAbort`) handed-back
-  task ends its turn on a question of its own, the call's task now
-  completes with the question after what the agent said, instead of
-  failing, and the next call of the same conversation is sent on that
-  remote task. It is cancelled when the tool is closed (the tool is now an
-  `io.Closer`), when `ForgetConversationScope` drops its scope, or after
-  `WithWaitingExpiry` (30 minutes).
-- Added (tools/a2a): `WithQuestionsAsResults()` does the same inside the
-  call too, and whatever the relation; `WithWaitingExpiry`,
-  `DefaultWaitingExpiry`.
+- Changed (tools/a2a), behaviour: a remote task that ends its turn
+  input-required on a question of its own is no longer a failed call: the
+  result is the question (the agent's text, each line marked `  | `), the
+  task is left waiting, whatever the callee's relation, and the caller's
+  next call of the conversation is the reply, on that task. Inside the call
+  and after a hand-off alike. A `WithInputRequired` hook opts out: the hook
+  answers as before. Only the caller whose transcript holds the call that
+  met the question replies to it. A wait ends when it expires
+  (`WithWaitingExpiry`, 30 minutes), when the tool is closed (it is now an
+  `io.Closer`), or when `ForgetConversationScope` drops its scope; the
+  caller's next message then says so and starts a new task.
+- Removed (tools/a2a): `WithInputRequiredAfterHandOff`.
 - Changed (front/a2amcp): the agent's question is the MCP call's, or
-  task's, result, inside the call and after a hand-off, and the client's
-  next call replies on the same A2A task; it is no longer put to the client
-  as an elicitation. A session that ends has its waiting tasks cancelled.
-  Removed: `Options.AskWithin` and `DefaultAskWithin`.
-- Deprecated (tools/a2a): `WithInputRequiredAfterHandOff`.
+  task's, result, and the client's next call replies on the same A2A task;
+  it is no longer put to the client as an elicitation. With
+  `WithAskCaller`, a permission asked after the hand-off is the MCP task's
+  question. A session that ends has its waiting tasks cancelled. Removed:
+  `Options.AskWithin` and `DefaultAskWithin`.
+- Added (experimental): `AnswerDropper`, a task that says which answers it
+  took and could not deliver, told to `OnWatchError`; a `tools/a2a` task is
+  one.
 - Added (experimental): `PermissionTask`, which a task implements to say
   a question asks for a permission: the elicitor is then asked with the
   `AskedCall` on its context. A `tools/a2a` task does for a call its

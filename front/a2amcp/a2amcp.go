@@ -20,19 +20,20 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// Tool is the A2A agent behind client as a tool whose questions are its
-// results ([a2atool.WithQuestionsAsResults]): a task that ends its turn
-// input-required, inside the call or after it was handed back, ends the
-// call, or its task, with the question, and the caller's next call of the
-// conversation replies on the same A2A task. A task that waits on calls its
-// agent escalated to its caller is not such a question: it fails
-// input-required, unless opts add [a2atool.WithAskCaller].
+// Tool is the A2A agent behind client as a tool: tools/a2a's, whose
+// question is its result (a task that ends its turn input-required ends the
+// call, or its task, with it, and the caller's next call of the
+// conversation replies on the same A2A task), with
+// [a2atool.WithTaskPermissions]. A task that waits on calls its agent
+// escalated to its caller fails input-required, unless opts add
+// [a2atool.WithAskCaller]: the client is then asked, in the call by
+// elicitation and after it as the MCP task's question.
 //
 // The result is the tools/a2a tool itself, so a harness that calls it in
 // process gets what tools/a2a gives it, its Close, which cancels what waits
 // for a reply, included.
 func Tool(client *a2aclient.Client, card *a2a.AgentCard, opts ...a2atool.Option) agenttool.Tool {
-	all := append([]a2atool.Option{a2atool.WithQuestionsAsResults()}, opts...)
+	all := append([]a2atool.Option{a2atool.WithTaskPermissions()}, opts...)
 	return a2atool.New(client, card, all...)
 }
 

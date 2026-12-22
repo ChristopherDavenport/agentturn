@@ -352,7 +352,13 @@ produces them. An agent stands in four places inside another system:
   prompt it again once the tool has returned; `WithRunContext` gives
   the child run a context of the host's making.
 - **As a peer.** `front/a2a` exposes a loop to A2A callers; `tools/a2a`
-  wraps a remote A2A agent as a `Tool`.
+  wraps a remote A2A agent as a `Tool`. A remote agent's question is that
+  tool's result: the caller's next call of the same conversation is the
+  reply, on the same A2A task, until the wait expires or the tool is
+  closed. To start something new meanwhile, name another conversation
+  (`WithConversations`); a tool without labels has one, so its caller
+  replies before it asks anything else. `WithInputRequired` answers the
+  question inside the call instead.
 - **As itself, under new settings.** `Agent.SetConfig` replaces the
   configuration and keeps the transcript, so the next `Continue` runs
   the same conversation under another agent's instructions, tools and
