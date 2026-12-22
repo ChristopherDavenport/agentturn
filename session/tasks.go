@@ -365,7 +365,8 @@ const startedTaskReason = "not run again: started as task "
 // ([agentsession.MarkInterim]), as the output of a call that handed back
 // a task is in its turn.
 func startedTaskAnswer(callID string, b agenttool.Background) agentturn.Answer {
-	text := fmt.Sprintf("[task %s was started before the session stopped; its result follows when the task ends]", b.ID)
+	// A remote may choose a task's ID, and the model reads it here.
+	text := fmt.Sprintf("[task %q was started before the session stopped; its result follows when the task ends]", b.ID)
 	out := openresponses.NewFunctionCallOutput(callID, text)
 	agentsession.MarkInterim(out, b.ID)
 	return agentturn.Output(out).WithReason(startedTaskReason + b.ID)

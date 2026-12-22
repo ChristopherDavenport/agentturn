@@ -89,7 +89,7 @@ func TestAnEventIsDeliveredWholeAndFramedAsAnOffer(t *testing.T) {
 	at := slices.IndexFunc(req.Input, isEventItem)
 	offers := offersOf(t, req)
 	text, ok := offers[at]
-	if !ok || !strings.Contains(text, `[Event from tool "remote", call c1`) || !strings.Contains(text, "[cut: "+"4096 of ") {
+	if !ok || !strings.Contains(text, `[Event from tool "remote", call "c1"`) || !strings.Contains(text, "[cut: "+"4096 of ") {
 		t.Fatalf("offers = %v for the event at %d, want the cut frame", offers, at)
 	}
 	if len(text) > 2*EventPayloadBytes {
@@ -139,7 +139,7 @@ func TestAGapIsItsOwnItemWithItsOwnOffer(t *testing.T) {
 		if !gap.Lost || gap.Dropped != 0 {
 			t.Errorf("gap = %+v", gap)
 		}
-		if got := offersOf(t, req)[at]; !strings.Contains(got, `tool "remote", call c1`) || !strings.Contains(got, "may have been lost") {
+		if got := offersOf(t, req)[at]; !strings.Contains(got, `tool "remote", call "c1"`) || !strings.Contains(got, "may have been lost") {
 			t.Errorf("offer = %q, want the note", got)
 		}
 	})
@@ -164,7 +164,7 @@ func TestAGapIsItsOwnItemWithItsOwnOffer(t *testing.T) {
 		if gap, _ := agenttool.EventGapOf(req.Input[gapAt]); gap.Dropped != 2 {
 			t.Errorf("gap = %+v, want 2 dropped", gap)
 		}
-		if !strings.Contains(offers[gapAt], "[2 earlier event(s)") || !strings.Contains(offers[gapAt+1], "id ez") {
+		if !strings.Contains(offers[gapAt], "[2 earlier event(s)") || !strings.Contains(offers[gapAt+1], `id "ez"`) {
 			t.Errorf("offers = %q", offers)
 		}
 	})
@@ -242,7 +242,7 @@ func TestAnEventItemIsNeverSentWithoutItsOffer(t *testing.T) {
 		g.prompt(t, "hello")
 		req := lastRequest(g.model)
 		at := slices.IndexFunc(req.Input, isEventItem)
-		if got := offersOf(t, req)[at]; !strings.Contains(got, `tool "remote", call c1`) {
+		if got := offersOf(t, req)[at]; !strings.Contains(got, `tool "remote", call "c1"`) {
 			t.Errorf("offer for the copy = %q, want its origin", got)
 		}
 	})
