@@ -27,9 +27,10 @@
 // task again by its ID after a restart (agenttool.TaskResumer),
 // following it with tasks/get. A question the task asks after the call
 // returned is nobody's to answer from there, and ends the call's task
-// as failed, saying what it waits on. Each time the agent answers again
-// while work it started still runs, front/a2a writes another held
-// status, and the text that arrived since the last one, the hand-off
+// as failed, saying what it waits on, unless [WithTaskQuestions] has the
+// task carry it or [WithInputRequiredAfterHandOff] a hook answer it. Each
+// time the agent answers again while work it started still runs, front/a2a
+// writes another held status, and the text that arrived since the last one, the hand-off
 // before it, is emitted as a [ReportEvent] on the call's inbox
 // (agenttool.EventsFrom), which agentturn keeps open for the task under
 // Config.Events: the calling agent reads each answer at once, and an
@@ -302,13 +303,22 @@ func WithInputRequired(fn InputRequired) Option { return func(r *remote) { r.inp
 
 // WithInputRequiredAfterHandOff has a question the remote agent asks
 // after the call handed its task back (agenttool.Result.Task) put to
-// [WithInputRequired] too, where it ends the task as failed, saying what
-// it waits on. The hook runs in the background, on a context that carries
-// the call's values and is cancelled by the task's cancel: it is for a
-// harness whose task can carry a question, and for the hook to find the
-// elicitor of that task, since the call's own has gone with the call. Off
-// by default.
+// [WithInputRequired] too. It is for a host with no watcher of its tasks'
+// questions, which answers them itself; [WithTaskQuestions] is the general
+// path, and where both are set the hook wins. The hook runs in the
+// background, on a context that carries the call's values and is cancelled
+// by the task's cancel, and finds the elicitor of the task for itself,
+// since the call's own has gone with the call. Off by default.
 func WithInputRequiredAfterHandOff() Option { return func(r *remote) { r.askAfterHandOff = true } }
+
+// WithTaskQuestions has a handed-back task carry a question the remote
+// agent asks after the call returned (agenttool.TaskState.Questions) and
+// take its answer (agenttool.TaskAnswerer), for a harness that answers a
+// task's questions, such as agentturn's Config.AskTaskQuestions. Where
+// [WithInputRequiredAfterHandOff] and [WithInputRequired] are both set the
+// hook answers and the task lists none. Off by default: the task then ends
+// failed, saying what it waits on.
+func WithTaskQuestions() Option { return func(r *remote) { r.taskQuestions = true } }
 
 // WithAskCaller answers a task that waits only on calls the remote
 // agent's own policy escalated to its caller, as front/a2a's
@@ -521,10 +531,12 @@ type remote struct {
 	inputRequired InputRequired
 	// askAfterHandOff is [WithInputRequiredAfterHandOff].
 	askAfterHandOff bool
-	inputRounds     int
-	detach          func(callID string, info TaskInfo, final *a2a.Task, err error)
-	pollInterval    time.Duration
-	schema          json.RawMessage
+	// taskQuestions is [WithTaskQuestions].
+	taskQuestions bool
+	inputRounds   int
+	detach        func(callID string, info TaskInfo, final *a2a.Task, err error)
+	pollInterval  time.Duration
+	schema        json.RawMessage
 	// agent is the remote agent's name, from its card, which a question
 	// [WithAskCaller] asks names.
 	agent     string
@@ -608,6 +620,25 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 		}
 		if out.state != a2a.TaskStateInputRequired || out.taskID == "" || rounds >= r.inputRounds {
 			break
+		}
+		if c.handed && r.carriesQuestions() {
+			// The call has returned, and whoever would have answered was
+			// the call's to ask: the task carries the question.
+			answer, ok, err := r.askOnTask(ctx, out, c)
+			if err != nil {
+				if ctx.Err() != nil {
+					c.stop(ctx, out)
+					return agenttool.Result{}, fmt.Errorf("a2a: %w", context.Cause(ctx))
+				}
+				c.leave(ctx, out)
+				return agenttool.Result{}, err
+			}
+			if !ok {
+				break
+			}
+			msg = a2a.NewMessageForTask(a2a.MessageRoleUser, a2a.TaskInfo{TaskID: out.taskID, ContextID: out.contextID}, answer...)
+			out.answered()
+			continue
 		}
 		if c.handed && !r.askAfterHandOff {
 			// The call has returned, and whoever would have answered was
@@ -825,6 +856,9 @@ type callState struct {
 	// goroutine's.
 	hand   func(*outcome)
 	handed bool
+	// task is the handed-back task, which carries the questions asked
+	// after the hand-off. It is the following goroutine's.
+	task *remoteTask
 	// reporting is whether the call is the work of a local task that
 	// follows the remote task to its end, with an inbox for its events:
 	// every held status is then a report, the first included, as after a
@@ -1075,11 +1109,13 @@ func (c *callState) start(out *outcome) {
 // tasks/get, every [WithPollInterval], until it is final or waits on
 // input or credentials.
 func (r *remote) poll(ctx context.Context, out *outcome, c *callState) error {
+	tick := time.NewTicker(r.pollInterval)
+	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("a2a: %w", ctx.Err())
-		case <-time.After(r.pollInterval):
+		case <-tick.C:
 		}
 		task, err := r.client.GetTask(ctx, &a2a.TaskQueryParams{ID: out.taskID})
 		if err != nil {

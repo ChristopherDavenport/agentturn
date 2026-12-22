@@ -2,13 +2,16 @@ package a2a
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/ChristopherDavenport/agenttool"
+	fronta2a "github.com/ChristopherDavenport/agentturn/front/a2a"
 	"github.com/ChristopherDavenport/openresponses"
 	"github.com/a2aproject/a2a-go/a2a"
 )
@@ -37,6 +40,13 @@ type remoteTask struct {
 	mu        sync.Mutex
 	state     agenttool.TaskState
 	cancelled bool
+	// asked numbers the questions, questions are those outstanding and
+	// waiting takes each one's answer. changed is the channel Changed
+	// handed out since the last change, nil when none was.
+	asked     int
+	questions map[string]agenttool.Elicitation
+	waiting   map[string]chan agenttool.Answer
+	changed   chan struct{}
 }
 
 func newRemoteTask(id a2a.TaskID, cut context.CancelCauseFunc, message string) *remoteTask {
@@ -53,7 +63,208 @@ func (t *remoteTask) Done() <-chan struct{} { return t.done }
 func (t *remoteTask) State(context.Context) (agenttool.TaskState, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.state, nil
+	st := t.state
+	if st.Status == agenttool.TaskWorking && len(t.questions) > 0 {
+		st.Status, st.Questions = agenttool.TaskInputRequired, maps.Clone(t.questions)
+	}
+	return st, nil
+}
+
+// Changed implements agenttool.TaskNotifier.
+func (t *remoteTask) Changed() <-chan struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	select {
+	case <-t.done:
+		return t.done
+	default:
+	}
+	if t.changed == nil {
+		t.changed = make(chan struct{})
+	}
+	return t.changed
+}
+
+// notifyLocked wakes the watchers; t.mu is held.
+func (t *remoteTask) notifyLocked() {
+	if t.changed != nil {
+		close(t.changed)
+		t.changed = nil
+	}
+}
+
+// Answer implements agenttool.TaskAnswerer: an accept's "answer" is sent
+// to the remote agent on the same task, and a decline or a cancel leaves
+// the question unanswered, which ends the task as one nobody can answer
+// does. A call the remote agent escalated ([WithAskCaller]) is approved by
+// an accept and refused by a decline. A key not outstanding is ignored.
+func (t *remoteTask) Answer(_ context.Context, key string, a agenttool.Answer) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ch, ok := t.waiting[key]
+	if !ok {
+		return nil
+	}
+	delete(t.waiting, key)
+	delete(t.questions, key)
+	ch <- a
+	t.notifyLocked()
+	return nil
+}
+
+// ask is the elicitor of the handed-back task: q shows in State until
+// Answer answers it or ctx, the following's, is done.
+func (t *remoteTask) ask(ctx context.Context, q agenttool.Elicitation) (agenttool.Answer, error) {
+	ch := make(chan agenttool.Answer, 1)
+	t.mu.Lock()
+	t.asked++
+	key := "q" + strconv.Itoa(t.asked)
+	if t.questions == nil {
+		t.questions, t.waiting = map[string]agenttool.Elicitation{}, map[string]chan agenttool.Answer{}
+	}
+	t.questions[key], t.waiting[key] = q, ch
+	t.state.Updated = time.Now()
+	t.notifyLocked()
+	t.mu.Unlock()
+	select {
+	case a := <-ch:
+		return a, nil
+	case <-ctx.Done():
+		t.mu.Lock()
+		delete(t.questions, key)
+		delete(t.waiting, key)
+		t.notifyLocked()
+		t.mu.Unlock()
+		return agenttool.Answer{}, ctx.Err()
+	}
+}
+
+// answerSchema is the form a remote agent's question is asked with: one
+// free-text field.
+const answerSchema = `{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}`
+
+// carriesQuestions is whether a handed-back task carries the questions
+// asked after the hand-off: under [WithTaskQuestions], where no
+// [WithInputRequired] hook answers them.
+func (r *remote) carriesQuestions() bool {
+	return r.taskQuestions && !(r.askAfterHandOff && r.inputRequired != nil)
+}
+
+// askOnTask asks the question out waits on of the handed-back task's
+// answerer, and returns the parts to send. It reads the remote task every
+// [WithPollInterval] while the question waits: one that ends or moves off
+// the question has it withdrawn, out holding the task as read, and a
+// further question it comes to is asked in its place. ok is false when
+// there is nothing to send: the task has ended, the answer was none, or
+// the task cannot carry the question. err is a failure to follow the task,
+// ctx's end among them.
+func (r *remote) askOnTask(ctx context.Context, out *outcome, c *callState) (parts []a2a.Part, ok bool, err error) {
+	if c.task == nil {
+		return nil, false, nil
+	}
+	for out.state == a2a.TaskStateInputRequired {
+		parts, ok, moved, err := r.askWatching(ctx, out, c)
+		if err != nil || !moved {
+			return parts, ok, err
+		}
+		if !out.state.Terminal() && out.state != a2a.TaskStateInputRequired && out.state != a2a.TaskStateAuthRequired {
+			// Answered elsewhere: follow it to where it stops next.
+			if err := r.poll(ctx, out, c); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	return nil, false, nil
+}
+
+// askWatching asks the one question out waits on, withdrawing it when the
+// remote task is read to have left it, which moved reports.
+func (r *remote) askWatching(ctx context.Context, out *outcome, c *callState) (parts []a2a.Part, ok, moved bool, err error) {
+	actx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type answered struct {
+		parts []a2a.Part
+		ok    bool
+	}
+	status, id := out.status, out.taskID
+	done := make(chan answered, 1)
+	go func() {
+		parts, ok := r.formAnswer(actx, status, c.task)
+		done <- answered{parts, ok}
+	}()
+	// withdraw ends the ask and waits for it to have let go.
+	withdraw := func() {
+		cancel()
+		<-done
+	}
+	tick := time.NewTicker(r.pollInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case a := <-done:
+			if ctx.Err() != nil {
+				return nil, false, false, fmt.Errorf("a2a: %w", ctx.Err())
+			}
+			return a.parts, a.ok, false, nil
+		case <-tick.C:
+		}
+		now, err := r.client.GetTask(ctx, &a2a.TaskQueryParams{ID: id})
+		switch {
+		case errors.Is(err, a2a.ErrTaskNotFound):
+			withdraw()
+			return nil, false, false, fmt.Errorf("a2a: %w", err)
+		case err != nil:
+			// The question stands until the task is read otherwise.
+			continue
+		case now.Status.State == a2a.TaskStateInputRequired && sameQuestion(status, now.Status.Message):
+			continue
+		}
+		withdraw()
+		out.absorb(now)
+		return nil, false, true, nil
+	}
+}
+
+// sameQuestion is whether two status messages ask the one question.
+func sameQuestion(a, b *a2a.Message) bool {
+	switch {
+	case a == nil || b == nil:
+		return a == b
+	case a.ID != "" && b.ID != "":
+		return a.ID == b.ID
+	}
+	return partsText(a.Parts) == partsText(b.Parts)
+}
+
+// formAnswer puts the question of status to the task and returns the parts
+// its answer sends, or false when the task cannot carry it, or the answer
+// was none.
+func (r *remote) formAnswer(ctx context.Context, status *a2a.Message, t *remoteTask) ([]a2a.Part, bool) {
+	var text string
+	if s := status; s != nil {
+		// Outputs of the caller's own tools are not a person's to type.
+		if ids, _ := s.Metadata[fronta2a.MetaPendingCalls].([]any); len(ids) > 0 {
+			return nil, false
+		}
+		if calls, _ := s.Metadata[fronta2a.MetaEscalatedCalls].([]any); len(calls) > 0 {
+			if !r.askCaller {
+				return nil, false
+			}
+			return r.askEscalated(agenttool.ContextWithElicitor(ctx, t.ask), s)
+		}
+		text = partsText(s.Parts)
+	}
+	a, err := t.ask(ctx, agenttool.Elicitation{Message: text, Schema: json.RawMessage(answerSchema)})
+	if err != nil || a.Action != agenttool.ActionAccept {
+		return nil, false
+	}
+	var form struct {
+		Answer *string `json:"answer"`
+	}
+	if json.Unmarshal(a.Content, &form) != nil || form.Answer == nil {
+		return nil, false
+	}
+	return []a2a.Part{a2a.TextPart{Text: *form.Answer}}, true
 }
 
 // Cancel stops following the task and sends tasks/cancel for it,
@@ -84,6 +295,7 @@ func (t *remoteTask) end(res agenttool.Result, err error) {
 	default:
 		t.state.Status, t.state.Result, t.state.Message = agenttool.TaskCompleted, &res, ""
 	}
+	t.notifyLocked()
 	close(t.done)
 }
 
@@ -117,7 +329,8 @@ func (c *callState) handOff(out *outcome) {
 // waiting for it, delivers its end as the call's late result, and
 // cancels it, which sends tasks/cancel. A question the task asks after
 // that is nobody's to answer from here, and ends the call's task as
-// failed, saying what it waits on.
+// failed, saying what it waits on, unless [WithTaskQuestions] has the task
+// carry it or [WithInputRequiredAfterHandOff] a hook answer it.
 func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Message, c *callState) (agenttool.Result, error) {
 	// Until the call returns on a held task it is the call's: its own
 	// context ending ends it. After, only the task's cancel does.
@@ -134,6 +347,7 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 	handed := make(chan agenttool.Result, 1)
 	c.hand = func(out *outcome) {
 		t = newRemoteTask(out.taskID, cut, "waiting on work the agent started in the background")
+		c.task = t
 		text := out.artifactText()
 		if text != "" {
 			text += "\n\n"
@@ -167,8 +381,9 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 
 // ResumeTask implements agenttool.TaskResumer: it finds again the A2A
 // task a call handed back before the process ended, by its ID, and
-// follows it with tasks/get every [WithPollInterval] until it is final
-// or waits on input, which ends it as failed, saying what it waits on.
+// follows it with tasks/get every [WithPollInterval] until it is final.
+// A question it waits on ends it as failed, saying what it waits on,
+// unless the task carries it ([WithTaskQuestions]).
 // A task the remote agent no longer has is lost. A request that fails
 // while the task is followed detaches the handle
 // (agenttool.ErrTaskDetached), so the next resume looks for the task
@@ -185,7 +400,7 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 	pctx, cut := context.WithCancelCause(context.WithoutCancel(ctx))
 	t := newRemoteTask(id, cut, "")
 	// The call's Callee record is on the session's record already.
-	c := &callState{remote: r, ep: &endpoint{}, handed: true, tasks: []*task{{id: id, contextID: first.ContextID, running: true, reported: true}}}
+	c := &callState{remote: r, ep: &endpoint{}, handed: true, task: t, tasks: []*task{{id: id, contextID: first.ContextID, running: true, reported: true}}}
 	go func() {
 		defer cut(nil)
 		var out outcome
@@ -197,6 +412,21 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 			// to this process, so its result is the whole of it.
 			out.markReported()
 			err = r.poll(pctx, &out, c)
+		}
+		if err == nil && out.state == a2a.TaskStateInputRequired && r.carriesQuestions() {
+			answer, ok, aerr := r.askOnTask(pctx, &out, c)
+			if ok {
+				msg := a2a.NewMessageForTask(a2a.MessageRoleUser, a2a.TaskInfo{TaskID: out.taskID, ContextID: out.contextID}, answer...)
+				out.answered()
+				// follow goes on as after a hand-off, later questions
+				// and the task's cancel included.
+				t.end(r.follow(pctx, agenttool.Call{}, msg, &out, c))
+				return
+			}
+			if err = aerr; err == nil {
+				// A question that was not answered is given up.
+				c.leave(pctx, &out)
+			}
 		}
 		switch {
 		case err != nil && pctx.Err() != nil:

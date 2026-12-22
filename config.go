@@ -267,6 +267,45 @@ type Config struct {
 	//
 	// Experimental: agenttool RFC 0002, The harness's part, step 5.
 	KeepTasksOnAbort bool
+	// AskTaskQuestions, when set with [Config.Tasks], has the agent ask
+	// what a held task waits on: a task that implements
+	// agenttool.TaskAnswerer and lists agenttool.TaskState.Questions
+	// after its call returned. Each question is put to
+	// [Config.ToolElicitor], or else the elicitor the run's context
+	// carried, with the call on the elicitor's context for
+	// agenttool.CallFrom and [TaskQuestionFrom], so a session recorder's
+	// elicitor files it under the call. The answer, an accept, a decline
+	// or a cancel, goes to the task's Answer. A task's questions are
+	// asked one at a time in the order of their keys, and each key once.
+	// A key the task stops listing is forgotten, so one listed again is
+	// a new question. An elicitor that fails answered nothing: the
+	// question waits and is asked again, after 2 seconds and then twice
+	// as long each time to a minute, and after five failures in a row for
+	// a task only once its status or its questions change, which
+	// [Config.OnWatchError] is told. An answer the task refuses is sent
+	// again three times, then given up and told to it too. The open
+	// question's context is cancelled when the task no longer lists the
+	// question, which is then not answered. What the user says with an
+	// answer ([agenttool.Answer.Note]) is held until the task has taken
+	// the answer and follows the task's late result, as a note said under
+	// the call; where the task never took an answer the model is told
+	// that instead. A task with no late result, one no longer followed or
+	// ended by [Agent.CloseTasks], takes its notes with it.
+	//
+	// A task's asking ends only when the task ends, when it is cancelled
+	// or when the agent's tasks are closed, so a host that sets this must
+	// call [Agent.CloseTasks]. With no elicitor nothing is asked. Unset, the questions are left to the
+	// host, through [Agent.Tasks]. A task of the agent's own lists none:
+	// its work asks the elicitor of its call directly.
+	//
+	// Experimental: agenttool RFC 0002.
+	AskTaskQuestions bool
+	// TaskQuestionPoll is how often a task that does not implement
+	// agenttool.TaskNotifier is read for questions under
+	// [Config.AskTaskQuestions]. Zero means one second.
+	//
+	// Experimental: agenttool RFC 0002.
+	TaskQuestionPoll time.Duration
 	// FrameLateResult, when set, makes the frame of a late output: the
 	// item offered to the adapter in the late output's place
 	// ([openresponses.WithOffers]), which an adapter whose provider takes
@@ -394,7 +433,8 @@ type Config struct {
 	// ([Agent.Watch]) that no call returns: the ended record of a watch
 	// that ended on its own, or whose Unwatch or CloseEvents stopped
 	// waiting, failing to write, and a cursor failing to save. id is the
-	// source's.
+	// source's. It is also told of a task's question the agent gave up
+	// answering ([Config.AskTaskQuestions]), with the task's id.
 	//
 	// Experimental: agenttool RFC 0002.
 	OnWatchError func(id string, err error)

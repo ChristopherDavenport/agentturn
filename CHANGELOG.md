@@ -5,6 +5,29 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (experimental): `Config.AskTaskQuestions` puts the questions a
+  held task asks after its call returned
+  (`agenttool.TaskState.Questions`, a remote server's task) to
+  `Config.ToolElicitor`, or the run's elicitor, under the call, and gives
+  each answer to the task's `Answer`. `Config.TaskQuestionPoll` is how
+  often a task without `agenttool.TaskNotifier` is read, and
+  `TaskQuestionFrom` tells the elicitor which task and key it is asked
+  for. A note said with an answer follows the task's late result. Off by
+  default; a host that sets it must call `CloseTasks`.
+- Added (tools/a2a): `WithTaskQuestions()`, off by default, has a
+  handed-back task, or a resumed one, carry the question its agent asks:
+  its state is input-required with the question, a form with one `answer`
+  field, and it takes the answer (`agenttool.TaskAnswerer`) and says when
+  it changes (`agenttool.TaskNotifier`). The remote task is read while the
+  question waits, and a question it leaves is withdrawn. A decline or a
+  cancel ends the task failed input-required. A
+  `WithInputRequiredAfterHandOff` hook, where set, answers instead.
+- Dependencies: every module requires agenttool v0.0.43, up from v0.0.40
+  (v0.0.42 in `front/a2amcp`, its `mcpclient` and `mcpserver` with it),
+  for `agenttool.TaskNotifier`.
+
 ## v0.0.58 - 2026-12-20
 
 - Added (experimental): nested module `front/a2amcp`, an A2A agent served
