@@ -30,6 +30,16 @@ versions may break the API.
   The remote task is read while the question waits, and a question it leaves
   is withdrawn. A `WithInputRequiredAfterHandOff` hook, where set, answers
   instead.
+- Changed (tools/a2a): when a peer's (`WithoutCancelOnAbort`) handed-back
+  task ends its turn on a question of its own, the call's task now
+  completes with the question after what the agent said, instead of
+  failing, and the next call of the same conversation is sent on that
+  remote task. It is cancelled when the tool is closed (the tool is now an
+  `io.Closer`), when `ForgetConversationScope` drops its scope, or after
+  `WithWaitingExpiry` (30 minutes).
+- Added (tools/a2a): `WithQuestionsAsResults()` does the same inside the
+  call too, and whatever the relation; `WithWaitingExpiry`,
+  `DefaultWaitingExpiry`.
 - Added (experimental): `PermissionTask`, which a task implements to say
   a question asks for a permission: the elicitor is then asked with the
   `AskedCall` on its context. A `tools/a2a` task does for a call its

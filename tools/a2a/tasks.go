@@ -469,7 +469,7 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 	pctx, cut := context.WithCancelCause(context.WithoutCancel(ctx))
 	t := newRemoteTask(id, cut, "")
 	// The call's Callee record is on the session's record already.
-	c := &callState{remote: r, ep: &endpoint{}, handed: true, task: t, tasks: []*task{{id: id, contextID: first.ContextID, running: true, reported: true}}}
+	c := &callState{remote: r, ep: &endpoint{}, handed: true, task: t, key: convKey{scope: scopeOf(ctx)}, tasks: []*task{{id: id, contextID: first.ContextID, running: true, reported: true}}}
 	go func() {
 		defer cut(nil)
 		var out outcome
@@ -492,8 +492,8 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 				t.end(r.follow(pctx, agenttool.Call{}, msg, &out, c))
 				return
 			}
-			if err = aerr; err == nil {
-				// A question that was not answered is given up.
+			if err = aerr; err == nil && !asksQuestion(&out) {
+				// A permission that was not answered is given up.
 				c.leave(pctx, &out)
 			}
 		}
@@ -505,6 +505,10 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 		case err != nil:
 			t.end(agenttool.Result{}, fmt.Errorf("%w: %w", agenttool.ErrTaskDetached, err))
 		default:
+			if res, ok := r.keepWaiting(pctx, &out, c); ok {
+				t.end(res, nil)
+				return
+			}
 			t.end(r.result(&out))
 		}
 	}()

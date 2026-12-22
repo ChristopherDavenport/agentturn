@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -321,4 +322,159 @@ func TestAResumedTaskCarriesItsPermission(t *testing.T) {
 		t.Errorf("task = %+v", st)
 	}
 	_ = first.Cancel(context.Background())
+}
+
+// state is the remote task's state.
+func state(t *testing.T, c *a2aclient.Client, id a2a.TaskID) a2a.TaskState {
+	t.Helper()
+	task, err := c.GetTask(context.Background(), &a2a.TaskQueryParams{ID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return task.Status.State
+}
+
+// asked calls tool where tasks are taken and returns the handed task's
+// successful end on the peer's question.
+func asked(t *testing.T, ctx context.Context, tool agenttool.Tool, args string) (a2a.TaskID, string) {
+	t.Helper()
+	var local agenttool.LocalTasks
+	res, err := tool.Execute(agenttool.ContextWithTasks(ctx, &local), agenttool.Call{ID: "c1", Args: json.RawMessage(args)})
+	if err != nil || res.Task == nil {
+		t.Fatalf("result = %+v err = %v, want a task", res, err)
+	}
+	st := ended(t, res.Task)
+	if st.Status != agenttool.TaskCompleted || st.Result == nil {
+		t.Fatalf("task = %+v, want completed on the question", st)
+	}
+	return a2a.TaskID(res.Task.ID()), st.Result.Output.Text
+}
+
+func reply(t *testing.T, ctx context.Context, tool agenttool.Tool, args string) agenttool.Result {
+	t.Helper()
+	res, err := tool.Execute(ctx, agenttool.Call{ID: "c2", Args: json.RawMessage(args)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return res
+}
+
+func asking2(t *testing.T, opts ...Option) (*a2aclient.Client, agenttool.Tool) {
+	t.Helper()
+	release := make(chan struct{})
+	close(release)
+	client, card := serve(t, askingLater{release: release}, nil)
+	return client, New(client, card, append([]Option{WithName("painter"), WithoutCancelOnAbort(), WithPollInterval(MinPollInterval)}, opts...)...)
+}
+
+func TestAPeersLateQuestionIsTheTasksOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []Option
+	}{{"streaming", nil}, {"a context id", []Option{WithContextID("c-1")}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, tool := asking2(t, tc.opts...)
+			id, text := asked(t, context.Background(), tool, `{"input":"paint"}`)
+			const want = "which colour?\n\n[agent \"Remote\" ended its turn waiting for a reply. To reply, call painter again with your reply as the input.]"
+			if !strings.HasSuffix(text, want) {
+				t.Errorf("output = %q", text)
+			}
+			if s := state(t, client, id); s != a2a.TaskStateInputRequired {
+				t.Fatalf("remote task = %s, want it left waiting", s)
+			}
+			res := reply(t, context.Background(), tool, `{"input":"teal"}`)
+			if res.Output.Text != "painted teal" || res.Details.(TaskInfo).TaskID != id {
+				t.Errorf("reply = %+v", res)
+			}
+			// Spent: the next call is a new task.
+			again, _ := asked(t, context.Background(), tool, `{"input":"paint"}`)
+			if again == id {
+				t.Error("a later call went to the spent task")
+			}
+		})
+	}
+}
+
+func TestAWaitingTaskIsItsConversations(t *testing.T) {
+	client, tool := asking2(t, WithConversations())
+	one := ContextWithConversationScope(context.Background(), "one")
+	two := ContextWithConversationScope(context.Background(), "two")
+	id, text := asked(t, one, tool, `{"input":"paint","conversation":"walls"}`)
+	if !strings.HasSuffix(text, `with your reply as the input and conversation "walls".]`) {
+		t.Errorf("output = %q", text)
+	}
+	other, _ := asked(t, two, tool, `{"input":"paint","conversation":"walls"}`)
+	unnamed, _ := asked(t, one, tool, `{"input":"paint"}`)
+	if other == id || unnamed == id {
+		t.Fatalf("another caller's or conversation's call went to the task")
+	}
+	if res := reply(t, one, tool, `{"input":"red","conversation":"walls"}`); res.Output.Text != "painted red" || res.Details.(TaskInfo).TaskID != id {
+		t.Errorf("reply = %+v", res)
+	}
+	ForgetConversationScope(tool, "two")
+	if s := state(t, client, other); s != a2a.TaskStateCanceled {
+		t.Errorf("a forgotten scope's task = %s", s)
+	}
+	if s := state(t, client, unnamed); s != a2a.TaskStateInputRequired {
+		t.Errorf("another scope's task = %s", s)
+	}
+}
+
+func TestAWaitingTaskIsCancelled(t *testing.T) {
+	t.Run("on close", func(t *testing.T) {
+		client, tool := asking2(t)
+		id, _ := asked(t, context.Background(), tool, `{"input":"paint"}`)
+		if err := tool.(io.Closer).Close(); err != nil {
+			t.Fatal(err)
+		}
+		if s := state(t, client, id); s != a2a.TaskStateCanceled {
+			t.Errorf("remote task = %s", s)
+		}
+	})
+	t.Run("after the expiry", func(t *testing.T) {
+		client, tool := asking2(t, WithWaitingExpiry(100*time.Millisecond))
+		id, _ := asked(t, context.Background(), tool, `{"input":"paint"}`)
+		deadline := time.Now().Add(10 * time.Second)
+		for state(t, client, id) != a2a.TaskStateCanceled {
+			if time.Now().After(deadline) {
+				t.Fatal("not cancelled")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+}
+
+func TestAWaitingTaskThatIsGoneIsANewOne(t *testing.T) {
+	_, tool := asking2(t)
+	r := tool.(*remote)
+	r.remember(convKey{}, &waiting{id: "no-such-task", contextID: "gone", ctx: context.Background()})
+	var local agenttool.LocalTasks
+	res, err := tool.Execute(agenttool.ContextWithTasks(context.Background(), &local), agenttool.Call{ID: "c1", Args: json.RawMessage(`{"input":"paint"}`)})
+	if err != nil || res.Task == nil || res.Task.ID() == "no-such-task" {
+		t.Fatalf("result = %+v err = %v", res, err)
+	}
+	ended(t, res.Task)
+}
+
+// TestQuestionsAsResultsInsideTheCall: under the option a question met in
+// the call is its result and the next call replies, whatever the relation;
+// without it the call fails as it did.
+func TestQuestionsAsResultsInsideTheCall(t *testing.T) {
+	client, card := serve(t, asking{}, nil)
+	plain := New(client, card)
+	var ire *InputRequiredError
+	if _, err := plain.Execute(context.Background(), agenttool.Call{ID: "c1", Args: json.RawMessage(`{"input":"paint"}`)}); !errors.As(err, &ire) {
+		t.Fatalf("err = %v", err)
+	}
+	for _, mode := range [][]Option{nil, {WithBlocking()}} {
+		tool := New(client, card, append([]Option{WithName("painter"), WithQuestionsAsResults()}, mode...)...)
+		res := reply(t, context.Background(), tool, `{"input":"paint"}`)
+		if !strings.HasPrefix(res.Output.Text, "which colour?\n\n[agent ") {
+			t.Fatalf("result = %q", res.Output.Text)
+		}
+		id := res.Details.(TaskInfo).TaskID
+		if res := reply(t, context.Background(), tool, `{"input":"plum"}`); res.Output.Text != "painted plum" || res.Details.(TaskInfo).TaskID != id {
+			t.Errorf("reply = %+v", res)
+		}
+	}
 }

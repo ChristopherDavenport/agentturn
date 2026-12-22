@@ -533,10 +533,18 @@ type remote struct {
 	askAfterHandOff bool
 	// taskPermissions is [WithTaskPermissions].
 	taskPermissions bool
-	inputRounds     int
-	detach          func(callID string, info TaskInfo, final *a2a.Task, err error)
-	pollInterval    time.Duration
-	schema          json.RawMessage
+	// questionsAsResults is [WithQuestionsAsResults] and waitingExpiry
+	// [WithWaitingExpiry]; waits are the tasks left waiting on a
+	// question, by conversation, and closed that no more are kept.
+	questionsAsResults bool
+	waitingExpiry      time.Duration
+	waitMu             sync.Mutex
+	waits              map[convKey]*waiting
+	closed             bool
+	inputRounds        int
+	detach             func(callID string, info TaskInfo, final *a2a.Task, err error)
+	pollInterval       time.Duration
+	schema             json.RawMessage
 	// agent is the remote agent's name, from its card, which a question
 	// [WithAskCaller] asks names.
 	agent     string
@@ -577,7 +585,15 @@ func (r *remote) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 	msg.ContextID = contextID
 
 	ep := &endpoint{}
-	c := &callState{remote: r, ep: ep, learn: learn}
+	c := &callState{remote: r, ep: ep, learn: learn, key: convKey{scope: scopeOf(ctx)}}
+	if r.conversations {
+		// contextFor has checked the arguments.
+		if args, err := agenttool.Decode[conversationArgs](call.Args); err == nil {
+			c.key.label = args.Conversation
+		}
+	}
+	// A conversation whose task waits on a question goes on with it.
+	r.continueWaiting(context.WithValue(ctx, endpointKey{}, ep), msg, c)
 	if r.detach != nil {
 		return r.detached(ctx, call, msg, c)
 	}
@@ -600,8 +616,22 @@ func (r *remote) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 // answering its questions through [WithInputRequired], and returns the
 // call's result, out holding the task as it was last seen.
 func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Message, out *outcome, c *callState) (agenttool.Result, error) {
+	if c.prior != nil {
+		// The task goes on: what it held when it asked is not this
+		// call's answer.
+		out.absorb(c.prior)
+		out.markReported()
+		out.answered()
+	}
 	for rounds := 0; ; rounds++ {
 		err := r.send(ctx, call, &a2a.MessageSendParams{Message: msg}, out, c)
+		if err != nil && c.continued && errors.Is(err, a2a.ErrTaskNotFound) {
+			// The task it was to go on with is gone: a new one.
+			msg.TaskID, msg.ContextID = "", c.newContext
+			*out, c.tasks, c.prior = outcome{}, nil, nil
+			err = r.send(ctx, call, &a2a.MessageSendParams{Message: msg}, out, c)
+		}
+		c.continued = false
 		if err != nil {
 			if (c.detached || c.handed) && ctx.Err() != nil {
 				// The parent's run was aborted: a detached call's task
@@ -683,7 +713,11 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 	// so starts a new task; one whose stream closed, or whose blocking
 	// call returned, before it ended; an earlier task the remote agent
 	// moved off with its reply to an answer. Each is stopped as an abort
-	// stops it.
+	// stops it. A question kept for the next call ([remote.keepWaiting])
+	// is instead the call's result.
+	if res, ok := r.keepWaiting(ctx, out, c); ok {
+		return res, nil
+	}
 	c.leave(ctx, out)
 	return r.result(out)
 }
@@ -856,6 +890,13 @@ type callState struct {
 	// goroutine's.
 	hand   func(*outcome)
 	handed bool
+	// key is the conversation the call is of. continued is set when its
+	// first message goes on a task left waiting, prior is that task as
+	// last read, and newContext the context a new one would be on.
+	key        convKey
+	continued  bool
+	prior      *a2a.Task
+	newContext string
 	// task is the handed-back task, which carries the questions asked
 	// after the hand-off. It is the following goroutine's.
 	task *remoteTask
