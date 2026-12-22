@@ -171,15 +171,20 @@ func (r *remote) forget(key convKey, v *conversation) {
 	}
 }
 
-// ForgetConversationScope drops the labels a scope of tool holds, when
-// tool is a tool of this package made [WithConversations]; for any other
-// tool it does nothing. A host that gave a caller a scope
+// ForgetConversationScope drops what a tool of this package holds for a
+// scope: the labels of one made [WithConversations], and the tasks left
+// waiting on a question, which it cancels; for any other tool it does
+// nothing. A host that gave a caller a scope
 // ([ContextWithConversationScope]) calls it when the caller is gone. The
 // conversations at the agent are not ended by it: only the tool's memory
 // of which label named which context is.
 func ForgetConversationScope(tool agenttool.Tool, scope string) {
 	r, ok := tool.(*remote)
-	if !ok || !r.conversations {
+	if !ok {
+		return
+	}
+	r.forgetWaiting(func(k convKey) bool { return k.scope == scope })
+	if !r.conversations {
 		return
 	}
 	r.convMu.Lock()

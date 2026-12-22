@@ -138,6 +138,11 @@ func (s scripted) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q 
 
 func (scripted) Cancel(context.Context, *a2asrv.RequestContext, eventqueue.Queue) error { return nil }
 
+// cannotAnswer is a hook with nobody to ask, so a question fails the call.
+func cannotAnswer(context.Context, TaskInfo, *a2a.Message) ([]a2a.Part, error) {
+	return nil, agentturn.ErrInputRequired
+}
+
 func TestTaskStates(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -166,6 +171,10 @@ func TestTaskStates(t *testing.T) {
 				opts := []Option{WithName("scripted"), WithDescription("d"), WithSequential()}
 				if blocking {
 					opts = append(opts, WithBlocking())
+				}
+				if tc.input {
+					// Without a hook the question is the result.
+					opts = append(opts, WithInputRequired(cannotAnswer))
 				}
 				remote := New(client, card, opts...)
 				if !agenttool.IsSequential(remote) || remote.Description() != "d" {

@@ -214,42 +214,43 @@ func TestAPlainCallAnswers(t *testing.T) {
 	}
 }
 
-func TestAQuestionIsPutToTheClientAsAnElicitation(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		answer agenttool.Answer
-		want   string // output, or "" for an input-required error
-	}{
-		{"accepted", agenttool.Answer{Action: agenttool.ActionAccept, Content: json.RawMessage(`{"answer":"blue"}`)}, "painted blue"},
-		{"declined", agenttool.Answer{Action: agenttool.ActionDecline}, ""},
-		{"cancelled", agenttool.Answer{Action: agenttool.ActionCancel}, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			tool := mcpTool(t, bridge(t, a2asrv.NewHandler(asking{}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}}))
-			var mu sync.Mutex
-			var asked []string
-			ctx := agenttool.ContextWithElicitor(context.Background(), func(_ context.Context, q agenttool.Elicitation) (agenttool.Answer, error) {
-				mu.Lock()
-				defer mu.Unlock()
-				asked = append(asked, q.Message)
-				return tc.answer, nil
-			})
-			res, err := tool.Execute(ctx, args("paint"))
-			mu.Lock()
-			defer mu.Unlock()
-			if len(asked) != 1 || asked[0] != "which colour?" {
-				t.Errorf("the client was asked %q, want the agent's question once", asked)
-			}
-			if tc.want == "" {
-				if err == nil && !res.IsError {
-					t.Errorf("result = %+v, want the call to end input-required", res)
-				}
-				return
-			}
-			if err != nil || res.Output.Text != tc.want {
-				t.Errorf("result = %+v err = %v, want %q", res.Output, err, tc.want)
-			}
-		})
+// noAsking is a caller's context whose elicitor fails the test.
+func noAsking(t *testing.T) context.Context {
+	return agenttool.ContextWithElicitor(context.Background(), func(_ context.Context, q agenttool.Elicitation) (agenttool.Answer, error) {
+		t.Errorf("the client was asked %q", q.Message)
+		return agenttool.Answer{Action: agenttool.ActionCancel}, nil
+	})
+}
+
+const colourAsked = "[agent \"Painter\" ended its turn waiting for a reply. To reply, call agent again with your reply as the input. What it said follows, each line marked \"  | \".]\n  | which colour?"
+
+// TestAQuestionIsTheCallsResult: the agent's question is what the MCP call
+// returns, nothing is elicited, and the client's next call replies on the
+// same A2A task.
+func TestAQuestionIsTheCallsResult(t *testing.T) {
+	tool := bridge(t, a2asrv.NewHandler(asking{}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}})
+	mcpt := mcpTool(t, tool)
+	res, err := mcpt.Execute(noAsking(t), args("paint"))
+	if err != nil || res.Output.Text != colourAsked {
+		t.Fatalf("result = %q, %v", res.Output.Text, err)
+	}
+	res, err = mcpt.Execute(noAsking(t), args("teal"))
+	if err != nil || res.Output.Text != "painted teal" {
+		t.Fatalf("reply = %q, %v", res.Output.Text, err)
+	}
+}
+
+// TestAnotherSessionDoesNotReplyForOne: a task that waits is its session's.
+func TestAnotherSessionDoesNotReplyForOne(t *testing.T) {
+	tool := bridge(t, a2asrv.NewHandler(asking{}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}})
+	srv := newServer(t, tool)
+	_, one := connect(t, srv)
+	_, two := connect(t, srv)
+	for _, mcpt := range []agenttool.Tool{one, two} {
+		res, err := mcpt.Execute(noAsking(t), args("paint"))
+		if err != nil || res.Output.Text != colourAsked {
+			t.Fatalf("result = %q, %v", res.Output.Text, err)
+		}
 	}
 }
 
@@ -366,47 +367,26 @@ func (holdsThenAsks) Cancel(ctx context.Context, rc *a2asrv.RequestContext, q ev
 	return q.Write(ctx, ev)
 }
 
-// TestAHeldTaskAsksAfterTheCallReturned: the question goes through the
-// MCP task, as input_required, and tasks/update answers it.
-func TestAHeldTaskAsksAfterTheCallReturned(t *testing.T) {
+// TestAHeldTaskEndsWithTheQuestion: a question asked after the call
+// returned is the MCP task's result, and the next call replies to it.
+func TestAHeldTaskEndsWithTheQuestion(t *testing.T) {
 	ask := make(chan struct{})
-	tool := mcpTool(t, bridge(t, a2asrv.NewHandler(holdsThenAsks{ask: ask}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}}))
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	tool := bridge(t, a2asrv.NewHandler(holdsThenAsks{ask: ask}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}})
+	mcpt := mcpTool(t, tool)
+	ctx, cancel := context.WithTimeout(noAsking(t), 20*time.Second)
 	defer cancel()
-	res, err := tool.Execute(withTasks(ctx), args("paint"))
+	res, err := mcpt.Execute(withTasks(ctx), args("paint"))
 	if err != nil || res.Task == nil {
 		t.Fatalf("result = %+v err = %v, want a task", res, err)
 	}
 	close(ask)
-	var key string
-	var q agenttool.Elicitation
-	deadline := time.Now().Add(10 * time.Second)
-	for key == "" && time.Now().Before(deadline) {
-		st, err := res.Task.State(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if st.Status == agenttool.TaskFailed || st.Status == agenttool.TaskCompleted {
-			t.Fatalf("the task ended %+v before it asked", st)
-		}
-		for k, v := range st.Questions {
-			key, q = k, v
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if key == "" || q.Message != "which colour?" {
-		t.Fatalf("the task asked %q (%+v), want the agent's question", key, q)
-	}
-	ans, ok := res.Task.(agenttool.TaskAnswerer)
-	if !ok {
-		t.Fatalf("the task %T cannot be answered", res.Task)
-	}
-	if err := ans.Answer(ctx, key, agenttool.Answer{Action: agenttool.ActionAccept, Content: json.RawMessage(`{"answer":"blue"}`)}); err != nil {
-		t.Fatal(err)
-	}
 	st := end(t, res.Task)
-	if st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.Contains(st.Result.Output.Text, "painted blue") {
-		t.Errorf("the task ended %+v, want completed with the agent's answer", st)
+	if st.Status != agenttool.TaskCompleted || st.Result == nil || st.Result.IsError || !strings.HasSuffix(st.Result.Output.Text, colourAsked) {
+		t.Fatalf("task = %+v, want completed with the question", st)
+	}
+	res, err = mcpt.Execute(ctx, args("teal"))
+	if err != nil || res.Output.Text != "painted teal" {
+		t.Fatalf("reply = %q, %v", res.Output.Text, err)
 	}
 }
 
@@ -446,8 +426,7 @@ func TestTheConversationArgumentTravelsThroughMCP(t *testing.T) {
 
 // TestInProcessAHandedBackTaskIsTheA2ATask: used directly by a harness
 // with tasks, the tool hands back its own task, whose ID is the A2A task's,
-// and a question it asks after hand-off ends it input-required, as the
-// tool did before the option existed.
+// and a question it asks after hand-off is the task's result.
 func TestInProcessAHandedBackTaskIsTheA2ATask(t *testing.T) {
 	ask := make(chan struct{})
 	tool := bridge(t, a2asrv.NewHandler(holdsThenAsks{ask: ask}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}})
@@ -466,8 +445,8 @@ func TestInProcessAHandedBackTaskIsTheA2ATask(t *testing.T) {
 	}
 	close(ask)
 	st := end(t, res.Task)
-	if st.Status == agenttool.TaskCompleted || !strings.Contains(st.Message+errText(st.Err), "input") {
-		t.Errorf("the task ended %+v, want it to end saying it waits on input", st)
+	if st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.HasSuffix(st.Result.Output.Text, colourAsked) {
+		t.Errorf("the task ended %+v, want the question as its result", st)
 	}
 }
 
@@ -598,26 +577,6 @@ func TestConversationsBelongToTheMCPSessionThatNamedThem(t *testing.T) {
 	}
 }
 
-// TestAQuestionNobodyAnswersIsGivenUp: a question after hand-off that the
-// client never answers is given up after AskWithin, and the task ends
-// saying what it waits on.
-func TestAQuestionNobodyAnswersIsGivenUp(t *testing.T) {
-	ask := make(chan struct{})
-	tool := bridge(t, a2asrv.NewHandler(holdsThenAsks{ask: ask}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}})
-	_, mcpt := connect(t, newServerWith(t, a2amcp.Options{PollInterval: 100 * time.Millisecond, AskWithin: 300 * time.Millisecond}, tool))
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	res, err := mcpt.Execute(withTasks(ctx), args("paint"))
-	if err != nil || res.Task == nil {
-		t.Fatalf("result = %+v err = %v, want a task", res, err)
-	}
-	close(ask)
-	st := end(t, res.Task)
-	if !strings.Contains(errText(st.Err), "needs more input") || !strings.Contains(errText(st.Err), "which colour?") {
-		t.Errorf("the task ended %+v, want it to end saying it waits on input", st)
-	}
-}
-
 func TestALaterSessionDoesNotInheritAnEndedSessionsConversation(t *testing.T) {
 	tool := bridge(t, a2asrv.NewHandler(contextual{}), &a2a.AgentCard{Name: "Ctx", Capabilities: a2a.AgentCapabilities{Streaming: true}}, a2atool.WithConversations())
 	srv := newServer(t, tool)
@@ -638,129 +597,76 @@ func TestALaterSessionDoesNotInheritAnEndedSessionsConversation(t *testing.T) {
 	}
 }
 
-// TestInProcessAQuestionAfterHandOffEndsAsWithoutTheOption: the tool used
-// directly ends a handed-back task's question as tools/a2a does with no
-// options (a2a.go follow: the hook's ErrInputRequired breaks the loop at
-// the line the old `if c.handed` break went to), so the two tasks end in
-// the same state with the same text.
-func TestInProcessAQuestionAfterHandOffEndsAsWithoutTheOption(t *testing.T) {
-	ended := func(mk func(*a2aclient.Client, *a2a.AgentCard) agenttool.Tool) agenttool.TaskState {
-		ask := make(chan struct{})
-		card := a2atool.InProcessCard(&a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}})
-		client, err := a2aclient.NewFromCard(context.Background(), card, a2atool.WithInProcessHTTP(a2atool.InProcessJSONRPC(a2asrv.NewHandler(holdsThenAsks{ask: ask}))))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = client.Destroy() }()
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		res, err := mk(client, card).Execute(withTasks(ctx), args("paint"))
-		if err != nil || res.Task == nil {
-			t.Fatalf("result = %+v err = %v, want a task", res, err)
-		}
-		close(ask)
-		st := end(t, res.Task)
-		st.ID, st.Created, st.Updated = "", time.Time{}, time.Time{}
-		return st
-	}
-	opts := []a2atool.Option{a2atool.WithName("agent"), a2atool.WithPollInterval(a2atool.MinPollInterval)}
-	plain := ended(func(c *a2aclient.Client, card *a2a.AgentCard) agenttool.Tool { return a2atool.New(c, card, opts...) })
-	ours := ended(func(c *a2aclient.Client, card *a2a.AgentCard) agenttool.Tool { return a2amcp.Tool(c, card, opts...) })
-	if plain.Status != ours.Status || plain.Message != ours.Message || errText(plain.Err) != errText(ours.Err) || plain.Status != agenttool.TaskFailed {
-		t.Errorf("without options %+v\nwith Tool     %+v\nwant the same failed task", plain, ours)
-	}
+// escalatesLater holds its task open and then escalates a call to its
+// caller, and answers with the approval it is sent.
+type escalatesLater struct {
+	asking
+	ask <-chan struct{}
 }
 
-// askedTask serves the question-after-hand-off agent with o, calls it,
-// and returns the MCP task once it has asked, with the question's key.
-func askedTask(t *testing.T, o a2amcp.Options) (agenttool.Task, string) {
-	t.Helper()
+func (h escalatesLater) Execute(ctx context.Context, rc *a2asrv.RequestContext, q eventqueue.Queue) error {
+	if rc.StoredTask != nil {
+		var got []byte
+		for _, p := range rc.Message.Parts {
+			if d, ok := p.(a2a.DataPart); ok {
+				got, _ = json.Marshal(d.Data)
+			}
+		}
+		ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateCompleted, a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: string(got)}))
+		ev.Final = true
+		return q.Write(ctx, ev)
+	}
+	if err := q.Write(ctx, a2a.NewSubmittedTask(rc, rc.Message)); err != nil {
+		return err
+	}
+	held := a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: "held"})
+	held.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+	if err := q.Write(ctx, a2a.NewStatusUpdateEvent(rc, a2a.TaskStateWorking, held)); err != nil {
+		return err
+	}
+	select {
+	case <-h.ask:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, rc, a2a.TextPart{Text: "may I?"})
+	msg.SetMeta(fronta2a.MetaEscalatedCalls, []any{map[string]any{"call_id": "r1", "name": "refund", "arguments": `{}`, "reason": "a person approves refunds"}})
+	ev := a2a.NewStatusUpdateEvent(rc, a2a.TaskStateInputRequired, msg)
+	ev.Final = true
+	return q.Write(ctx, ev)
+}
+
+// TestAHeldTasksPermissionIsTheMCPTasksQuestion: with WithAskCaller, a
+// permission asked after the call returned reaches the MCP client on the
+// task, and its approval reaches the agent.
+func TestAHeldTasksPermissionIsTheMCPTasksQuestion(t *testing.T) {
 	ask := make(chan struct{})
-	tool := bridge(t, a2asrv.NewHandler(holdsThenAsks{ask: ask}), &a2a.AgentCard{Name: "Painter", Capabilities: a2a.AgentCapabilities{Streaming: true}})
-	o.PollInterval = 100 * time.Millisecond
-	_, mcpt := connect(t, newServerWith(t, o, tool))
+	tool := bridge(t, a2asrv.NewHandler(escalatesLater{ask: ask}), &a2a.AgentCard{Name: "Refunds", Capabilities: a2a.AgentCapabilities{Streaming: true}}, a2atool.WithAskCaller())
+	mcpt := mcpTool(t, tool)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	t.Cleanup(cancel)
-	res, err := mcpt.Execute(withTasks(ctx), args("paint"))
+	defer cancel()
+	res, err := mcpt.Execute(withTasks(ctx), args("pay"))
 	if err != nil || res.Task == nil {
 		t.Fatalf("result = %+v err = %v, want a task", res, err)
 	}
 	close(ask)
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	var key string
+	for deadline := time.Now().Add(10 * time.Second); key == ""; time.Sleep(20 * time.Millisecond) {
 		st, err := res.Task.State(ctx)
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || st.Status.Terminal() || time.Now().After(deadline) {
+			t.Fatalf("state = %+v, %v; want a question", st, err)
 		}
-		for k := range st.Questions {
-			return res.Task, k
-		}
-	}
-	t.Fatal("the task never asked")
-	return nil, ""
-}
-
-// within fails the test if f blocks.
-func within(t *testing.T, what string, f func()) {
-	t.Helper()
-	done := make(chan struct{})
-	go func() { f(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("%s blocked", what)
-	}
-}
-
-// TestADeclinedAnswerEndsTheTaskInputRequired: a decline through the
-// adopted task is the hook's ErrInputRequired, so the task ends saying
-// what it waits on.
-func TestADeclinedAnswerEndsTheTaskInputRequired(t *testing.T) {
-	task, key := askedTask(t, a2amcp.Options{})
-	ans := task.(agenttool.TaskAnswerer)
-	within(t, "the decline", func() {
-		if err := ans.Answer(context.Background(), key, agenttool.Answer{Action: agenttool.ActionDecline}); err != nil {
-			t.Error(err)
-		}
-	})
-	st := end(t, task)
-	if !strings.Contains(errText(st.Err), "needs more input") || !strings.Contains(errText(st.Err), "which colour?") {
-		t.Errorf("the task ended %+v, want it to say it needs input: which colour?", st)
-	}
-}
-
-// TestALateAndADuplicateAnswerAreIgnoredWithoutBlocking: an answer after
-// AskWithin passed finds the question gone and changes nothing; so does a
-// second answer to a question already answered.
-func TestALateAndADuplicateAnswerAreIgnoredWithoutBlocking(t *testing.T) {
-	blue := agenttool.Answer{Action: agenttool.ActionAccept, Content: json.RawMessage(`{"answer":"blue"}`)}
-	t.Run("late", func(t *testing.T) {
-		task, key := askedTask(t, a2amcp.Options{AskWithin: 200 * time.Millisecond})
-		st := end(t, task)
-		if !strings.Contains(errText(st.Err), "needs more input") {
-			t.Fatalf("the task ended %+v, want it given up", st)
-		}
-		within(t, "the late answer", func() {
-			if err := task.(agenttool.TaskAnswerer).Answer(context.Background(), key, blue); err != nil {
-				t.Error(err)
+		for k, q := range st.Questions {
+			if !strings.Contains(q.Message, "refund") {
+				t.Errorf("question = %q", q.Message)
 			}
-		})
-		if after, _ := task.State(context.Background()); after.Status != st.Status || errText(after.Err) != errText(st.Err) {
-			t.Errorf("the late answer changed the ended task: %+v, then %+v", st, after)
+			key = k
 		}
-	})
-	t.Run("duplicate", func(t *testing.T) {
-		task, key := askedTask(t, a2amcp.Options{})
-		ans := task.(agenttool.TaskAnswerer)
-		for range 2 {
-			within(t, "an answer", func() {
-				if err := ans.Answer(context.Background(), key, blue); err != nil {
-					t.Error(err)
-				}
-			})
-		}
-		st := end(t, task)
-		if st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.Contains(st.Result.Output.Text, "painted blue") {
-			t.Errorf("the task ended %+v, want the agent's answer to the first answer", st)
-		}
-	})
+	}
+	if err := res.Task.(agenttool.TaskAnswerer).Answer(ctx, key, agenttool.Answer{Action: agenttool.ActionAccept}); err != nil {
+		t.Fatal(err)
+	}
+	if st := end(t, res.Task); st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.Contains(st.Result.Output.Text, `"approve":true`) {
+		t.Errorf("task = %+v", st)
+	}
 }

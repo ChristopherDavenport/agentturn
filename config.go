@@ -273,6 +273,10 @@ type Config struct {
 	// after its call returned. A task of the agent's own lists none: its
 	// work asks the elicitor of its call directly.
 	//
+	// These are the host's questions, a remote server's task's and a
+	// permission another agent's task asks: the model is never told of
+	// them and answers none.
+	//
 	// Who is asked: [Config.ToolElicitor] when set; otherwise the
 	// elicitor of the run that made the call, which may end with that run
 	// or its request, after which nobody is asked. A host that wants a
@@ -304,7 +308,9 @@ type Config struct {
 	// ([agenttool.Answer.Note]) is held until the task has taken the
 	// answer and follows the task's late result, as a note said under the
 	// call; where the task never took an answer the model is told that
-	// instead. A task with no late result, one no longer followed or
+	// instead. That is a task's request for information, an MCP server's;
+	// a note on a permission goes with the approval itself, and an answer
+	// an [AnswerDropper] drops is told to [Config.OnWatchError] alone. A task with no late result, one no longer followed or
 	// ended by [Agent.CloseTasks], takes its notes with it.
 	//
 	// A task's asking ends only when the task ends, when it is cancelled

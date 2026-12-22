@@ -21,16 +21,36 @@ versions may break the API.
   to call when somebody who can answer arrives. After five failures in a
   row the agent otherwise asks again only on a change of the task, or
   every ten minutes.
-- Added (tools/a2a): `WithTaskQuestions()`, off by default, has a
-  handed-back task, or a resumed one, carry the question its agent asks:
-  its state is input-required with the question, a form with one `answer`
-  field, and it takes the answer (`agenttool.TaskAnswerer`) and says when
-  it changes (`agenttool.TaskNotifier`). The remote task is read while the
-  question waits, and a question it leaves is withdrawn. A decline or a
-  cancel ends the task failed input-required. A
-  `WithInputRequiredAfterHandOff` hook, where set, answers instead. A new
-  call to the same conversation while the task waits on a question is its
-  answer.
+- Added (tools/a2a): `WithTaskPermissions()`, off by default, has a
+  handed-back task, or a resumed one, carry a permission its agent asks its
+  caller for (a call it escalated, under `WithAskCaller`): its state is
+  input-required with the question, it takes the answer
+  (`agenttool.TaskAnswerer`), says it asks for a permission
+  (`PermissionTask`) and says when it changes (`agenttool.TaskNotifier`).
+  The remote task is read while the question waits, and a question it leaves
+  is withdrawn. A `WithInputRequiredAfterHandOff` hook, where set, answers
+  instead.
+- Changed (tools/a2a), behaviour: a remote task that ends its turn
+  input-required on a question of its own is no longer a failed call: the
+  result is the question (the agent's text, each line marked `  | `), the
+  task is left waiting, whatever the callee's relation, and the caller's
+  next call of the conversation is the reply, on that task. Inside the call
+  and after a hand-off alike. A `WithInputRequired` hook opts out: the hook
+  answers as before. Only the caller whose transcript holds the call that
+  met the question replies to it. A wait ends when it expires
+  (`WithWaitingExpiry`, 30 minutes), when the tool is closed (it is now an
+  `io.Closer`), or when `ForgetConversationScope` drops its scope; the
+  caller's next message then says so and starts a new task.
+- Removed (tools/a2a): `WithInputRequiredAfterHandOff`.
+- Changed (front/a2amcp): the agent's question is the MCP call's, or
+  task's, result, and the client's next call replies on the same A2A task;
+  it is no longer put to the client as an elicitation. With
+  `WithAskCaller`, a permission asked after the hand-off is the MCP task's
+  question. A session that ends has its waiting tasks cancelled. Removed:
+  `Options.AskWithin` and `DefaultAskWithin`.
+- Added (experimental): `AnswerDropper`, a task that says which answers it
+  took and could not deliver, told to `OnWatchError`; a `tools/a2a` task is
+  one.
 - Added (experimental): `PermissionTask`, which a task implements to say
   a question asks for a permission: the elicitor is then asked with the
   `AskedCall` on its context. A `tools/a2a` task does for a call its
