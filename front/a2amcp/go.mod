@@ -3,9 +3,9 @@ module github.com/ChristopherDavenport/agentturn/front/a2amcp
 go 1.26.0
 
 require (
-	github.com/ChristopherDavenport/agenttool v0.0.42
-	github.com/ChristopherDavenport/agenttool/mcpclient v0.0.42
-	github.com/ChristopherDavenport/agenttool/mcpserver v0.0.42
+	github.com/ChristopherDavenport/agenttool v0.0.43
+	github.com/ChristopherDavenport/agenttool/mcpclient v0.0.43
+	github.com/ChristopherDavenport/agenttool/mcpserver v0.0.43
 	github.com/ChristopherDavenport/agentturn v0.0.58
 	github.com/ChristopherDavenport/agentturn/front/a2a v0.0.58
 	github.com/ChristopherDavenport/agentturn/tools/a2a v0.0.58

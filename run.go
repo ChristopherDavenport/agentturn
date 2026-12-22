@@ -1157,6 +1157,12 @@ type notedKey struct{}
 // parent's, so the note goes to the run whose tool asked: the
 // innermost run takes it, and the runs around it do not.
 func (r *runner) noteElicitor(elicit agenttool.Elicitor) agenttool.Elicitor {
+	return answerNoting(elicit, func(note openresponses.Item, callID string) { r.sayUnder(note, callID) })
+}
+
+// answerNoting is [runner.noteElicitor] with say told of each note and the call
+// it was said under, for a question asked with no run to hold it.
+func answerNoting(elicit agenttool.Elicitor, say func(note openresponses.Item, callID string)) agenttool.Elicitor {
 	return func(ctx context.Context, q agenttool.Elicitation) (agenttool.Answer, error) {
 		mine := ctx.Value(notedKey{}) == nil
 		if mine {
@@ -1181,7 +1187,7 @@ func (r *runner) noteElicitor(elicit agenttool.Elicitor) agenttool.Elicitor {
 			// The answerer's words, in their voice: a person's as a
 			// user message, a rule's or another model's as the
 			// harness's.
-			r.sayUnder(answerNoteItem(ans.Note, ans.By), call.ID)
+			say(answerNoteItem(ans.Note, ans.By), call.ID)
 		}
 		return ans, err
 	}
@@ -1775,7 +1781,7 @@ func (r *runner) appendOne(item openresponses.Item, mode InputMode, trigger, end
 	if err := r.emit(&ItemEnd{RunID: r.runID, Turn: r.turn, Item: item, Hidden: hidden, Copied: copied, Trigger: endTrigger, Provenance: prov.clone()}); err != nil {
 		return err
 	}
-	return nil
+	return r.sayAfterLate(item)
 }
 
 // request builds the request for this turn from config and the
@@ -3202,10 +3208,8 @@ func (r *runner) toolContext(ctx context.Context, tools agenttool.Set) context.C
 	// context: a tool does not answer for the policy that holds its
 	// calls. nil when the run asks nobody.
 	var runAsk agenttool.Elicitor
-	if r.cfg.ToolElicitor != nil {
-		runAsk = r.noteElicitor(r.cfg.ToolElicitor)
-	} else if inherited, ok := agenttool.ElicitorFrom(ctx); ok {
-		runAsk = r.noteElicitor(inherited)
+	if elicit := toolElicitor(r.cfg, ctx); elicit != nil {
+		runAsk = r.noteElicitor(elicit)
 	}
 	if runAsk != nil {
 		ctx = agenttool.ContextWithElicitor(ctx, runAsk)
@@ -3885,7 +3889,7 @@ func (r *runner) finish(p *callState) error {
 				// bound to the call.
 				rc = agenttool.ContextWithRecorder(rc, stampConsentFor(r.cfg.ToolRecorder, p.call.CallID, p.consent))
 			}
-			r.tasks.returned(rc, r.runID, p)
+			r.tasks.returned(rc, r.runID, p, r.cfg, r.ctx)
 			// A call that was cut has no output in the transcript to
 			// mark and is still pending, so it is not marked: its task
 			// goes on, as it always did, and its end is delivered.

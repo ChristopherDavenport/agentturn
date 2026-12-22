@@ -141,6 +141,19 @@ type agentTasks struct {
 	// ([lateResultOf]). It never holds the output's content: what the
 	// model is sent is built from the item as the request holds it.
 	kept map[string]lateKept
+	// retryFirst and retryMost bound the waits between tries of a task's
+	// question, zero for the defaults. Tests set them.
+	retryFirst, retryMost time.Duration
+	// rearmAfter is how long a stopped asking waits to be tried again,
+	// zero for the default. Tests set it.
+	rearmAfter time.Duration
+	// retries counts the calls of [Agent.RetryTaskQuestions], and retry
+	// is closed at the next.
+	retries int
+	retry   chan struct{}
+	// notes are what a late output still to be appended is followed by,
+	// by call id.
+	notes map[string]lateNotes
 }
 
 // lateKept is what the agent remembers of a task's end that the late
@@ -181,7 +194,16 @@ type liveTask struct {
 	// goes on as the task's. It is ended with the task; nil for any
 	// other (agenttool RFC 0002, Part II).
 	inbox *producer
-	// mu guards why and quiet.
+	// elicit and poll are set when the task's questions are to be
+	// answered ([Config.AskTaskQuestions]), and stopAsking, set by watch,
+	// ends the asking and withdraws an open question.
+	elicit     agenttool.Elicitor
+	poll       time.Duration
+	stopAsking context.CancelFunc
+	// asked is closed once the asking has returned, nil when none began.
+	asked chan struct{}
+	// mu guards why, quiet and notes, what the model is told with the
+	// late result of the answers given.
 	mu sync.Mutex
 	// why is the reason the agent cancelled the task with, empty when it
 	// did not.
@@ -190,6 +212,7 @@ type liveTask struct {
 	// task an abort cancelled, whose end starting a run would undo the
 	// abort, and a task a resume found lost.
 	quiet bool
+	notes []openresponses.Item
 }
 
 func (lt *liveTask) cancel(why string, quiet bool) {
@@ -199,7 +222,14 @@ func (lt *liveTask) cancel(why string, quiet bool) {
 	}
 	lt.quiet = lt.quiet || quiet
 	lt.mu.Unlock()
+	lt.endAsking()
 	_ = lt.task.Cancel(agenttool.ContextWithCancelReason(context.Background(), why))
+}
+
+func (lt *liveTask) endAsking() {
+	if lt.stopAsking != nil {
+		lt.stopAsking()
+	}
 }
 
 // taskState returns the agent's tasks, made on first use.
@@ -244,8 +274,9 @@ func withoutBatchValues(ctx context.Context, a *Agent) context.Context {
 
 // returned takes the task the call p of the run runID handed back.
 // runCtx is the run's [RunContext], whose values the records are
-// written with.
-func (ts *agentTasks) returned(runCtx context.Context, runID string, p *callState) {
+// written with. cfg is the run's and ctx its context, whose elicitor
+// answers the task's questions.
+func (ts *agentTasks) returned(runCtx context.Context, runID string, p *callState, cfg Config, ctx context.Context) {
 	call := agenttool.Call{ID: p.call.CallID, Args: p.args, IdempotencyKey: p.key}
 	// The recorder on runCtx stamps the call's consent on the started
 	// record, so a foreign task's carries it as a local one's does
@@ -281,6 +312,7 @@ func (ts *agentTasks) returned(runCtx context.Context, runID string, p *callStat
 			lt.inbox = inbox
 		}
 	}
+	questionsOf(lt, cfg, ctx)
 	ts.watch(lt)
 }
 
@@ -321,12 +353,27 @@ func (ts *agentTasks) watch(lt *liveTask) {
 		}
 		return
 	}
+	var askCtx context.Context
+	if _, ok := lt.task.(agenttool.TaskAnswerer); ok && lt.elicit != nil {
+		// The call has returned: the question is asked under its record
+		// context, which nothing cancels but stopAsking.
+		askCtx, lt.stopAsking = context.WithCancel(withoutBatchValues(lt.rec, ts.a))
+	}
 	ts.live[lt.task.ID()] = lt
 	ts.watchers.Add(1)
 	if ts.moving == 0 {
 		ts.rest = make(chan struct{})
 	}
 	ts.moving++
+	if askCtx != nil {
+		ts.watchers.Add(1)
+		lt.asked = make(chan struct{})
+		go func() {
+			defer ts.watchers.Done()
+			defer close(lt.asked)
+			ts.ask(askCtx, lt)
+		}()
+	}
 	ts.mu.Unlock()
 	go func() {
 		defer ts.watchers.Done()
@@ -335,12 +382,15 @@ func (ts *agentTasks) watch(lt *liveTask) {
 		case <-lt.task.Done():
 		case <-ts.closed.Done():
 			if lt.foreign {
+				lt.endAsking()
 				ts.forget(lt)
 				return
 			}
 			lt.cancel(CancelReasonSessionClosed, true)
 			<-lt.task.Done()
 		}
+		// Before the end is delivered, which may wait on a run.
+		lt.endAsking()
 		ts.end(lt)
 	}()
 }
@@ -402,6 +452,7 @@ func (ts *agentTasks) end(lt *liveTask) {
 	// The item delivered is the true result, marked late; the frame the
 	// model reads is an offer made when a request carries it.
 	late.Item = lateItem(late)
+	ts.keepTaskNotes(lt)
 	ctx := ContextWithTrigger(ts.a.hostContext(), trig)
 	if quiet {
 		// Queued for the next run, starting none.
@@ -412,6 +463,9 @@ func (ts *agentTasks) end(lt *liveTask) {
 			err = redeliver(ctx, ts.a, late.Item)
 		} else {
 			err = ts.a.Redeliver(ctx, late.Item)
+		}
+		if err != nil {
+			ts.takeNotes(late.CallID, late.State.ID)
 		}
 		ts.report(late, nil, err)
 		return
@@ -425,6 +479,10 @@ func (ts *agentTasks) end(lt *liveTask) {
 				continue
 			case <-ts.closed.Done():
 			}
+		}
+		if d == nil {
+			// Never delivered: its notes go with it.
+			ts.takeNotes(late.CallID, late.State.ID)
 		}
 		ts.report(late, d, err)
 		if d != nil {
@@ -802,6 +860,8 @@ func (a *Agent) CloseTasks(ctx context.Context) ([]KeptTask, error) {
 	ts := a.taskState()
 	ts.mu.Lock()
 	ts.isClosed = true
+	// No late output will be appended for a note still held.
+	ts.notes = nil
 	var kept []KeptTask
 	for id, lt := range ts.live {
 		if lt.foreign {
@@ -878,8 +938,9 @@ func (a *Agent) resumeTask(ctx context.Context, callID, name string, tool agentt
 		return ErrTasksClosed
 	}
 	a.mu.Lock()
-	recorder, events := a.cfg.ToolRecorder, a.cfg.Events
+	cfg := a.cfg
 	a.mu.Unlock()
+	recorder, events := cfg.ToolRecorder, cfg.Events
 	// The record's consent, and none it does not carry, nor any with no
 	// recorder to write it again: the resumed task's events start runs
 	// as they did before, and its started record, written again, keeps
@@ -899,6 +960,7 @@ func (a *Agent) resumeTask(ctx context.Context, callID, name string, tool agentt
 	}
 	rec := context.WithoutCancel(ctx)
 	lt := &liveTask{callID: callID, tool: name, trust: flowTrust(tool), foreign: true, rec: rec}
+	questionsOf(lt, cfg, ctx)
 	if events {
 		// The resumed work emits into an inbox bound to the call and
 		// the task, as the work did before the restart.
