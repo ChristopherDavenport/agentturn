@@ -5,7 +5,7 @@ go 1.25.0
 require (
 	github.com/ChristopherDavenport/agentsession v0.0.48
 	github.com/ChristopherDavenport/agenttool v0.0.43
-	github.com/ChristopherDavenport/agentturn v0.0.58
+	github.com/ChristopherDavenport/agentturn v0.0.59
 	github.com/ChristopherDavenport/openresponses v0.0.27
 )
 

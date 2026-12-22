@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.59 - 2026-12-21
 
 - Added (experimental): `Config.AskTaskQuestions` puts the questions a
   held task asks after its call returned
