@@ -320,8 +320,9 @@ func WithInputRequiredAfterHandOff() Option { return func(r *remote) { r.askAfte
 // of the remote agent's own, a call of the tool to the same conversation
 // ([WithContextID], or a label of [WithConversations]) is its answer: its
 // input is sent on the task, and the call returns saying so. A call the
-// remote escalated is not answered so. Off by default: the task then ends
-// failed, saying what it waits on.
+// remote agent escalated is a permission, which the task says it is
+// (agentturn.PermissionTask), and no call answers it.
+// Off by default: the task then ends failed, saying what it waits on.
 func WithTaskQuestions() Option { return func(r *remote) { r.taskQuestions = true } }
 
 // WithAskCaller answers a task that waits only on calls the remote
@@ -584,7 +585,7 @@ func (r *remote) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 
 	// A message to a conversation whose task waits on a question is the
 	// answer to it ([WithTaskQuestions]).
-	if res, ok := r.answerWaiting(contextID, input); ok {
+	if res, ok := r.answerWaiting(ctx, contextID, input); ok {
 		return res, nil
 	}
 

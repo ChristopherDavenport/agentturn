@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/ChristopherDavenport/agenttool"
+	"github.com/ChristopherDavenport/agentturn"
 	fronta2a "github.com/ChristopherDavenport/agentturn/front/a2a"
+	"github.com/ChristopherDavenport/openresponses"
 	"github.com/a2aproject/a2a-go/a2a"
 	"github.com/a2aproject/a2a-go/a2aclient"
 	"github.com/a2aproject/a2a-go/a2asrv"
@@ -123,8 +125,8 @@ func TestAHandedBackTaskCarriesItsQuestion(t *testing.T) {
 			if q.Message != "which colour?" || len(q.Schema) == 0 {
 				t.Errorf("question = %+v", q)
 			}
-			if err := task.(agenttool.TaskAnswerer).Answer(context.Background(), "no such key", tc.answer); err != nil {
-				t.Fatal(err)
+			if err := task.(agenttool.TaskAnswerer).Answer(context.Background(), "no such key", tc.answer); err == nil {
+				t.Error("an answer to no question was taken")
 			}
 			if err := task.(agenttool.TaskAnswerer).Answer(context.Background(), key, tc.answer); err != nil {
 				t.Fatal(err)
@@ -284,6 +286,107 @@ func TestAnAnswerTakenAsTheAskEndsIsUsed(t *testing.T) {
 	task.mu.Unlock()
 	if err := <-got; err != nil || answer.Action != agenttool.ActionAccept {
 		t.Errorf("ask = %+v, %v; want the answer", answer, err)
+	}
+}
+
+// TestAnAnswerAsTheRemoteTaskMovesOnIsRefused: the remote task left the
+// question before its answer was sent, and Answer says so.
+func TestAnAnswerAsTheRemoteTaskMovesOnIsRefused(t *testing.T) {
+	release := make(chan struct{})
+	close(release)
+	client, card := serve(t, askingLater{release: release}, nil)
+	// No poll sees the move before the answer.
+	task := handed(t, New(client, card, WithTaskQuestions(), WithPollInterval(time.Hour)))
+	key, _ := question(t, task)
+	if _, err := client.CancelTask(context.Background(), &a2a.TaskIDParams{ID: a2a.TaskID(task.ID())}); err != nil {
+		t.Fatal(err)
+	}
+	err := task.(agenttool.TaskAnswerer).Answer(context.Background(), key, agenttool.Answer{Action: agenttool.ActionAccept, Content: json.RawMessage(`{"answer":"blue"}`)})
+	if !errors.Is(err, errQuestionGone) {
+		t.Errorf("answer err = %v, want the question gone", err)
+	}
+	if st := ended(t, task); st.Status != agenttool.TaskFailed {
+		t.Errorf("task = %+v", st)
+	}
+}
+
+// escalatingLater holds its task open and then escalates a call to its
+// caller, and answers with the approval it is sent.
+type escalatingLater struct{ askingLater }
+
+func (r escalatingLater) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q eventqueue.Queue) error {
+	if reqCtx.StoredTask != nil {
+		var got []byte
+		for _, p := range reqCtx.Message.Parts {
+			if d, ok := p.(a2a.DataPart); ok {
+				got, _ = json.Marshal(d.Data)
+			}
+		}
+		ev := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateCompleted, a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: string(got)}))
+		ev.Final = true
+		return q.Write(ctx, ev)
+	}
+	if err := q.Write(ctx, a2a.NewSubmittedTask(reqCtx, reqCtx.Message)); err != nil {
+		return err
+	}
+	held := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: "held"})
+	held.SetMeta(fronta2a.MetaHeld, map[string]any{"tasks": float64(1)})
+	if err := q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, held)); err != nil {
+		return err
+	}
+	select {
+	case <-r.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: "may I?"})
+	msg.SetMeta(fronta2a.MetaEscalatedCalls, []any{map[string]any{"call_id": "r1", "name": "refund", "arguments": `{"sum":5}`, "reason": "a person approves refunds"}})
+	ev := a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateInputRequired, msg)
+	ev.Final = true
+	return q.Write(ctx, ev)
+}
+
+func TestAnEscalatedPermissionOfAHandedBackTaskIsAskedAsOne(t *testing.T) {
+	for _, tc := range []struct {
+		action agenttool.Action
+		want   string
+	}{
+		{agenttool.ActionAccept, `"approve":true`},
+		{agenttool.ActionDecline, `"approve":false`},
+	} {
+		t.Run(string(tc.action), func(t *testing.T) {
+			release := make(chan struct{})
+			client, card := serve(t, escalatingLater{askingLater{release: release}}, nil)
+			tool := New(client, card, WithName("worker"), WithTaskQuestions(), WithAskCaller(), WithPollInterval(MinPollInterval))
+			asked := make(chan agentturn.AskedCall, 1)
+			a := agentturn.New(agentturn.Config{Model: relays{tool: "worker"}, Tools: []agenttool.Tool{tool}, Tasks: true, AskTaskQuestions: true,
+				ToolElicitor: func(ctx context.Context, _ agenttool.Elicitation) (agenttool.Answer, error) {
+					call, _ := agentturn.AskedCallFrom(ctx)
+					asked <- call
+					return agenttool.Answer{Action: tc.action}, nil
+				}})
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			defer func() { _, _ = a.CloseTasks(ctx) }()
+			end, err := a.Prompt(ctx, openresponses.UserText("go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			callID, _ := outputOf(end.Items)
+			task := a.Tasks()[callID]
+			close(release)
+			if err := a.WaitForTasks(ctx); err != nil {
+				t.Fatal(err)
+			}
+			call := <-asked
+			if call.CallID != "r1" || call.Name != "refund" || call.Callee == "" || call.Decision == nil || call.Decision.Action != agentturn.Defer || call.Decision.Reason != "a person approves refunds" {
+				t.Errorf("asked = %+v", call)
+			}
+			st, _ := task.State(ctx)
+			if st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.Contains(st.Result.Output.Text, tc.want) {
+				t.Errorf("task = %+v, want %s", st, tc.want)
+			}
+		})
 	}
 }
 

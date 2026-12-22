@@ -31,9 +31,10 @@ versions may break the API.
   `WithInputRequiredAfterHandOff` hook, where set, answers instead. A new
   call to the same conversation while the task waits on a question is its
   answer.
-- Added (experimental): `ErrQuestionPassedOn`, which an elicitor returns
-  for a task's question it passed on to be answered by other means: the
-  agent does not answer it or ask it again.
+- Added (experimental): `PermissionTask`, which a task implements to say
+  a question asks for a permission: the elicitor is then asked with the
+  `AskedCall` on its context. A `tools/a2a` task does for a call its
+  agent escalated to its caller.
 - Dependencies: every module requires agenttool v0.0.43, up from v0.0.40
   (v0.0.42 in `front/a2amcp`, its `mcpclient` and `mcpserver` with it),
   for `agenttool.TaskNotifier`.

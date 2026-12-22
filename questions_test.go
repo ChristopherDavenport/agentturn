@@ -3,7 +3,6 @@ package agentturn
 import (
 	"context"
 	"errors"
-	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -402,24 +401,6 @@ func TestRetryTaskQuestionsEndsABackOff(t *testing.T) {
 	s.replies <- reply{err: errors.New("nobody there")}
 	s.none(t)
 	a.RetryTaskQuestions()
-	s.next(t)
-}
-
-func TestAskTaskQuestionsPassedOn(t *testing.T) {
-	task, s := newQuestionTask(), newScripted()
-	a := askAgent(t, notifyingTask{task}, Config{AskTaskQuestions: true, ToolElicitor: s.elicit})
-	task.askFor("k")
-	s.next(t)
-	s.replies <- reply{err: fmt.Errorf("to the model: %w", ErrQuestionPassedOn)}
-	s.none(t) // no retry after the backoff
-	a.RetryTaskQuestions()
-	s.none(t)
-	if got := task.log(); len(got) != 0 {
-		t.Fatalf("answers = %v for a question passed on", got)
-	}
-	task.drop("k")
-	s.none(t)
-	task.askFor("k")
 	s.next(t)
 }
 

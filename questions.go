@@ -5,7 +5,6 @@ package agentturn
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -54,15 +53,19 @@ type TaskQuestion struct {
 	TaskID, Key string
 }
 
-// ErrQuestionPassedOn is what an elicitor returns for a task's question
-// ([TaskQuestionFrom]) it passed on to whoever answers it by other means,
-// such as the calling model's next message to the task. The agent does
-// not call the task's Answer, does not ask again and counts no failure;
-// the key is left alone while the task lists it, and forgotten, as an
-// answered one is, once it does not.
+// PermissionTask is implemented by a task some of whose questions ask for
+// a permission rather than for information: a call another agent's policy
+// escalated to its caller. Under [Config.AskTaskQuestions] such a
+// question is put to the elicitor with the call on its context
+// ([AskedCallFrom]), and is the host's to decide, never a model's.
 //
 // Experimental: agenttool RFC 0002.
-var ErrQuestionPassedOn = errors.New("agentturn: the question was passed on")
+type PermissionTask interface {
+	agenttool.Task
+	// Permission returns the call the question key asks to allow, and
+	// whether the question is one that does.
+	Permission(key string) (AskedCall, bool)
+}
 
 type taskQuestionKey struct{}
 
@@ -107,6 +110,9 @@ type askedQuestion struct {
 	// note what was said with it, for the model once the task has it.
 	answer *agenttool.Answer
 	note   openresponses.Item
+	// permission is set for a question that asks for one, whose answer
+	// nothing tells the model of.
+	permission bool
 	// at is when to try again, and wait the wait that led to it.
 	at     time.Time
 	wait   time.Duration
@@ -157,7 +163,9 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 	// lost tells the model of an answer the task never took.
 	lost := func(q *askedQuestion, why string) {
 		if q.answer != nil {
-			lt.hold(lostAnswerNote(lt, *q.answer, why))
+			if !q.permission {
+				lt.hold(lostAnswerNote(lt, *q.answer, why))
+			}
 			q.answer, q.note = nil, nil
 		}
 	}
@@ -255,11 +263,17 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 				if q.answer == nil {
 					qctx := context.WithValue(ctx, taskQuestionKey{}, TaskQuestion{CallID: lt.callID, Tool: lt.tool, TaskID: lt.task.ID(), Key: key})
 					said = nil
+					if p, ok := lt.task.(PermissionTask); ok {
+						if call, ok := p.Permission(key); ok {
+							q.permission = true
+							qctx = ContextWithAskedCall(qctx, call)
+						}
+					}
 					ans, err, withdrawn := askOpen(qctx, lt, notifier, changed, key, elicit, st.Questions[key])
 					if withdrawn {
 						// The task no longer asks it. An answer given all
 						// the same reaches nothing.
-						if err == nil && ans.Action != agenttool.ActionCancel {
+						if err == nil && ans.Action != agenttool.ActionCancel && !q.permission {
 							lt.hold(lostAnswerNote(lt, ans, why()))
 						}
 						delete(asked, key)
@@ -270,10 +284,6 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 							q.answer = &ans
 						}
 						return
-					}
-					if errors.Is(err, ErrQuestionPassedOn) {
-						failures, q.done = 0, true
-						continue
 					}
 					if err != nil {
 						// Nobody answered: the question waits.

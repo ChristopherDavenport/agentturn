@@ -289,9 +289,9 @@ type Config struct {
 	// read, or the key is asked again. An answer, an accept, a decline or
 	// a cancel, goes to the task's Answer. An elicitor's error is no
 	// answer: it means nobody is there, and the question waits, so a host
-	// must not turn "nobody there" into a cancel. An elicitor that passed
-	// the question on, to be answered by other means, returns
-	// [ErrQuestionPassedOn]. The question is asked
+	// must not turn "nobody there" into a cancel. A question that asks
+	// for a permission ([PermissionTask]) has the call on the elicitor's
+	// context ([AskedCallFrom]). The question is asked
 	// again after 2 seconds and then twice as long each time to a minute.
 	// After five failures in a row for a task it is asked again only once
 	// the task's status or questions change, once more every ten minutes,
