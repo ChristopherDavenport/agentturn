@@ -8,6 +8,16 @@ import (
 	"github.com/a2aproject/a2a-go/a2a"
 )
 
+// ExtensionURI names what this package adds to A2A, which [AgentCard]
+// declares as an extension the agent does not require: metadata on a
+// task's status messages a client may read and need not.
+const ExtensionURI = "https://github.com/ChristopherDavenport/agentturn/front/a2a"
+
+const extensionDescription = "Metadata on a task's status messages: " +
+	MetaHeld + " (working, held open for background tasks or watched sources), " +
+	MetaPendingCalls + " and " + MetaEscalatedCalls + " (input-required), " +
+	MetaIncomplete + ", " + MetaStopped + " and " + MetaWatchEnded + " (completed)."
+
 // AgentCard derives the A2A agent card from the config: Name and
 // Description describe the agent, and the skills are one default skill
 // from the description plus one skill per tool, resolved through
@@ -41,7 +51,7 @@ func AgentCard(ctx context.Context, cfg agentturn.Config, url, version string) *
 		Version:            version,
 		ProtocolVersion:    string(a2a.Version),
 		PreferredTransport: a2a.TransportProtocolJSONRPC,
-		Capabilities:       a2a.AgentCapabilities{Streaming: true},
+		Capabilities:       a2a.AgentCapabilities{Streaming: true, Extensions: []a2a.AgentExtension{{URI: ExtensionURI, Description: extensionDescription}}},
 		DefaultInputModes:  []string{"text/plain", "application/json"},
 		DefaultOutputModes: []string{"text/plain", "application/json"},
 		Skills:             skills,

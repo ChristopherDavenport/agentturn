@@ -1,9 +1,11 @@
 package agentturn
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -148,6 +150,14 @@ type watch struct {
 	full, took, healthy atomic.Bool
 }
 
+// because keeps reason as why w ends, unless one is kept already; a.mu
+// held.
+func (w *watch) because(reason string) {
+	if w.reason == "" {
+		w.reason = reason
+	}
+}
+
 // sleepCtx waits d or for ctx.
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
@@ -259,6 +269,8 @@ func (a *Agent) Watch(ctx context.Context, s WatchedSource) error {
 	// the events it replays from the older cursor are not handed over
 	// twice.
 	a.mu.Lock()
+	// Watched again: how the earlier watch of the id ended is dropped.
+	delete(h.ended, s.ID)
 	for q := range h.producers {
 		if q != w.p && q.source && q.origin.SourceID == s.ID {
 			for _, id := range q.order {
@@ -316,17 +328,13 @@ func (a *Agent) runWatch(ctx context.Context, w *watch) {
 		}
 		if err == nil {
 			a.mu.Lock()
-			if w.reason == "" {
-				w.reason = sourceEnded
-			}
+			w.because(sourceEnded)
 			a.mu.Unlock()
 			break
 		}
 		if failures++; failures >= w.maxFailures {
 			a.mu.Lock()
-			if w.reason == "" {
-				w.reason = sourceFailed + err.Error()
-			}
+			w.because(sourceFailed + err.Error())
 			a.mu.Unlock()
 			break
 		}
@@ -338,10 +346,8 @@ func (a *Agent) runWatch(ctx context.Context, w *watch) {
 		}
 	}
 	a.mu.Lock()
+	w.because(sourceStopped)
 	reason := w.reason
-	if reason == "" {
-		reason = sourceStopped
-	}
 	a.mu.Unlock()
 	a.endProducer(w.p)
 	w.cancel()
@@ -351,6 +357,7 @@ func (a *Agent) runWatch(ctx context.Context, w *watch) {
 	// a watch of the same id again writes its started record after it.
 	if h := a.inbox; h != nil && h.watches[w.id] == w {
 		delete(h.watches, w.id)
+		h.ended[w.id] = WatchedInfo{ID: w.id, Source: w.source, Consent: w.consent, Reason: reason}
 	}
 	w.ended, w.endErr = true, err
 	report := err != nil && w.waiters == 0
@@ -497,7 +504,8 @@ func (a *Agent) position(p *producer, cursor string) {
 	a.saveCursors()
 }
 
-// WatchedInfo is a watched source as [Agent.Watched] lists it.
+// WatchedInfo is a watched source as [Agent.Watched] and
+// [Agent.EndedWatches] list it.
 //
 // Experimental: agenttool RFC 0002.
 type WatchedInfo struct {
@@ -508,6 +516,10 @@ type WatchedInfo struct {
 	// Consent is the consent the started record carries: none when the
 	// agent has no [Config.ToolRecorder].
 	Consent string
+	// Reason is why an ended watch ended, as its ended record says:
+	// "stopped", "session closed", "ended", "failed: <error>" or what
+	// [Agent.EndWatches] was given. It is empty for an open watch.
+	Reason string
 }
 
 // Watched returns the agent's open watches, sorted by ID: those taken
@@ -524,8 +536,46 @@ func (a *Agent) Watched() []WatchedInfo {
 	for _, w := range a.inbox.watches {
 		out = append(out, WatchedInfo{ID: w.id, Source: w.source, Consent: w.consent})
 	}
-	slices.SortFunc(out, func(x, y WatchedInfo) int { return strings.Compare(x.ID, y.ID) })
+	slices.SortFunc(out, byWatchID)
 	return out
+}
+
+func byWatchID(x, y WatchedInfo) int { return strings.Compare(x.ID, y.ID) }
+
+// EndedWatches returns the watches that have ended, sorted by ID, each
+// with its Reason: the latest end of each source ID, dropped when the ID
+// is watched again. The agent keeps one entry for each source ID it has
+// watched for as long as it lives. A watch is listed once it has left
+// [Agent.Watched].
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) EndedWatches() []WatchedInfo {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.inbox == nil {
+		return nil
+	}
+	return slices.SortedFunc(maps.Values(a.inbox.ended), byWatchID)
+}
+
+// EndWatches ends every open watch, its ended record giving reason,
+// "stopped" when empty, and returns at once without waiting for them, so
+// a subscriber may call it from an event. [Agent.WaitForWatches] returns
+// once they have ended. It does not close the agent's events: a later
+// [Agent.Watch] is allowed, and the events already queued stay queued. A
+// watch whose ended record fails to write goes to [Config.OnWatchError].
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) EndWatches(reason string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.inbox == nil {
+		return
+	}
+	for _, w := range a.inbox.watches {
+		w.because(cmp.Or(reason, sourceStopped))
+		w.cancel()
+	}
 }
 
 // Unwatch stops watching the source id, writing its ended record with
@@ -543,9 +593,7 @@ func (a *Agent) Unwatch(ctx context.Context, id string) error {
 		a.mu.Unlock()
 		return fmt.Errorf("agentturn: source %q is not watched", id)
 	}
-	if w.reason == "" {
-		w.reason = sourceStopped
-	}
+	w.because(sourceStopped)
 	w.waiters++
 	a.mu.Unlock()
 	w.cancel()
@@ -569,9 +617,7 @@ func (a *Agent) CloseEvents(ctx context.Context) error {
 	}
 	var ws []*watch
 	for _, w := range h.watches {
-		if w.reason == "" {
-			w.reason = sourceClosed
-		}
+		w.because(sourceClosed)
 		w.waiters++
 		ws = append(ws, w)
 	}

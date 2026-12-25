@@ -15,6 +15,7 @@ import (
 
 	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/agentturn"
+	fronta2a "github.com/ChristopherDavenport/agentturn/front/a2a"
 	"github.com/a2aproject/a2a-go/a2a"
 )
 
@@ -69,12 +70,15 @@ import (
 // extensions and metadata, nor the status's timestamp.
 const ReportEvent = "agent.report"
 
-// noteHeld applies a held status's message ID: the status is a new one,
-// the end of a report, when its ID is not the last one seen.
+// noteHeld applies a held status's message: what it says the task waits
+// on, and its ID. The status is a new one, the end of a report, when its
+// ID is not the last one seen.
 func (o *outcome) noteHeld(msg *a2a.Message) {
 	id := ""
+	o.heldOn = nil
 	if msg != nil {
 		id = msg.ID
+		o.heldOn, _ = msg.Metadata[fronta2a.MetaHeld].(map[string]any)
 	}
 	o.heldNew = id == "" || id != o.heldID
 	o.heldID = id

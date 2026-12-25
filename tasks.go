@@ -841,6 +841,71 @@ func (a *Agent) WaitForTasks(ctx context.Context) error {
 	}
 }
 
+// WaitForWatches blocks until the agent is at rest and nothing it
+// watches can wake it, or ctx is done: for a host that keeps a request
+// open while the agent watches. It returns when the tasks are at rest as
+// [Agent.WaitForTasks] says, no run is in flight, no watch is open whose
+// events may start a run ([WatchedSource.Consent]), and no queued event
+// is about to start one. A watch without consent does not count, its
+// events waiting for a run something else starts, and neither does an
+// event the agent starts no run for by itself: while a call is pending,
+// after a terminating result, once a run it started was aborted, or
+// before the host's first run ([WithHostFirstRun]). A
+// watch with consent counts for as long as it is open, then too. A host
+// ends the watches with [Agent.EndWatches].
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) WaitForWatches(ctx context.Context) error {
+	ts := a.taskState()
+	for {
+		if err := a.WaitForTasks(ctx); err != nil {
+			return err
+		}
+		// The tasks and the agent have a lock each, so the tasks are read
+		// between two looks at the agent: idle at both with no run begun
+		// between them, no call has handed back a task meanwhile.
+		a.mu.Lock()
+		run, running := a.runID, a.running
+		a.mu.Unlock()
+		ts.mu.Lock()
+		moving := ts.moving
+		ts.mu.Unlock()
+		a.mu.Lock()
+		still := !running && !a.running && a.runID == run && moving == 0
+		var open <-chan struct{}
+		kicking := false
+		if h := a.inbox; h != nil {
+			for _, w := range h.watches {
+				if w.consent != "" {
+					open = w.done
+					break
+				}
+			}
+			// A kick in flight with an event to start a run for: it starts
+			// the run, or finds it may not, and clears the flag either way.
+			// Before the host's first run it may not.
+			kicking = !a.hostFirst && h.kicking.Load() && h.kickable(a)
+		}
+		a.mu.Unlock()
+		var retry <-chan time.Time
+		switch {
+		case !still:
+			continue
+		case open != nil:
+		case kicking:
+			retry = time.After(heldRetry)
+		default:
+			return nil
+		}
+		select {
+		case <-open:
+		case <-retry:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // CloseTasks ends the agent's tasks, for a host closing its session
 // (agenttool RFC 0002, The harness's part, step 6). A task the agent
 // started itself ends with the process, so it is cancelled with the

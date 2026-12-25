@@ -178,6 +178,17 @@ func (rt *running) untaken() []steer {
 	return left
 }
 
+// waiting reports whether a steer delivered into rt's task is still to
+// be taken; false for no task.
+func (rt *running) waiting() bool {
+	if rt == nil {
+		return false
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return len(rt.untaken()) > 0
+}
+
 // untrack forgets task's running agent.
 func (e *Executor) untrack(task a2a.TaskID) {
 	e.mu.Lock()

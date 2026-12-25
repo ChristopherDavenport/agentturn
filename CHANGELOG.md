@@ -5,6 +5,37 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (experimental): `Agent.WaitForWatches` waits as `WaitForTasks`
+  does and also until no watch with consent is open and no queued event is
+  about to start a run. `Agent.EndWatches` ends every watch with a reason
+  and returns at once, and `Agent.EndedWatches` lists how each ended, in
+  the new `WatchedInfo.Reason`.
+- Added (experimental): `WithHostFirstRun` keeps an agent's first run its
+  host's: no event starts a run until a prompt, a resume or a delivery
+  has, and the events handed over before are read by that run.
+- Added (experimental): `front/a2a`'s `WithHoldForWatches` keeps a task
+  working while its agent watches, so what the agent answers to an event
+  reaches the caller as an update of the task. The held status's
+  `agentturn.held` counts what is watched under `watches`. When watches
+  ended, the completed status's text is a line saying which and why, not
+  the answer, which is in the artifacts, and `agentturn.watch_ended`
+  (`MetaWatchEnded`) is `true` on it. Off by default.
+- Fixed: `front/a2a` starts no run for an event before a task's own run
+  (`WithHostFirstRun`), so one handed over by a source `RecorderFor`
+  watched neither runs unrelayed and unstored nor fails the task. The run
+  that settles a canceled task's calls ends what was watched on its agent.
+- Fixed: `front/a2a` no longer leaves a task held with a steer that
+  landed past a run's last drain still to be taken.
+- Added (experimental): `front/a2a`'s agent card declares the metadata
+  the package adds to A2A as an extension, `ExtensionURI`, not required.
+- Added (experimental): `tools/a2a` says a held agent is watching where
+  it hands its task back, and ends the completed task's result with the
+  server's line on what the agent no longer watches.
+- Fixed: an event left queued by a run that ended just as an earlier
+  attempt to start one was giving up could be left with no run to take it.
+
 ## v0.0.60 - 2026-12-22
 
 - Fixed: the call, task, source and event IDs and names that agentturn

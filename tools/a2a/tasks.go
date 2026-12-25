@@ -406,13 +406,25 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 	var t *remoteTask
 	handed := make(chan agenttool.Result, 1)
 	c.hand = func(out *outcome) {
-		t = newRemoteTask(out.taskID, cut, "waiting on work the agent started in the background")
+		status := "waiting on work the agent started in the background"
+		does := "waits on work it started in the background. Its answer will follow as this call's late result"
+		tasks, _ := out.heldOn["tasks"].(float64)
+		if watches, _ := out.heldOn["watches"].(float64); watches > 0 {
+			const events = "is watching for events; what it answers to one arrives as it comes"
+			if tasks > 0 {
+				status += " and watching for events"
+				does = "waits on work it started in the background and " + events
+			} else {
+				status, does = "watching for events", events
+			}
+		}
+		t = newRemoteTask(out.taskID, cut, status)
 		c.task = t
 		text := out.artifactText()
 		if text != "" {
 			text += "\n\n"
 		}
-		text += fmt.Sprintf("[agent %s is still working: its task %q waits on work it started in the background. Its answer will follow as this call's late result; cancelling this call's task stops it.]", strconv.Quote(r.agentName()), out.taskID)
+		text += fmt.Sprintf("[agent %s is still working: its task %q %s; cancelling this call's task stops it.]", strconv.Quote(r.agentName()), out.taskID, does)
 		handed <- agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: text}, Details: out.info(), Task: t}
 	}
 	type ended struct {

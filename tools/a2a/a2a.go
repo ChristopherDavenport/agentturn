@@ -1210,8 +1210,11 @@ type outcome struct {
 	// says the event just absorbed was a held status with another one: a
 	// new report's end (report.go). reportedLen is how much of each
 	// artifact's text a report took.
-	heldID      string
-	heldNew     bool
+	heldID  string
+	heldNew bool
+	// heldOn is the last held status's [fronta2a.MetaHeld] object, what
+	// it says the task waits on.
+	heldOn      map[string]any
 	reportedLen map[a2a.ArtifactID]int
 	// reportedParts is how many parts of each artifact that are not text
 	// a report carried, and gained what the last report took, as the
@@ -1368,18 +1371,11 @@ func (o *outcome) progress() string {
 }
 
 // text returns the agent's answer: the final message, else the status
-// message, else the artifacts, a blank line between one and the next
-// (see artifactText).
+// message, unless its text is a note (noted), else the artifacts, a blank
+// line between one and the next (see artifactText).
 func (o *outcome) text() string {
-	if o.message != nil {
-		if s := partsText(o.message.Parts); s != "" {
-			return s
-		}
-	}
-	if o.status != nil {
-		if s := partsText(o.status.Parts); s != "" {
-			return s
-		}
+	if s := o.finalText(); s != "" {
+		return s
 	}
 	return o.artifactText()
 }
@@ -1438,6 +1434,16 @@ func (o *outcome) stopped() (cause, text string, partial, ok bool) {
 	return cause, text, partial, cause != ""
 }
 
+// noted reports whether the status's text is a note beside the answer and
+// not the answer, front/a2a's MetaWatchEnded.
+func (o *outcome) noted() bool {
+	if o.status == nil {
+		return false
+	}
+	noted, _ := o.status.Metadata[fronta2a.MetaWatchEnded].(bool)
+	return noted
+}
+
 // NoAnswerError is returned when the remote agent's task completed with
 // no answer because its run stopped, at its turn limit for one
 // ([fronta2a.MetaStopped]): the call fails where an empty answer, or
@@ -1493,15 +1499,16 @@ func (o *outcome) task() *a2a.Task {
 	return &a2a.Task{ID: o.taskID, ContextID: o.contextID, Status: a2a.TaskStatus{State: o.state, Message: status}, Artifacts: o.artifacts}
 }
 
-// finalText is the text of the final message or the status message, not
-// the artifacts' (text falls back to them).
+// finalText is the text of the final message or of the status message
+// when it is answer and no note (noted), not the artifacts' (text falls
+// back to them).
 func (o *outcome) finalText() string {
 	if o.message != nil {
 		if s := partsText(o.message.Parts); s != "" {
 			return s
 		}
 	}
-	if o.status != nil {
+	if o.status != nil && !o.noted() {
 		return partsText(o.status.Parts)
 	}
 	return ""
@@ -1566,6 +1573,13 @@ func (o *outcome) result() (agenttool.Result, error) {
 				partial = answerAfter(early, partial)
 			}
 			return res, &NoAnswerError{Cause: cause, Partial: partial}
+		}
+		if o.noted() {
+			// After the test for no answer, which the note is not.
+			if text != "" {
+				text += "\n\n"
+			}
+			text += partsText(o.status.Parts)
 		}
 		res.Output = output(text, files)
 		return res, nil
