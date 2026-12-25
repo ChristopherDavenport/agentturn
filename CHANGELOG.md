@@ -15,6 +15,29 @@ versions may break the API.
   `Steer`'s errors read as sentences. "canceled" is now "cancelled"
   (`ErrAgentCanceled`'s text). Causes are still found with `errors.Is` and
   `errors.As`.
+- Added (experimental): `tools/a2a` reports the answers of an A2A agent
+  that sends no `agentturn.held` status, for a task followed in the
+  background: after 10 seconds with nothing added to its artifacts, or a
+  minute of additions. The final result of a call that has not handed its
+  task back stays the whole answer.
+- Changed (`tools/a2a`): a stream that ends before the task it named no
+  longer fails the call and cancels the task. The task is read with
+  `tasks/get`, at once and then at the poll interval. Where the harness
+  takes tasks and the task still runs, the call hands it back. Failed
+  reads are tried again, less often as they go on failing, for a minute
+  under a call that waits and an hour for a task followed in the
+  background (handed back, or a local task's work), except for an unknown
+  task. A read not answered in 30 seconds has failed.
+- Changed (`tools/a2a`): a task followed in the background that can no
+  longer be read ends lost (`agenttool.ErrTaskLost`) and is not
+  cancelled, also while it waits on a permission. `ResumeTask` no longer
+  detaches the handle at the first failed read.
+- Fixed (`tools/a2a`): an answer to a question, refused because the
+  server's run that asked has not ended, is sent again for up to 5 seconds
+  instead of failing the call and cancelling the task (#349).
+
+## v0.0.61 - 2026-12-25
+
 - Added (experimental): `Agent.WaitForWatches` waits as `WaitForTasks`
   does and also until no watch with consent is open and no queued event is
   about to start a run. `Agent.EndWatches` ends every watch with a reason
@@ -43,26 +66,6 @@ versions may break the API.
   server's line on what the agent no longer watches.
 - Fixed: an event left queued by a run that ended just as an earlier
   attempt to start one was giving up could be left with no run to take it.
-- Added (experimental): `tools/a2a` reports the answers of an A2A agent
-  that sends no `agentturn.held` status, for a task followed in the
-  background: after 10 seconds with nothing added to its artifacts, or a
-  minute of additions. The final result of a call that has not handed its
-  task back stays the whole answer.
-- Changed (`tools/a2a`): a stream that ends before the task it named no
-  longer fails the call and cancels the task. The task is read with
-  `tasks/get`, at once and then at the poll interval. Where the harness
-  takes tasks and the task still runs, the call hands it back. Failed
-  reads are tried again, less often as they go on failing, for a minute
-  under a call that waits and an hour for a task followed in the
-  background (handed back, or a local task's work), except for an unknown
-  task. A read not answered in 30 seconds has failed.
-- Changed (`tools/a2a`): a task followed in the background that can no
-  longer be read ends lost (`agenttool.ErrTaskLost`) and is not
-  cancelled, also while it waits on a permission. `ResumeTask` no longer
-  detaches the handle at the first failed read.
-- Fixed (`tools/a2a`): an answer to a question, refused because the
-  server's run that asked has not ended, is sent again for up to 5 seconds
-  instead of failing the call and cancelling the task (#349).
 
 ## v0.0.60 - 2026-12-22
 
