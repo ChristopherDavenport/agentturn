@@ -358,7 +358,11 @@ produces them. An agent stands in four places inside another system:
   closed. To start something new meanwhile, name another conversation
   (`WithConversations`); a tool without labels has one, so its caller
   replies before it asks anything else. `WithInputRequired` answers the
-  question inside the call instead.
+  question inside the call instead. A stream that drops does not end the
+  task: it is read with `tasks/get` until it ends, and where the harness
+  takes tasks the call hands it back. A task followed
+  in the background reports the agent's further answers as `agent.report`
+  events, whether or not the agent is a `front/a2a` one.
 - **As itself, under new settings.** `Agent.SetConfig` replaces the
   configuration and keeps the transcript, so the next `Continue` runs
   the same conversation under another agent's instructions, tools and
