@@ -52,6 +52,26 @@
 // [WithBlocking], whose send cannot see the task's states, the call
 // waits for the task's end as it does for any.
 //
+// A task that is followed in the background, such a call of a local
+// task's or one found again, and has shown no held status, as any A2A
+// agent's, is reported too: once its artifacts have gained something and
+// then nothing for 10 seconds, or have been gaining for a minute. The
+// final result of a call that has not handed its task back is still the
+// whole answer, so what such a report told is in it again; a handed-back
+// task's is what came since the last report, a timed one too. From the
+// first held status on, the reports end at held statuses alone.
+//
+// A stream that ends before the task it named is settled is not the task's
+// end: the task is read with tasks/get at once, and then every
+// [WithPollInterval]. Where the harness takes tasks and the task still
+// runs, the call hands it back then, as it does a held one. A read that
+// fails, one not answered within 30 seconds among them, is tried again,
+// less often as reads go on failing: for a minute under a call that waits,
+// an hour for a task followed in the background (handed back, or a local
+// task's work), and not at all for a task the agent does not know. Then a
+// call that waits fails and gives the task up, while a followed task ends
+// lost (agenttool.ErrTaskLost) and is not cancelled.
+//
 // A completed task whose status message carries front/a2a's
 // MetaIncomplete, an answer cut at the remote model's output limit,
 // returns its text followed by a line saying so, as tools/agent marks a
@@ -91,6 +111,7 @@
 package a2a
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -420,15 +441,16 @@ func WithDetach(fn func(callID string, info TaskInfo, final *a2a.Task, err error
 	return func(r *remote) { r.detach = fn }
 }
 
-// DefaultPollInterval is how often a detached call under
-// [WithBlocking] asks for its task with tasks/get.
+// DefaultPollInterval is how often a task followed with tasks/get is
+// asked for.
 const DefaultPollInterval = time.Second
 
 // MinPollInterval is the shortest interval [WithPollInterval] takes.
 const MinPollInterval = 50 * time.Millisecond
 
-// WithPollInterval sets how often a detached call under [WithBlocking]
-// asks for its task; the default is [DefaultPollInterval], and an
+// WithPollInterval sets how often a task followed with tasks/get is asked
+// for: a detached call's under [WithBlocking], one found again, or one
+// whose stream was lost. The default is [DefaultPollInterval], and an
 // interval shorter than [MinPollInterval] is raised to it.
 func WithPollInterval(d time.Duration) Option {
 	return func(r *remote) {
@@ -478,7 +500,8 @@ func Steer(ctx context.Context, client *a2aclient.Client, info TaskInfo, parts .
 // without the interceptor a call records no URL, since the tool cannot
 // tell which endpoint a client it did not build calls.
 func New(client *a2aclient.Client, card *a2a.AgentCard, opts ...Option) agenttool.Tool {
-	r := &remote{client: client, waits: map[convKey][]*waiting{}, inputRounds: DefaultInputRounds, pollInterval: DefaultPollInterval}
+	r := &remote{client: client, waits: map[convKey][]*waiting{}, inputRounds: DefaultInputRounds, pollInterval: DefaultPollInterval,
+		reportQuiet: 10 * time.Second, reportCap: time.Minute, readGrace: time.Minute, followedGrace: time.Hour, readTimeout: maxPause}
 	if card != nil {
 		r.name = functionName(card.Name)
 		r.agent = card.Name
@@ -535,7 +558,13 @@ type remote struct {
 	inputRounds   int
 	detach        func(callID string, info TaskInfo, final *a2a.Task, err error)
 	pollInterval  time.Duration
-	schema        json.RawMessage
+	// reportQuiet and reportCap time the reports of a task that shows no
+	// held status (report.go); readGrace is how long tasks/get may go on
+	// failing under a call that waits, followedGrace under a task followed
+	// in the background, and readTimeout how long one read may take.
+	// Fields for tests to shorten.
+	reportQuiet, reportCap, readGrace, followedGrace, readTimeout time.Duration
+	schema                                                        json.RawMessage
 	// agent is the remote agent's name, from its card, which a question
 	// [WithAskCaller] asks names.
 	agent     string
@@ -626,7 +655,7 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 		out.answered()
 	}
 	for rounds := 0; ; rounds++ {
-		err := r.send(ctx, call, &a2a.MessageSendParams{Message: msg}, out, c)
+		err := r.deliver(ctx, call, msg, out, c)
 		if err != nil && c.continued && errors.Is(err, a2a.ErrTaskNotFound) {
 			// The task it was to go on with is gone: a new one.
 			c.lost = goneThere
@@ -648,7 +677,10 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 			// failed alike: its own work is stopped, a detached call's
 			// too when it fails before it returns.
 			c.undetach()
-			c.leave(ctx, out)
+			// A task only lost sight of may still run: it is left to.
+			if !errors.Is(err, agenttool.ErrTaskLost) {
+				c.leave(ctx, out)
+			}
 			return agenttool.Result{}, err
 		}
 		if out.state != a2a.TaskStateInputRequired || out.taskID == "" || rounds >= r.inputRounds {
@@ -663,7 +695,9 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 					c.stop(ctx, out)
 					return agenttool.Result{}, fmt.Errorf("a2a: %w", context.Cause(ctx))
 				}
-				c.leave(ctx, out)
+				if !errors.Is(err, agenttool.ErrTaskLost) {
+					c.leave(ctx, out)
+				}
 				return agenttool.Result{}, err
 			}
 			if !ok {
@@ -713,8 +747,9 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 	// The call is over, and no one is asking for the work of a task it
 	// leaves unfinished: one that waits on input or credentials nobody
 	// gave it, since the model that reads the question calls again and
-	// so starts a new task; one whose stream closed, or whose blocking
-	// call returned, before it ended; an earlier task the remote agent
+	// so starts a new task; one whose stream ended on a final event, or
+	// whose blocking call returned, before it ended; an earlier task the
+	// remote agent
 	// moved off with its reply to an answer. Each is stopped as an abort
 	// stops it. A question kept for the next call ([remote.keepWaiting])
 	// is instead the call's result.
@@ -1101,37 +1136,140 @@ func (r *remote) send(ctx context.Context, call agenttool.Call, params *a2a.Mess
 			return err
 		}
 		c.start(out)
-		return r.poll(ctx, out, c)
+		return r.poll(ctx, out, c, false)
 	}
-	for ev, err := range r.client.SendStreamingMessage(ctx, params) {
-		if err != nil {
+	// The stream is read on a goroutine of its own, so a report that falls
+	// due while the agent is silent is told then. The stream is cancelled
+	// when send returns, which ends the goroutine.
+	sctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	events := r.stream(sctx, params)
+	named := false
+	var lost error // nil for a stream that only closed
+	// It may fire when nothing is due, which reportIfDue looks to.
+	timer := time.NewTimer(0)
+read:
+	for {
+		if at := c.reportAt(out); !at.IsZero() {
+			timer.Reset(time.Until(at))
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("a2a: %w", ctx.Err())
+		case <-timer.C:
+			c.reportIfDue(ctx, out)
+		case got, ok := <-events:
+			if lost = got.err; !ok || lost != nil {
+				break read
+			}
+			named = named || got.ev.TaskInfo().TaskID != ""
+			final := c.absorb(out, got.ev)
+			c.learn.learn(out.contextID)
+			c.detachOn(out, final)
+			if err := out.recorded(c.report(ctx, out), final); err != nil || final {
+				return err
+			}
+			c.start(out)
+			if out.held {
+				c.onHeld(ctx, out)
+			}
+			if _, ok := got.ev.(*a2a.TaskArtifactUpdateEvent); ok && !c.detached && !c.handed {
+				call.Update(agenttool.Text(out.progress()))
+			}
+			c.reportIfDue(ctx, out)
+		}
+	}
+	if !named || ctx.Err() != nil {
+		if err := cmp.Or(lost, ctx.Err()); err != nil {
 			return fmt.Errorf("a2a: %w", err)
 		}
-		final := out.absorb(ev)
-		c.learn.learn(out.contextID)
-		c.detachOn(out, final)
-		if err := out.recorded(c.report(ctx, out), final); err != nil {
-			return err
-		}
-		if final {
-			break
-		}
-		c.start(out)
-		if out.held {
-			if c.handed || c.reporting {
-				c.reportHeld(ctx, out)
-			} else {
-				c.handOff(out)
+		return nil
+	}
+	if settled(out.state) {
+		// Whether or not the status that settled it said Final.
+		return nil
+	}
+	// The connection's end is not the task's: it is followed by tasks/get.
+	// The message was taken, so it is not sent again as a new task's.
+	c.continued = false
+	err := r.poll(ctx, out, c, true)
+	if err != nil && ctx.Err() == nil && !c.followed() {
+		// A followed task's error says its own cause.
+		err = fmt.Errorf("%w (reading the task after its stream was lost: %w)", err, cmp.Or(lost, errStreamClosed))
+	}
+	return err
+}
+
+// errStreamClosed is a stream that ended before the task did.
+var errStreamClosed = errors.New("the stream closed before the task ended")
+
+// streamed is one step of a streaming send.
+type streamed struct {
+	ev  a2a.Event
+	err error
+}
+
+// stream reads a streaming send on a goroutine, which ends with the stream
+// or once ctx, the request's, is done.
+func (r *remote) stream(ctx context.Context, params *a2a.MessageSendParams) <-chan streamed {
+	ch := make(chan streamed)
+	go func() {
+		defer close(ch)
+		for ev, err := range r.client.SendStreamingMessage(ctx, params) {
+			select {
+			case ch <- streamed{ev, err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
 			}
 		}
-		if _, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok && !c.detached && !c.handed {
-			call.Update(agenttool.Text(out.progress()))
+	}()
+	return ch
+}
+
+// deliver sends msg. An answer to a task that waits on input, refused
+// because the server's run that asked has not let go yet (it saves the
+// question first, #349), is sent again for up to [busyFor].
+func (r *remote) deliver(ctx context.Context, call agenttool.Call, msg *a2a.Message, out *outcome, c *callState) error {
+	end := time.Now().Add(busyFor)
+	for {
+		err := r.send(ctx, call, &a2a.MessageSendParams{Message: msg}, out, c)
+		if msg.TaskID == "" || !stillRunning(err) || time.Now().After(end) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("a2a: %w", ctx.Err())
+		case <-time.After(busyEvery):
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("a2a: %w", err)
+}
+
+const busyFor, busyEvery = 5 * time.Second, 100 * time.Millisecond
+
+// stillRunning is whether err is a2a-go's refusal of a message for a task
+// it is still executing. It is no typed error: over JSON-RPC it is an
+// internal error whose details hold the text.
+func stillRunning(err error) bool {
+	const text = "task execution is already in progress"
+	var e *a2a.Error
+	if !errors.As(err, &e) {
+		return err != nil && strings.HasSuffix(err.Error(), text)
 	}
-	return nil
+	said, _ := e.Details["error"].(string)
+	return errors.Is(e, a2a.ErrInternalError) && strings.HasSuffix(said, text)
+}
+
+// onHeld is told out holds a held status: a task the call may hand back is
+// handed back, and one already followed has a report to end.
+func (c *callState) onHeld(ctx context.Context, out *outcome) {
+	if c.handed || c.reporting {
+		c.reportHeld(ctx, out)
+	} else {
+		c.handOff(out)
+	}
 }
 
 // start tells a detached call's Execute, once, that the remote agent
@@ -1155,29 +1293,84 @@ func (c *callState) start(out *outcome) {
 
 // poll follows a task a non-blocking send left unfinished with
 // tasks/get, every [WithPollInterval], until it is final or waits on
-// input or credentials.
-func (r *remote) poll(ctx context.Context, out *outcome, c *callState) error {
-	tick := time.NewTicker(r.pollInterval)
-	defer tick.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("a2a: %w", ctx.Err())
-		case <-tick.C:
+// input or credentials, or its reads are given up (remote.read). lost says
+// the task's stream was lost: it is read at once, and one still running is
+// handed back, where the call can, rather than waited on in the call.
+func (r *remote) poll(ctx context.Context, out *outcome, c *callState, lost bool) error {
+	rs := reads{pause: r.pollInterval}
+	for wait := !lost; ; wait = true {
+		if wait {
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("a2a: %w", ctx.Err())
+			case <-time.After(rs.pause):
+			}
 		}
-		task, err := r.client.GetTask(ctx, &a2a.TaskQueryParams{ID: out.taskID})
+		task, err := r.read(ctx, out.taskID, c, &rs)
 		if err != nil {
-			return fmt.Errorf("a2a: %w", err)
+			return err
 		}
-		final := out.absorb(task)
+		if task == nil {
+			continue
+		}
+		final := c.absorb(out, task)
 		if err := out.recorded(c.report(ctx, out), final); err != nil || final {
 			return err
 		}
 		if out.held {
-			c.reportHeld(ctx, out)
+			c.onHeld(ctx, out)
+		} else if lost {
+			c.handOff(out)
 		}
+		c.reportIfDue(ctx, out)
 	}
 }
+
+// maxPause is the longest pause between failing reads, and how long one
+// read is waited for.
+const maxPause = 30 * time.Second
+
+// reads is how the tasks/get of one following are doing.
+type reads struct {
+	since time.Time     // when the reads began to fail, zero while they do not
+	pause time.Duration // before the next
+}
+
+// read is one tasks/get, which fails if it is not answered in time. A
+// failure to try again is no task and no error, and the pause before the
+// next doubles. Reads are given up, with the error the following ends
+// with, once they have failed for readGrace, or followedGrace for a task
+// followed in the background, and at once for a task the agent does not
+// know.
+func (r *remote) read(ctx context.Context, id a2a.TaskID, c *callState, rs *reads) (*a2a.Task, error) {
+	began := time.Now()
+	rctx, cancel := context.WithTimeout(ctx, r.readTimeout)
+	defer cancel()
+	task, err := r.client.GetTask(rctx, &a2a.TaskQueryParams{ID: id})
+	if err == nil {
+		*rs = reads{pause: r.pollInterval}
+		return task, nil
+	}
+	if rs.since.IsZero() {
+		rs.since = began
+	}
+	grace := r.readGrace
+	if c.followed() {
+		grace = r.followedGrace
+	}
+	switch {
+	case ctx.Err() == nil && !errors.Is(err, a2a.ErrTaskNotFound) && time.Since(rs.since) < grace:
+		rs.pause = min(2*rs.pause, max(maxPause, r.pollInterval))
+		return nil, nil
+	case ctx.Err() == nil && c.followed():
+		return nil, r.lostSight(id, rs.since, err)
+	}
+	return nil, fmt.Errorf("a2a: %w", err)
+}
+
+// followed is whether the call's task is followed in the background:
+// handed back, or followed as a local task's work.
+func (c *callState) followed() bool { return c.handed || c.reporting }
 
 // recorded applies a failure to write the [Callee] record: it fails the
 // call while the task runs, and is kept on the result once the task
@@ -1226,6 +1419,12 @@ type outcome struct {
 	// one.
 	reportedSig map[a2a.ArtifactID]string
 	gained      []map[string]any
+	// everHeld says a held status was seen: the reports then end at held
+	// statuses and nowhere else. Until then they are timed: unreported is
+	// when the artifacts first gained something no report carried, zero
+	// when they have not, and grown when they last did.
+	everHeld          bool
+	unreported, grown time.Time
 	// partial says the call has handed its task back or has reported: the
 	// answers up to the last boundary are with the reports or the call's
 	// first result, so the final result is what came since (result,
@@ -1267,6 +1466,8 @@ func (o *outcome) absorb(ev a2a.Event) bool {
 		return true
 	case *a2a.Task:
 		o.state = e.Status.State
+		// The progress text is built anew from a snapshot.
+		o.rebuild = !o.quiet
 		if o.held = isHeld(e.Status); o.held {
 			o.status = nil
 			o.noteHeld(e.Status.Message)
@@ -1276,7 +1477,7 @@ func (o *outcome) absorb(ev a2a.Event) bool {
 		o.artifacts = e.Artifacts
 		// A task waiting on input or credentials is as far as the call
 		// follows it: a poll that met either would ask again forever.
-		return e.Status.State.Terminal() || e.Status.State == a2a.TaskStateInputRequired || e.Status.State == a2a.TaskStateAuthRequired
+		return settled(e.Status.State)
 	case *a2a.TaskStatusUpdateEvent:
 		o.state = e.Status.State
 		if o.held = isHeld(e.Status); o.held {
@@ -1289,6 +1490,11 @@ func (o *outcome) absorb(ev a2a.Event) bool {
 		o.artifact(e)
 	}
 	return false
+}
+
+// settled is whether a task in state is as far as a call follows it.
+func settled(state a2a.TaskState) bool {
+	return state.Terminal() || state == a2a.TaskStateInputRequired || state == a2a.TaskStateAuthRequired
 }
 
 // isHeld reports whether status is a working task's that says the task
@@ -1304,6 +1510,9 @@ func isHeld(status a2a.TaskStatus) bool {
 func (o *outcome) artifact(e *a2a.TaskArtifactUpdateEvent) {
 	if e.Artifact == nil {
 		return
+	}
+	if len(e.Artifact.Parts) > 0 {
+		o.grow()
 	}
 	// Parts are always copied: the event's slice belongs to the SDK
 	// and a later append must not write into its backing array.
@@ -1332,6 +1541,14 @@ func (o *outcome) artifact(e *a2a.TaskArtifactUpdateEvent) {
 	o.artifacts = append(o.artifacts, &cp)
 	if !o.quiet {
 		o.stream(cp.ID, partsText(cp.Parts))
+	}
+}
+
+// grow notes that the artifacts gained something.
+func (o *outcome) grow() {
+	o.grown = time.Now()
+	if o.unreported.IsZero() {
+		o.unreported = o.grown
 	}
 }
 
