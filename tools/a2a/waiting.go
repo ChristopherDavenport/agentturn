@@ -147,7 +147,14 @@ func (r *remote) keepWaiting(ctx context.Context, out *outcome, c *callState) (a
 	} else {
 		line += "]"
 	}
-	return agenttool.Result{Output: output(line, out.fileParts()), Details: out.info()}, true
+	files := out.fileParts()
+	for _, f := range files {
+		// A text file is the agent's words too, and is fenced as they are.
+		if t, ok := f.(*openresponses.InputText); ok {
+			t.Text = fenced(t.Text)
+		}
+	}
+	return agenttool.Result{Output: output(line, files), Details: out.info()}, true
 }
 
 // expiry is how long a wait, and then what is said of it, is kept.
@@ -243,7 +250,7 @@ func (r *remote) continueWaiting(ctx context.Context, msg *a2a.Message, c *callS
 		c.lost = w.gone
 		return
 	}
-	now, err := r.client.GetTask(ctx, &a2a.TaskQueryParams{ID: w.id})
+	now, err := r.client.GetTask(ctx, taskQuery(w.id))
 	switch {
 	case errors.Is(err, a2a.ErrTaskNotFound), err == nil && now.Status.State != a2a.TaskStateInputRequired:
 		// It has ended, or moved on without this caller.

@@ -362,7 +362,10 @@ produces them. An agent stands in four places inside another system:
   task: it is read with `tasks/get` until it ends, and where the harness
   takes tasks the call hands it back. A task followed
   in the background reports the agent's further answers as `agent.report`
-  events, whether or not the agent is a `front/a2a` one.
+  events, whether or not the agent is a `front/a2a` one. A program
+  sends files with a call's message through `ContextWithFiles`, and
+  `front/a2a` reads a UTF-8 text file as text under its name, an image as
+  an image, and any other file as a file.
 - **As itself, under new settings.** `Agent.SetConfig` replaces the
   configuration and keeps the transcript, so the next `Continue` runs
   the same conversation under another agent's instructions, tools and

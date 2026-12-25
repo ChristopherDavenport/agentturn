@@ -117,6 +117,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -479,7 +480,8 @@ func Answer(final *a2a.Task) openresponses.FunctionCallOutputData {
 	return output(o.text(), o.fileParts())
 }
 
-// Steer sends parts to a task that is still working, such as the one a
+// Steer sends parts, and after them the files of ctx ([ContextWithFiles]),
+// to a task that is still working, such as the one a
 // [WithDetach] call follows, which info names: a message naming the
 // task, the steer A2A allows an agent to accept (§3.3.3), as
 // front/a2a's WithDeliverWhileBusy does. The send does not wait for the
@@ -491,8 +493,8 @@ func Steer(ctx context.Context, client *a2aclient.Client, info TaskInfo, parts .
 	if info.TaskID == "" {
 		return nil, errors.New("a2a: there is no task to send to")
 	}
-	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, a2a.TaskInfo{TaskID: info.TaskID, ContextID: info.ContextID}, parts...)
-	res, err := client.SendMessage(ctx, &a2a.MessageSendParams{Message: msg, Config: &a2a.MessageSendConfig{Blocking: new(bool)}})
+	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, a2a.TaskInfo{TaskID: info.TaskID, ContextID: info.ContextID}, slices.Concat(parts, sentFiles(ctx))...)
+	res, err := client.SendMessage(ContextWithFiles(ctx), &a2a.MessageSendParams{Message: msg, Config: &a2a.MessageSendConfig{Blocking: new(bool)}})
 	if err != nil {
 		return nil, fmt.Errorf("a2a: the message was not delivered: %w", worded{unaddressed(err), err})
 	}
@@ -611,7 +613,7 @@ func (r *remote) Execute(ctx context.Context, call agenttool.Call) (agenttool.Re
 	if strings.TrimSpace(input) == "" {
 		return agenttool.Result{}, errors.New("invalid arguments: input is required")
 	}
-	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.TextPart{Text: input})
+	msg := a2a.NewMessage(a2a.MessageRoleUser, append([]a2a.Part{a2a.TextPart{Text: input}}, sentFiles(ctx)...)...)
 	msg.ContextID = contextID
 
 	ep := &endpoint{}
@@ -657,6 +659,9 @@ func (r *remote) dispatch(ctx context.Context, call agenttool.Call, msg *a2a.Mes
 // answering its questions through [WithInputRequired], and returns the
 // call's result, out holding the task as it was last seen.
 func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Message, out *outcome, c *callState) (agenttool.Result, error) {
+	// msg has the call's files. A hook, or an agent served on this context,
+	// does not send them again.
+	ctx = ContextWithFiles(ctx)
 	if c.prior != nil {
 		// The task goes on: what it held when it asked is not this
 		// call's answer.
@@ -1343,6 +1348,12 @@ type reads struct {
 	pause time.Duration // before the next
 }
 
+// taskQuery asks for a task without its history, which holds every message
+// sent, files and all, and which nothing here reads.
+func taskQuery(id a2a.TaskID) *a2a.TaskQueryParams {
+	return &a2a.TaskQueryParams{ID: id, HistoryLength: new(int)}
+}
+
 // read is one tasks/get, which fails if it is not answered in time. A
 // failure to try again is no task and no error, and the pause before the
 // next doubles. Reads are given up, with the error the following ends
@@ -1353,7 +1364,7 @@ func (r *remote) read(ctx context.Context, id a2a.TaskID, c *callState, rs *read
 	began := time.Now()
 	rctx, cancel := context.WithTimeout(ctx, r.readTimeout)
 	defer cancel()
-	task, err := r.client.GetTask(rctx, &a2a.TaskQueryParams{ID: id})
+	task, err := r.client.GetTask(rctx, taskQuery(id))
 	if err == nil {
 		*rs = reads{pause: r.pollInterval}
 		return task, nil
@@ -1902,9 +1913,8 @@ func (o *outcome) result() (agenttool.Result, error) {
 	return res, errors.New("the agent stopped before it finished its task")
 }
 
-// fileParts converts file parts of the artifacts into content parts.
-// The conversion mirrors front/a2a's contentFromFile; change both
-// together.
+// fileParts converts file parts of the artifacts into content parts, as
+// front/a2a converts a caller's ([fronta2a.FileContent]).
 func (o *outcome) fileParts() openresponses.Contents {
 	var out openresponses.Contents
 	for _, a := range o.artifacts {
@@ -1913,19 +1923,8 @@ func (o *outcome) fileParts() openresponses.Contents {
 			if !ok {
 				continue
 			}
-			switch f := fp.File.(type) {
-			case a2a.FileBytes:
-				if strings.HasPrefix(f.MimeType, "image/") {
-					out = append(out, &openresponses.InputImage{ImageURL: "data:" + f.MimeType + ";base64," + f.Bytes})
-				} else {
-					out = append(out, &openresponses.InputFile{Filename: f.Name, FileData: f.Bytes})
-				}
-			case a2a.FileURI:
-				if strings.HasPrefix(f.MimeType, "image/") {
-					out = append(out, &openresponses.InputImage{ImageURL: f.URI})
-				} else {
-					out = append(out, &openresponses.InputFile{Filename: f.Name, FileURL: f.URI})
-				}
+			if c := fronta2a.FileContent(fp); c != nil {
+				out = append(out, c)
 			}
 		}
 	}

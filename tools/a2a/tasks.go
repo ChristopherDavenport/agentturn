@@ -477,7 +477,7 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 	if id == "" {
 		return nil, fmt.Errorf("%w: the record names no task", agenttool.ErrTaskLost)
 	}
-	first, err := r.client.GetTask(ctx, &a2a.TaskQueryParams{ID: id})
+	first, err := r.client.GetTask(ctx, taskQuery(id))
 	if err != nil {
 		return nil, fmt.Errorf("%w: task %q could not be found again: %w", agenttool.ErrTaskLost, id, r.plain(ctx, err))
 	}

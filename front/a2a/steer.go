@@ -359,7 +359,8 @@ func (h steering) OnSendMessage(ctx context.Context, params *a2a.MessageSendPara
 			}
 		}
 	}
-	return h.RequestHandler.OnGetTask(ctx, &a2a.TaskQueryParams{ID: id.ID})
+	// Without its history, which holds every file sent to the task.
+	return h.RequestHandler.OnGetTask(ctx, &a2a.TaskQueryParams{ID: id.ID, HistoryLength: new(int)})
 }
 
 func (h steering) OnSendMessageStream(ctx context.Context, params *a2a.MessageSendParams) iter.Seq2[a2a.Event, error] {
@@ -395,7 +396,9 @@ func (h steering) OnSendMessageStream(ctx context.Context, params *a2a.MessageSe
 			}
 		}
 		if !sent {
-			task, err := h.RequestHandler.OnGetTask(ctx, &a2a.TaskQueryParams{ID: id})
+			// Without its history, which holds the files sent: a2a-go's
+			// client refuses an event line over 10 MiB.
+			task, err := h.RequestHandler.OnGetTask(ctx, &a2a.TaskQueryParams{ID: id, HistoryLength: new(int)})
 			yield(task, err)
 		}
 	}
