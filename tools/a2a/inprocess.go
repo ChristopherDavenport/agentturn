@@ -146,9 +146,12 @@ func (rt handlerRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	w := &pipeResponse{header: http.Header{}, pw: pw, ready: make(chan struct{})}
 	stop := context.AfterFunc(ctx, func() {
 		// The reader gets the context's error, as the body of a
-		// cancelled request does, and the handler's writes fail.
-		cancel()
+		// cancelled request does, and the handler's writes fail. The
+		// body is closed before the handler is told: a handler that
+		// returned on its context first would close it as ended, and a
+		// pipe keeps the first error it is closed with.
 		_ = pw.CloseWithError(context.Cause(ctx))
+		cancel()
 	})
 	go func() {
 		defer cancel()
