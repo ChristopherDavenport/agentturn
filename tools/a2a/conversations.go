@@ -3,7 +3,6 @@ package a2a
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"regexp"
 	"sync"
@@ -153,7 +152,7 @@ func (r *remote) contextFor(ctx context.Context, raw json.RawMessage) (input, co
 		select {
 		case <-v.ready:
 		case <-ctx.Done():
-			return "", "", nil, done, errors.New("a2a: " + context.Cause(ctx).Error())
+			return "", "", nil, done, context.Cause(ctx)
 		}
 		if id := v.get(); id != "" {
 			return args.Input, id, nil, done, nil

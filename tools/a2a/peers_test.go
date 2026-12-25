@@ -631,9 +631,13 @@ func TestACallLeftAskingCancelsItsTask(t *testing.T) {
 			var recs records
 			ctx := agenttool.ContextWithRecorder(context.Background(), recs.fn)
 			res, err := New(client, card, tc.opts...).Execute(ctx, agenttool.Call{ID: "c1", Args: json.RawMessage(`{"input":"go"}`)})
+			says := "the agent needs more input: which?"
+			if tc.state == a2a.TaskStateAuthRequired {
+				says = "the agent needs credentials it was not given; that is for the person who set it up: which?"
+			}
 			var ir *InputRequiredError
-			if !errors.As(err, &ir) || !errors.Is(err, agentturn.ErrInputRequired) || err.Error() != "the agent needs more input: which?" {
-				t.Fatalf("err = %v, want the agent's question", err)
+			if !errors.As(err, &ir) || !errors.Is(err, agentturn.ErrInputRequired) || err.Error() != says {
+				t.Fatalf("err = %v, want %q", err, says)
 			}
 			want := tc.state
 			if want == "" {

@@ -7,6 +7,14 @@ versions may break the API.
 
 ## Unreleased
 
+- Changed (`tools/a2a`): the errors a model reads are in plain words. A
+  failure to reach an agent, a refusal, a sign-in failure and a record
+  that could not be written name the agent, without the `a2a: ` prefix.
+  `auth-required` says the agent needs credentials, and no protocol state
+  is printed, nor the agent's address, whose query may hold a credential.
+  `Steer`'s errors read as sentences. "canceled" is now "cancelled"
+  (`ErrAgentCanceled`'s text). Causes are still found with `errors.Is` and
+  `errors.As`.
 - Added (experimental): `tools/a2a` reports the answers of an A2A agent
   that sends no `agentturn.held` status, for a task followed in the
   background: after 10 seconds with nothing added to its artifacts, or a

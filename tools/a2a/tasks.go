@@ -26,7 +26,7 @@ import (
 
 // errTaskCancelled is the cause a handed-back task's following is cut
 // with when the harness cancels it.
-var errTaskCancelled = errors.New("a2a: the task was cancelled")
+var errTaskCancelled = errors.New("the task was cancelled")
 
 // remoteTask is an A2A task as the call's agenttool.Task: its ID is the
 // A2A task's, which is how a resumed session asks for it again
@@ -56,7 +56,7 @@ type remoteTask struct {
 }
 
 // errQuestionGone is the error of an answer the remote task never got.
-var errQuestionGone = errors.New("a2a: the task no longer waits on the question")
+var errQuestionGone = errors.New("the task no longer waits on the question")
 
 func newRemoteTask(id a2a.TaskID, cut context.CancelCauseFunc, message string) *remoteTask {
 	now := time.Now()
@@ -154,7 +154,7 @@ func (t *remoteTask) settle(sent bool) {
 func (t *remoteTask) settleLocked(sent bool) {
 	if !sent && len(t.taken) > 0 {
 		for _, id := range t.taken {
-			t.dropped = append(t.dropped, fmt.Errorf("a2a: the answer to the permission of call %s did not reach the agent: %w", id, errQuestionGone))
+			t.dropped = append(t.dropped, fmt.Errorf("the answer to the permission of call %s did not reach the agent: %w", id, errQuestionGone))
 		}
 		t.notifyLocked()
 	}
@@ -276,7 +276,7 @@ func (r *remote) askWatching(ctx context.Context, out *outcome, c *callState) (p
 		select {
 		case a := <-done:
 			if ctx.Err() != nil {
-				return nil, false, false, fmt.Errorf("a2a: %w", ctx.Err())
+				return nil, false, false, ctx.Err()
 			}
 			if a.ok {
 				// Read once more, so an answer is not sent to a task
@@ -344,7 +344,7 @@ func (r *remote) lostSight(id a2a.TaskID, since time.Time, err error) error {
 	if errors.Is(err, a2a.ErrTaskNotFound) {
 		return fmt.Errorf("%w: agent %q no longer knows its task %q: %w", agenttool.ErrTaskLost, r.agentName(), id, err)
 	}
-	return fmt.Errorf("%w: contact with agent %q was lost at %s; its task %q may still be running there and was not cancelled: %w", agenttool.ErrTaskLost, r.agentName(), since.UTC().Format(time.RFC3339), id, err)
+	return fmt.Errorf("%w: contact with agent %q was lost at %s; its task %q may still be running there and was not cancelled: %w", agenttool.ErrTaskLost, r.agentName(), since.UTC().Format(time.RFC3339), id, worded{unaddressed(err), err})
 }
 
 // end settles the task with what following it returned.
@@ -479,7 +479,7 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 	}
 	first, err := r.client.GetTask(ctx, &a2a.TaskQueryParams{ID: id})
 	if err != nil {
-		return nil, fmt.Errorf("%w: agent %s could not be asked for task %s: %w", agenttool.ErrTaskLost, strconv.Quote(r.agentName()), id, err)
+		return nil, fmt.Errorf("%w: task %q could not be found again: %w", agenttool.ErrTaskLost, id, r.plain(ctx, err))
 	}
 	pctx, cut := context.WithCancelCause(context.WithoutCancel(ctx))
 	t := newRemoteTask(id, cut, "")
@@ -519,7 +519,7 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 				// Cancelled: the work is stopped.
 				c.stop(pctx, &out)
 			}
-			t.end(agenttool.Result{}, err)
+			t.end(agenttool.Result{}, r.plain(pctx, err))
 		default:
 			if res, ok := r.keepWaiting(pctx, &out, c); ok {
 				t.end(res, nil)
