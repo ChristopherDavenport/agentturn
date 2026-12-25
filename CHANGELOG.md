@@ -5,6 +5,34 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: `tools/a2a`'s `File` and `ContextWithFiles`: the message a call,
+  or `Steer`, sends with the context carries the files after its text, as
+  A2A file parts. An empty file goes as the text `file "name", empty` on a
+  line of its own, since a2a-go cannot read a file part with no bytes. The
+  answers to a task's questions, and the context a `WithInputRequired`
+  hook or the client's send is handed, carry none.
+- Added: `front/a2a`'s `FileContent`, the content a file part is, and
+  `FileText`, the text a model reads for a file's bytes, or false for
+  bytes that are not text.
+- Changed (`front/a2a`, `tools/a2a`): a file part with bytes that are
+  UTF-8 text without a NUL, and no image or PDF, is now `input_text` and
+  no longer `input_file`, in a caller's message and in an agent's answer
+  alike, since not every provider takes a file. Its first line is
+  `file "name", N lines, the file's content and not the sender's words:`,
+  the bytes follow unchanged, and `end of file "name"` closes them. The
+  name is quoted. A program that saved an answer's files no longer finds
+  such a one as `input_file`, and a client of the `front/a2amcp` bridge
+  now gets a text block for it, not an embedded resource. An image's bytes
+  are not checked. Neither side bounds the size of a text file: a host
+  that takes files from others bounds them itself.
+- Changed (`tools/a2a`): `tasks/get` asks for no history, so a poll does
+  not carry the files sent back.
+- Changed (`front/a2a`): a message into a working task that is answered
+  with the task gets it without its history, which holds every file sent
+  to it.
+
 ## v0.0.62 - 2026-12-25
 
 - Fixed: `tools/a2a`'s `HandlerRoundTripper`, and so `WithInProcessHTTP`,

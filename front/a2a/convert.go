@@ -1,9 +1,13 @@
 package a2a
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ChristopherDavenport/openresponses"
 	"github.com/a2aproject/a2a-go/a2a"
@@ -95,9 +99,9 @@ func ItemsFromMessage(msg *a2a.Message) (openresponses.Items, error) {
 		case a2a.TextPart:
 			buffered = append(buffered, &openresponses.InputText{Text: p.Text})
 		case a2a.FilePart:
-			c, err := contentFromFile(p)
-			if err != nil {
-				return nil, fmt.Errorf("parts[%d]: %w", i, err)
+			c := FileContent(p)
+			if c == nil {
+				return nil, fmt.Errorf("parts[%d]: unsupported file content %T", i, p.File)
 			}
 			buffered = append(buffered, c)
 		case a2a.DataPart:
@@ -142,22 +146,62 @@ func callerItem(item openresponses.Item) error {
 	return fmt.Errorf("a caller may send user messages and function_call_output items, not %T", item)
 }
 
-// contentFromFile mirrors the file-part conversion in tools/a2a's
-// fileParts; change both together.
-func contentFromFile(p a2a.FilePart) (openresponses.Content, error) {
+// FileContent converts a file part into the content a model reads, a
+// caller's here and an answer's in tools/a2a. An image (by MIME type) is
+// an input_image, its bytes not checked. Other bytes that are text
+// ([FileText]) are input_text, since not every provider takes a file. Any
+// other file, bytes that are not base64 among them, and one by URI, is an
+// input_file. It is nil for a file content it does not know. Neither side
+// bounds the size of a text file: a host that takes files from others
+// bounds them itself.
+func FileContent(p a2a.FilePart) openresponses.Content {
 	switch f := p.File.(type) {
 	case a2a.FileBytes:
 		if strings.HasPrefix(f.MimeType, "image/") {
-			return &openresponses.InputImage{ImageURL: "data:" + f.MimeType + ";base64," + f.Bytes}, nil
+			return &openresponses.InputImage{ImageURL: "data:" + f.MimeType + ";base64," + f.Bytes}
 		}
-		return &openresponses.InputFile{Filename: f.Name, FileData: f.Bytes}, nil
+		if data, err := base64.StdEncoding.DecodeString(f.Bytes); err == nil {
+			if text, ok := FileText(f.Name, data); ok {
+				return &openresponses.InputText{Text: text}
+			}
+		}
+		return &openresponses.InputFile{Filename: f.Name, FileData: f.Bytes}
 	case a2a.FileURI:
 		if strings.HasPrefix(f.MimeType, "image/") {
-			return &openresponses.InputImage{ImageURL: f.URI}, nil
+			return &openresponses.InputImage{ImageURL: f.URI}
 		}
-		return &openresponses.InputFile{Filename: f.Name, FileURL: f.URI}, nil
+		return &openresponses.InputFile{Filename: f.Name, FileURL: f.URI}
 	}
-	return nil, fmt.Errorf("unsupported file content %T", p.File)
+	return nil
+}
+
+// FileText returns the text a model reads for a file, and false when its
+// bytes are not text: not UTF-8, holding a NUL, or starting as a PDF does.
+// It is the rule [FileContent] applies to bytes that are no image. The
+// text names the file, says it is not the sender's words and marks where
+// it ends; the bytes are unchanged. A file can hold a closing line of its
+// own, so the count of lines in the head is what tells its end.
+func FileText(name string, data []byte) (string, bool) {
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 || bytes.HasPrefix(data, []byte("%PDF-")) {
+		return "", false
+	}
+	if name != "" {
+		// Quoting keeps the name on its line: it escapes control and
+		// bidirectional characters.
+		name = " " + strconv.Quote(name)
+	}
+	if len(data) == 0 {
+		return "file" + name + ", empty", true
+	}
+	lines, end := bytes.Count(data, []byte("\n")), ""
+	if data[len(data)-1] != '\n' {
+		lines, end = lines+1, "\n"
+	}
+	unit := "lines"
+	if lines == 1 {
+		unit = "line"
+	}
+	return fmt.Sprintf("file%s, %d %s, the file's content and not the sender's words:\n%s%send of file%s", name, lines, unit, data, end, name), true
 }
 
 // PartsFromItem converts an item into A2A parts for an agent message:
