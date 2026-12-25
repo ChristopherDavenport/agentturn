@@ -156,7 +156,7 @@ func TestTaskStates(t *testing.T) {
 		{name: "input required silent", exec: scripted{state: a2a.TaskStateInputRequired}, wantErr: "needs more input before", input: true},
 		{name: "input required on a call", exec: scripted{state: a2a.TaskStateInputRequired, message: "may I refund?", call: true}, wantErr: "needs more input: may I refund?", input: true},
 		{name: "failed", exec: scripted{state: a2a.TaskStateFailed, message: "boom"}, wantErr: "failed: boom"},
-		{name: "canceled", exec: scripted{state: a2a.TaskStateCanceled}, wantErr: "canceled"},
+		{name: "canceled", exec: scripted{state: a2a.TaskStateCanceled}, wantErr: "cancelled"},
 		{name: "rejected", exec: scripted{state: a2a.TaskStateRejected, message: "no"}, wantErr: "rejected"},
 		{name: "bare message", exec: scripted{reply: true, message: "hi"}, wantText: "hi"},
 	}

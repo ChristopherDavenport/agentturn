@@ -47,7 +47,7 @@ func TestTheInProcessJoinBehavesAsHTTP(t *testing.T) {
 		{"the handler's request context ends with the request", requestContexts,
 			`the caller's value=false | ended after the reader left the stream=true | ended after tasks/get returned=true | a cancelled resubscribe returned canceled=true and its context ended=true | other headers [accept content-type]`},
 		{"an unauthenticated call", authenticated(""),
-			`*fmt.wrapError is=[] text="a2a: unexpected HTTP status: 401 Unauthorized" | the run's trigger `},
+			`a2a.worded is=[] text="agent \"Peer\" refused the message: this program is not signed in to it" | the run's trigger `},
 		{"an authenticated call", authenticated("a-token"), `no error | the run's trigger a2a:alice`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

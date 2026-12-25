@@ -1,6 +1,7 @@
 package a2a
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -30,9 +31,15 @@ import (
 // on the call's inbox, which the harness keeps open for the task
 // (agentturn's Config.Events), so the calling agent reads it at once, and
 // an idle one is woken by it as a local task's event wakes it.
+//
+// An agent that sends no held status gives no such boundary. Until a task
+// shows one, its reports are timed instead (callState.reportAt): a pause in
+// what its artifacts gain, or a minute of gains, ends a report. A status's
+// text alone makes none.
 
-// ReportEvent is the name of the event that carries one of a held remote
-// task's further answers. Its data is a JSON object, the report whole:
+// ReportEvent is the name of the event that carries one of a followed
+// remote task's further answers: a held task's, or one of an agent that
+// sends no held status. Its data is a JSON object, the report whole:
 //
 //   - "agent": the remote agent's name, "task": the A2A task's ID and
 //     "text": the answer since the last report, whole, first in that
@@ -40,7 +47,8 @@ import (
 //     text nothing of what the structure after it adds;
 //   - "context_id": the A2A context's ID, when the task named one;
 //   - "state": the task's state when the report ended, such as "working";
-//   - "message_id": the ID of the held status's message, when it had one;
+//   - "message_id": the ID of the held status's message, when the report
+//     ended at one that had one;
 //   - "artifacts": the artifacts that gained something since the last
 //     report, each {"artifact_id", "name" and "description" when it has
 //     them, "parts"}. A part is {"kind": "text", "bytes": n}, the count
@@ -74,6 +82,7 @@ const ReportEvent = "agent.report"
 // on, and its ID. The status is a new one, the end of a report, when its
 // ID is not the last one seen.
 func (o *outcome) noteHeld(msg *a2a.Message) {
+	o.everHeld = true
 	id := ""
 	o.heldOn = nil
 	if msg != nil {
@@ -113,6 +122,7 @@ func (o *outcome) sinceReport() string {
 	}
 	var pieces []string
 	o.gained = nil
+	o.unreported = time.Time{}
 	for _, a := range o.artifacts {
 		text := partsText(a.Parts)
 		from := o.reportedLen[a.ID]
@@ -233,6 +243,55 @@ func (c *callState) reportHeld(ctx context.Context, out *outcome) {
 	// From the first report on, the call's final result is what came
 	// since the last boundary (outcome.result).
 	out.partial = true
+	c.emitReport(ctx, out)
+}
+
+// timed is whether the reports of out's task are timed, and do not end at
+// held statuses: it is followed in the background and has shown none.
+func (c *callState) timed(out *outcome) bool {
+	return c.followed() && !out.everHeld
+}
+
+// absorb is out.absorb, noting for a timed report what a snapshot's
+// artifacts gained; what an artifact event gains, out notes itself.
+func (c *callState) absorb(out *outcome, ev a2a.Event) bool {
+	if _, ok := ev.(*a2a.Task); !ok || !c.timed(out) {
+		return out.absorb(ev)
+	}
+	before := jsonOf(out.artifacts)
+	final := out.absorb(ev)
+	if !bytes.Equal(before, jsonOf(out.artifacts)) {
+		out.grow()
+	}
+	return final
+}
+
+// reportAt is when a report falls due of a followed task that has shown no
+// held status, and zero when none will: once its artifacts have gained
+// nothing for a while, or have been gaining for too long.
+func (c *callState) reportAt(out *outcome) time.Time {
+	if !c.timed(out) || out.unreported.IsZero() {
+		return time.Time{}
+	}
+	at := out.grown.Add(c.remote.reportQuiet)
+	if last := out.unreported.Add(c.remote.reportCap); last.Before(at) {
+		return last
+	}
+	return at
+}
+
+// reportIfDue emits the report that is due. It does not make the final
+// result partial (outcome.partial).
+func (c *callState) reportIfDue(ctx context.Context, out *outcome) {
+	if at := c.reportAt(out); !at.IsZero() && !time.Now().Before(at) {
+		out.unreported = time.Time{}
+		c.emitReport(ctx, out)
+	}
+}
+
+// emitReport emits what the artifacts gained since the last report, as
+// reportHeld says.
+func (c *callState) emitReport(ctx context.Context, out *outcome) {
 	sink, ok := agenttool.EventsFrom(ctx)
 	if !ok {
 		return

@@ -858,7 +858,7 @@ func (e *Executor) keepQuarantine(contextID string, task *agentturn.QuarantineSe
 
 // errCanceled is what claim returns for a task a cancel ended with no
 // run active.
-var errCanceled = errors.New("task canceled")
+var errCanceled = errors.New("task cancelled")
 
 // claimed is a conversation a task holds: marked busy, with the task's
 // run registered for a cancel to find.

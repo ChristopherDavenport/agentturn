@@ -26,7 +26,7 @@ import (
 
 // errTaskCancelled is the cause a handed-back task's following is cut
 // with when the harness cancels it.
-var errTaskCancelled = errors.New("a2a: the task was cancelled")
+var errTaskCancelled = errors.New("the task was cancelled")
 
 // remoteTask is an A2A task as the call's agenttool.Task: its ID is the
 // A2A task's, which is how a resumed session asks for it again
@@ -56,7 +56,7 @@ type remoteTask struct {
 }
 
 // errQuestionGone is the error of an answer the remote task never got.
-var errQuestionGone = errors.New("a2a: the task no longer waits on the question")
+var errQuestionGone = errors.New("the task no longer waits on the question")
 
 func newRemoteTask(id a2a.TaskID, cut context.CancelCauseFunc, message string) *remoteTask {
 	now := time.Now()
@@ -154,7 +154,7 @@ func (t *remoteTask) settle(sent bool) {
 func (t *remoteTask) settleLocked(sent bool) {
 	if !sent && len(t.taken) > 0 {
 		for _, id := range t.taken {
-			t.dropped = append(t.dropped, fmt.Errorf("a2a: the answer to the permission of call %s did not reach the agent: %w", id, errQuestionGone))
+			t.dropped = append(t.dropped, fmt.Errorf("the answer to the permission of call %s did not reach the agent: %w", id, errQuestionGone))
 		}
 		t.notifyLocked()
 	}
@@ -231,7 +231,7 @@ func (r *remote) askOnTask(ctx context.Context, out *outcome, c *callState) (par
 		}
 		if !out.state.Terminal() && out.state != a2a.TaskStateInputRequired && out.state != a2a.TaskStateAuthRequired {
 			// Answered elsewhere: follow it to where it stops next.
-			if err := r.poll(ctx, out, c); err != nil {
+			if err := r.poll(ctx, out, c, false); err != nil {
 				return nil, false, err
 			}
 		}
@@ -262,45 +262,45 @@ func (r *remote) askWatching(ctx context.Context, out *outcome, c *callState) (p
 		cancel()
 		<-done
 	}
-	// read is the remote task, and whether it has left the question.
+	// read is the remote task, and whether it has left the question; a
+	// read to try again has not.
+	rs := reads{pause: r.pollInterval}
 	read := func() (*a2a.Task, bool, error) {
-		now, err := r.client.GetTask(ctx, &a2a.TaskQueryParams{ID: id})
-		if err != nil {
+		now, err := r.read(ctx, id, c, &rs)
+		if now == nil {
 			return nil, false, err
 		}
 		return now, now.Status.State != a2a.TaskStateInputRequired || !sameQuestion(status, now.Status.Message), nil
 	}
-	tick := time.NewTicker(r.pollInterval)
-	defer tick.Stop()
 	for {
 		select {
 		case a := <-done:
 			if ctx.Err() != nil {
-				return nil, false, false, fmt.Errorf("a2a: %w", ctx.Err())
+				return nil, false, false, ctx.Err()
 			}
 			if a.ok {
 				// Read once more, so an answer is not sent to a task
 				// that moved on since the last read.
 				if now, left, err := read(); err == nil && left {
-					out.absorb(now)
+					c.absorb(out, now)
 					return nil, false, true, nil
 				}
 			}
 			sending = a.ok
 			return a.parts, a.ok, false, nil
-		case <-tick.C:
+		case <-time.After(rs.pause):
 		}
 		now, left, err := read()
 		switch {
-		case errors.Is(err, a2a.ErrTaskNotFound):
+		case err != nil:
 			withdraw()
-			return nil, false, false, fmt.Errorf("a2a: %w", err)
-		case err != nil || !left:
+			return nil, false, false, err
+		case !left:
 			// The question stands until the task is read otherwise.
 			continue
 		}
 		withdraw()
-		out.absorb(now)
+		c.absorb(out, now)
 		return nil, false, true, nil
 	}
 }
@@ -337,6 +337,16 @@ func (t *remoteTask) Cancel(context.Context) error {
 	return nil
 }
 
+// lostSight is what a task followed in the background ends with when
+// tasks/get can no longer read it, in words for a model: the agent does
+// not know it, or reads have failed since since.
+func (r *remote) lostSight(id a2a.TaskID, since time.Time, err error) error {
+	if errors.Is(err, a2a.ErrTaskNotFound) {
+		return fmt.Errorf("%w: agent %q no longer knows its task %q: %w", agenttool.ErrTaskLost, r.agentName(), id, err)
+	}
+	return fmt.Errorf("%w: contact with agent %q was lost at %s; its task %q may still be running there and was not cancelled: %w", agenttool.ErrTaskLost, r.agentName(), since.UTC().Format(time.RFC3339), id, worded{unaddressed(err), err})
+}
+
 // end settles the task with what following it returned.
 func (t *remoteTask) end(res agenttool.Result, err error) {
 	t.mu.Lock()
@@ -345,10 +355,6 @@ func (t *remoteTask) end(res agenttool.Result, err error) {
 	switch {
 	case t.cancelled && err != nil:
 		t.state.Status, t.state.Message = agenttool.TaskCancelled, ""
-	case errors.Is(err, agenttool.ErrTaskDetached):
-		// The status stays the last one seen: the task may go on at the
-		// remote agent.
-		t.state.Err, t.state.Message = err, err.Error()
 	case err != nil:
 		t.state.Status, t.state.Err, t.state.Message = agenttool.TaskFailed, err, err.Error()
 	default:
@@ -382,8 +388,9 @@ func (c *callState) handOff(out *outcome) {
 // tasked is a call where the harness takes tasks. It follows the remote
 // task as any call does, answering its questions, until the task is
 // final, when it returns the task's result; or until the remote agent
-// says the task is held open for work the agent left running, when it
-// returns the agent's answer so far and hands the task back
+// says the task is held open for work the agent left running, or the
+// stream is lost while the task runs, when it returns the agent's answer
+// so far and hands the task back
 // (agenttool.Result.Task). The task is then followed until it ends,
 // whatever becomes of the call's context and the run: the harness owns
 // waiting for it, delivers its end as the call's late result, and
@@ -418,13 +425,19 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 				status, does = "watching for events", events
 			}
 		}
+		note := fmt.Sprintf("agent %s is still working: its task %q %s", strconv.Quote(r.agentName()), out.taskID, does)
+		if !out.held {
+			// The stream was lost, and nobody said what the task waits on.
+			status = "followed in the background: the connection to the agent was lost"
+			note = fmt.Sprintf("the connection to agent %s was lost while it works on its task %q; it is followed in the background. Its answer will follow as this call's late result", strconv.Quote(r.agentName()), out.taskID)
+		}
 		t = newRemoteTask(out.taskID, cut, status)
 		c.task = t
 		text := out.artifactText()
 		if text != "" {
 			text += "\n\n"
 		}
-		text += fmt.Sprintf("[agent %s is still working: its task %q %s; cancelling this call's task stops it.]", strconv.Quote(r.agentName()), out.taskID, does)
+		text += "[" + note + "; cancelling this call's task stops it.]"
 		handed <- agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: text}, Details: out.info(), Task: t}
 	}
 	type ended struct {
@@ -456,10 +469,9 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 // follows it with tasks/get every [WithPollInterval] until it is final.
 // A question it waits on ends it as failed, saying what it waits on,
 // unless it asks a permission the task carries ([WithTaskPermissions]).
-// A task the remote agent no longer has is lost. A request that fails
-// while the task is followed detaches the handle
-// (agenttool.ErrTaskDetached), so the next resume looks for the task
-// again.
+// A task the remote agent no longer has is lost (agenttool.ErrTaskLost),
+// as is one that cannot be read for an hour while it is followed, which is
+// not cancelled.
 func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (agenttool.Task, error) {
 	id := a2a.TaskID(started.ID)
 	if id == "" {
@@ -467,7 +479,7 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 	}
 	first, err := r.client.GetTask(ctx, &a2a.TaskQueryParams{ID: id})
 	if err != nil {
-		return nil, fmt.Errorf("%w: agent %s could not be asked for task %s: %w", agenttool.ErrTaskLost, strconv.Quote(r.agentName()), id, err)
+		return nil, fmt.Errorf("%w: task %q could not be found again: %w", agenttool.ErrTaskLost, id, r.plain(ctx, err))
 	}
 	pctx, cut := context.WithCancelCause(context.WithoutCancel(ctx))
 	t := newRemoteTask(id, cut, "")
@@ -484,7 +496,7 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 			// not a report. What one that had ended held was never told
 			// to this process, so its result is the whole of it.
 			out.markReported()
-			err = r.poll(pctx, &out, c)
+			err = r.poll(pctx, &out, c, false)
 		}
 		if err == nil && out.state == a2a.TaskStateInputRequired && escalatedIn(out.status) > 0 && r.taskPermissions {
 			answer, ok, aerr := r.askOnTask(pctx, &out, c)
@@ -502,12 +514,12 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 			}
 		}
 		switch {
-		case err != nil && pctx.Err() != nil:
-			// Cancelled: the work is stopped.
-			c.stop(pctx, &out)
-			t.end(agenttool.Result{}, err)
 		case err != nil:
-			t.end(agenttool.Result{}, fmt.Errorf("%w: %w", agenttool.ErrTaskDetached, err))
+			if pctx.Err() != nil {
+				// Cancelled: the work is stopped.
+				c.stop(pctx, &out)
+			}
+			t.end(agenttool.Result{}, r.plain(pctx, err))
 		default:
 			if res, ok := r.keepWaiting(pctx, &out, c); ok {
 				t.end(res, nil)
