@@ -212,6 +212,9 @@ type Agent struct {
 	// holds it from starting another until a person's run has run
 	// (agenttool RFC 0002, Part II).
 	eventStarter *producer
+	// hostFirst is [WithHostFirstRun], cleared by the first run that
+	// starts: no event starts a run while it is set.
+	hostFirst bool
 	// queued holds the accepts not yet reported: Steer and FollowUp
 	// append, and the goroutine that owns delivery reports them at its
 	// next event, or, while a run is in flight, the accept itself when
@@ -332,6 +335,18 @@ func WithPending(pending []PendingCall) Option {
 // session.
 func WithReservedCallIDs(ids []string) Option {
 	return func(a *Agent) { a.reserve(ids) }
+}
+
+// WithHostFirstRun keeps the agent's first run the host's: no event
+// starts a run until the agent has started one some other way, by Prompt,
+// Continue, Resume or a delivery, whatever its producer's consent. The
+// events handed over before stay queued, and that run takes them. A late
+// result's run is a delivery's, and counts as a first run too. It is for
+// a host that has a source watched ([Agent.Watch]) before it prompts.
+//
+// Experimental: agenttool RFC 0002.
+func WithHostFirstRun() Option {
+	return func(a *Agent) { a.hostFirst = true }
 }
 
 // New builds an agent.
@@ -1339,6 +1354,7 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 		}
 	}
 	a.running = true
+	a.hostFirst = false
 	a.lastCtx = context.WithoutCancel(ctx)
 	a.closing = false
 	// The run's ID is known from here, so an item queued before its

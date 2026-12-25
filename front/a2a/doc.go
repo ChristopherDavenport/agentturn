@@ -70,6 +70,9 @@
 //	mux.Handle("/invoke", a2asrv.NewJSONRPCHandler(handler))
 //	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(a2a.AgentCard(ctx, cfg, url, version)))
 //
+// The card declares the metadata this package adds to A2A as an
+// extension ([ExtensionURI]) the agent does not require.
+//
 // # Caller-owned tools
 //
 // A caller that executes some tools itself declares them on its message
@@ -300,6 +303,24 @@
 // is taken at once, by a run of the task, which then waits again. Work
 // that never ends, a server a tool started, holds the task working
 // until the caller cancels it.
+//
+// Under [WithHoldForWatches] a watched source whose events may start a
+// run (agentturn's Agent.Watch, with consent) holds the task the same way
+// (Agent.WaitForWatches): the run an event starts is the task's, its
+// answer in the task's artifacts, and a new held status follows it, its
+// [MetaHeld] counting what is watched. The task ends once the agent's
+// tasks and those watches have, and its completed status's text is then a
+// line saying which watches ended and why, marked [MetaWatchEnded], the
+// answer being in the artifacts. An event handed over before the
+// message's own run, by a source [RecorderFor] watched, starts none, under
+// the option or not (agentturn.WithHostFirstRun): that run reads it. A
+// host ends the watches with Agent.EndWatches; a cancel of the task ends
+// them as it ends the tasks. The task does not wait on the watches after a
+// terminating result nobody handed off from, since the agent starts no run
+// for an event after one. A task that stops input-required with such
+// a watch open is parked as one with tasks running is, the events that
+// arrive meanwhile read by the answer's run; when it is not parked, or
+// the park ends, so do its watches.
 //
 // When the task ends completed, canceled, failed or rejected, the
 // agent's tasks are closed (agentturn's Agent.CloseTasks): one still

@@ -240,7 +240,7 @@ func (e *Executor) settle(ctx context.Context, reqCtx *a2asrv.RequestContext, pr
 	}
 	// The tools a message declared are not offered: the run makes no
 	// request, and an output answers a call whatever tool it named.
-	agent := agentturn.New(e.runConfig(e.startFor(ctx, transcript), newOfferedTools(e.callerTools)), agentturn.WithTranscript(transcript))
+	agent := agentturn.New(e.runConfig(e.startFor(ctx, transcript), newOfferedTools(e.callerTools)), agentturn.WithTranscript(transcript), agentturn.WithHostFirstRun())
 	runCtx := ctx
 	if e.recorderFor != nil {
 		rctx, detach, err := e.recorderFor(ctx, reqCtx.ContextID, agent)
@@ -255,6 +255,12 @@ func (e *Executor) settle(ctx context.Context, reqCtx *a2asrv.RequestContext, pr
 		}
 		runCtx = rctx
 	}
+	// The run only settles the calls: what RecorderFor had the agent
+	// watch ends before it, so no event starts a run after it, on an
+	// agent nobody keeps.
+	cctx, stop := context.WithTimeout(context.WithoutCancel(runCtx), closeTasksWait)
+	_ = agent.CloseEvents(cctx)
+	stop()
 	end, err := agent.Resume(runCtx, answers...)
 	if end == nil {
 		return fmt.Errorf("settle the calls of task %q: %w", reqCtx.TaskID, err)

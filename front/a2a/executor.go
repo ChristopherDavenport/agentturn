@@ -1,6 +1,7 @@
 package a2a
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -60,6 +61,8 @@ type Executor struct {
 	// quarantined, one copy of each item, which the next task's agent
 	// builds under (#281).
 	quarantines map[string]*agentturn.QuarantineSet
+	// holdWatches is [WithHoldForWatches].
+	holdWatches bool
 	// parks holds, by task, the agents of tasks that stopped for their
 	// caller's answer with background work running, and parkedFor is
 	// [WithParkedFor]; maxParked is [WithMaxParked].
@@ -229,6 +232,24 @@ func WithHandoff(fn func(ctx context.Context, end *agentturn.RunEnd, results []*
 // [responses.DefaultMaxHandoffs], the one bound both fronts and
 // agentturn/handoff default to.
 func WithMaxHandoffs(n int) Option { return func(e *Executor) { e.maxHandoffs = n } }
+
+// WithHoldForWatches keeps a task working while its agent watches an
+// event source whose events may start a run (agentturn's Agent.Watch,
+// with consent), as it does while the agent's tasks run: what the agent
+// answers when an event wakes it reaches the caller as an update of the
+// task. The task ends when the watches do (Agent.EndWatches), or is
+// canceled, and its completed status then says which watches ended
+// ([MetaWatchEnded]) in place of the last answer, which is in the task's
+// artifacts, as every answer is. Off by default, a task ending with its agent's
+// answer and its watches with it. A watch is taken on the task's agent,
+// in [RecorderFor] for one, on the context it returns. See the package
+// documentation's section on the agent's tasks.
+//
+// A blocking message/send then waits as long as a watch is open. An agent
+// that stops for input while watching is parked and takes one of
+// [WithMaxParked]'s places. A run stopped at its turn limit keeps
+// watching.
+func WithHoldForWatches() Option { return func(e *Executor) { e.holdWatches = true } }
 
 // ErrTooManyHandoffs is front/responses' [responses.ErrTooManyHandoffs],
 // which a task stopped at [WithMaxHandoffs]' bound fails with.
@@ -649,7 +670,10 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		// What an earlier task quarantined stays out of this one's requests:
 		// the set is the conversation's, bound to the transcript as loaded.
 		quarantined = e.quarantineFor(reqCtx.ContextID, seen)
-		opts := []agentturn.Option{agentturn.WithTranscript(seen), agentturn.WithReasoningModels(models), agentturn.WithQuarantineSet(quarantined)}
+		// The task's first run is the message's: an event of a source
+		// RecorderFor has the agent watch starts none before it, which
+		// would not be relayed, and would refuse the message's own.
+		opts := []agentturn.Option{agentturn.WithTranscript(seen), agentturn.WithReasoningModels(models), agentturn.WithQuarantineSet(quarantined), agentturn.WithHostFirstRun()}
 		if len(approvals) > 0 {
 			// The calls the last run deferred, the caller's and the escalated
 			// ones alike, were never handed to a tool; an escalated one
@@ -692,6 +716,10 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		run = func(ctx context.Context) (*agentturn.RunEnd, error) { return agent.Resume(ctx, answers...) }
 	}
 	out := e.relay(ctx, runCtx, cancel, reqCtx, q, agent, run, offered, rt)
+	if e.holdWatches {
+		// Read before closeTasks ends the watches still open.
+		out.watchEnded = watchEndedText(agent)
+	}
 	// A run that stopped for the caller's answer while the agent's tasks
 	// are in motion leaves the agent parked, tasks and record with it;
 	// any other end closes the tasks with the task.
@@ -957,6 +985,12 @@ type outcome struct {
 	// bounded says the task stopped at WithMaxHandoffs' bound, with a
 	// handoff left untaken.
 	bounded error
+	// watchEnded is the line a completed status says of the watches that
+	// ended, "" for none.
+	watchEnded string
+	// heldEnd is end as it stood at the last held status, whose caller
+	// that run's answer was given to.
+	heldEnd *agentturn.RunEnd
 }
 
 // relay prompts the agent and streams assistant text into artifacts
@@ -1037,10 +1071,16 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		return nil
 	})
 	defer unsubscribe()
-	// held tells the caller the task waits on n tasks of its agent.
-	held := func(n int) {
-		msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: heldText(n)})
-		msg.SetMeta(MetaHeld, map[string]any{"tasks": float64(n)})
+	// held tells the caller the task waits on n tasks of its agent, and
+	// on what it watches.
+	held := func(n, watches int) {
+		out.heldEnd = out.end
+		msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: heldText(n, watches)})
+		meta := map[string]any{"tasks": float64(n)}
+		if watches > 0 {
+			meta["watches"] = float64(watches)
+		}
+		msg.SetMeta(MetaHeld, meta)
 		if err := q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, msg)); err != nil {
 			fail(err)
 		}
@@ -1136,10 +1176,12 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 // the task (#290). A late result that starts its run first takes what
 // was queued, so a continue refused because the agent is running goes
 // back to following that run.
-func (e *Executor) settleTask(runCtx context.Context, agent *agentturn.Agent, rt *running, ends *runEnds, end *agentturn.RunEnd, out *outcome, held func(int)) (next *agentturn.RunEnd, err error, more bool) {
+func (e *Executor) settleTask(runCtx context.Context, agent *agentturn.Agent, rt *running, ends *runEnds, end *agentturn.RunEnd, out *outcome, held func(int, int)) (next *agentturn.RunEnd, err error, more bool) {
 	for {
 		if end.Reason == agentturn.ReasonDone || end.Reason == agentturn.ReasonStopped {
-			late, canceled := e.hold(runCtx, agent, rt, ends, held)
+			// After a terminating result the agent starts no run for an
+			// event, so no watch could move the task on.
+			late, canceled := e.hold(runCtx, agent, rt, ends, e.holdWatches && !terminated(end), held)
 			if n := len(late); n > 0 {
 				for _, l := range late[:n-1] {
 					out.items = append(out.items, l.Items...)
@@ -1152,6 +1194,12 @@ func (e *Executor) settleTask(runCtx context.Context, agent *agentturn.Agent, rt
 				out.end = &agentturn.RunEnd{Reason: agentturn.ReasonAborted, Err: context.Cause(runCtx)}
 				e.outstanding(rt, nil)
 				return nil, nil, false
+			}
+			if !rt.waiting() && agent.State().Running {
+				// The steer hold returned for was taken by the run of an
+				// event or a late result that started since: it is the
+				// task's, and followed.
+				continue
 			}
 		}
 		ctx := runCtx
@@ -1225,18 +1273,35 @@ func (r *runEnds) take() []*agentturn.RunEnd {
 // once the tasks are at rest (agentturn's Agent.WaitForTasks), or once
 // a steer delivered into the task waits to be taken; and canceled when
 // runCtx ended first, a cancel of the task or the host stopping, having
-// aborted a run in flight. With tasks running when it starts it tells
+// aborted a run in flight. With watches set, under
+// [WithHoldForWatches], a watch with consent holds the task as a running
+// task does (agentturn's Agent.WaitForWatches), its events starting the
+// runs. With tasks running, or such a watch open, when it starts it tells
 // the caller so through held.
-func (e *Executor) hold(runCtx context.Context, agent *agentturn.Agent, rt *running, ends *runEnds, held func(int)) (late []*agentturn.RunEnd, canceled bool) {
-	if n := len(agent.Tasks()); n > 0 && runCtx.Err() == nil {
+func (e *Executor) hold(runCtx context.Context, agent *agentturn.Agent, rt *running, ends *runEnds, watches bool, held func(int, int)) (late []*agentturn.RunEnd, canceled bool) {
+	// A steer that landed past a run's last drain may have had its wake
+	// used by that run's end, and under a watch no other may come: it is
+	// seen to before the task waits again, once no run that may take it
+	// is going.
+	if rt.waiting() && agent.WaitForIdle(runCtx) == nil {
+		if late := ends.take(); len(late) > 0 || rt.waiting() {
+			return late, false
+		}
+	}
+	wait := agent.WaitForTasks
+	watched := 0
+	if watches {
+		wait, watched = agent.WaitForWatches, wakingWatches(agent)
+	}
+	if n := len(agent.Tasks()); (n > 0 || watched > 0) && runCtx.Err() == nil {
 		// The caller is told why the task that answered is still
 		// working ([MetaHeld]), so it can wait, or cancel.
-		held(n)
+		held(n, watched)
 	}
 	for {
 		ctx, stop := context.WithCancel(runCtx)
 		rest := make(chan error, 1)
-		go func() { rest <- agent.WaitForTasks(ctx) }()
+		go func() { rest <- wait(ctx) }()
 		woken := false
 		select {
 		case <-rest:
@@ -1259,23 +1324,65 @@ func (e *Executor) hold(runCtx context.Context, agent *agentturn.Agent, rt *runn
 		if late := ends.take(); len(late) > 0 || !woken {
 			return late, false
 		}
-		if rt != nil {
-			rt.mu.Lock()
-			steered := len(rt.untaken()) > 0
-			rt.mu.Unlock()
-			if steered {
-				return nil, false
-			}
+		if rt.waiting() {
+			return nil, false
 		}
 	}
 }
 
-// heldText is what a held task's status message says it waits on.
-func heldText(n int) string {
-	if n == 1 {
-		return "The agent has answered so far and is waiting on 1 task it started in the background; the task's answer follows when that work has ended. Cancel the task to stop it."
+// heldText is what a held task's status message says it waits on: tasks
+// of the agent's, sources it watches, or both.
+func heldText(tasks, watches int) string {
+	var on []string
+	follows, them := "the task's answer follows when that work has ended", "it"
+	if tasks > 0 {
+		noun := "task"
+		if tasks > 1 {
+			noun = "tasks"
+		}
+		on = append(on, fmt.Sprintf("waiting on %d %s it started in the background", tasks, noun))
 	}
-	return fmt.Sprintf("The agent has answered so far and is waiting on %d tasks it started in the background; the task's answer follows when that work has ended. Cancel the task to stop them.", n)
+	if watches > 0 {
+		on = append(on, fmt.Sprintf("watching %d event source(s)", watches))
+		follows = "what it answers next follows"
+	}
+	if tasks+watches > 1 {
+		them = "them"
+	}
+	return fmt.Sprintf("The agent has answered so far and is %s; %s. Cancel the task to stop %s.", strings.Join(on, " and "), follows, them)
+}
+
+// wakingWatches counts what the agent watches that may wake it, the
+// watches with consent.
+func wakingWatches(agent *agentturn.Agent) (n int) {
+	for _, w := range agent.Watched() {
+		if w.Consent != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// watchEndedText is what a completed status says of the agent's watches
+// with consent that ended, not those its session's close ended, "" for
+// none. A failed watch's error stays with the host: it may hold what a
+// caller should not see.
+func watchEndedText(agent *agentturn.Agent) string {
+	var ended []string
+	for _, w := range agent.EndedWatches() {
+		if w.Consent == "" || w.Reason == agentturn.CancelReasonSessionClosed {
+			continue
+		}
+		reason := w.Reason
+		if strings.HasPrefix(reason, "failed: ") {
+			reason = "failed"
+		}
+		ended = append(ended, cmp.Or(w.Source, w.ID)+": "+reason)
+	}
+	if len(ended) == 0 {
+		return ""
+	}
+	return "The agent no longer watches " + strings.Join(ended, "; ") + "."
 }
 
 // closeTasksWait is how long a task's end waits for its agent's tasks to
@@ -1375,18 +1482,34 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 			return e.finish(ctx, reqCtx, q, a2a.TaskStateRejected, a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: RefusedText}))
 		}
 		text := out.lastText
-		if _, ok := out.end.Answer(); terminated(out.end) && !ok {
+		_, answered := out.end.Answer()
+		if terminated(out.end) && !answered {
 			// A terminating result nobody handed off from answered on
 			// the model's behalf; text before its call was a preamble.
 			if t, ok := terminatingText(out.end.Items, out.results); ok {
 				text = t
+				if out.watchEnded != "" {
+					// The status's text is taken below, and this answer
+					// is in no artifact yet.
+					w := newArtifactWriter(q, reqCtx, e.chunkSize)
+					if err := errors.Join(w.write(ctx, t), w.close(ctx)); err != nil {
+						return err
+					}
+				}
 			}
+		}
+		if out.watchEnded != "" {
+			// A note beside the answer, which is in the artifacts.
+			text = out.watchEnded
 		}
 		var msg *a2a.Message
 		if text != "" {
 			msg = a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: text})
 		}
-		if out.end.Reason == agentturn.ReasonStopped && out.end.Incomplete != nil {
+		// A run the watching outlasted gave its answer at a held status,
+		// and the stop that came with it is not said after.
+		given := answered && out.watchEnded != "" && out.heldEnd == out.end
+		if out.end.Reason == agentturn.ReasonStopped && out.end.Incomplete != nil && !given {
 			// The answer was cut at the model's output limit. It is
 			// still the agent's answer, so the task completes, and the
 			// status message says it was cut, one with no text when the
@@ -1398,7 +1521,7 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 				msg.SetMeta(MetaIncomplete, details)
 			}
 		}
-		if out.end.Reason == agentturn.ReasonStopped && out.end.Cause != "" && out.end.Cause != agentturn.StopGuard && out.end.Incomplete == nil && !terminated(out.end) {
+		if out.end.Reason == agentturn.ReasonStopped && out.end.Cause != "" && out.end.Cause != agentturn.StopGuard && out.end.Incomplete == nil && !terminated(out.end) && !given {
 			// The run stopped short, at its turn limit for one: the
 			// caller is told the cause, with or without text, so it can
 			// tell an agent that gave no answer from one that gave an
@@ -1408,7 +1531,7 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 				msg = a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx)
 			}
 			stopped := map[string]any{"cause": string(out.end.Cause)}
-			if _, ok := out.end.Answer(); !ok {
+			if !answered {
 				// The agent gave no answer: the caller is told what it
 				// had got to, as tools/agent tells a local child's
 				// parent, the text the message may hold being no
@@ -1416,6 +1539,9 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 				stopped["partial"] = childagent.PartialWork(out.items)
 			}
 			msg.SetMeta(MetaStopped, stopped)
+		}
+		if out.watchEnded != "" {
+			msg.SetMeta(MetaWatchEnded, true)
 		}
 		return e.finish(ctx, reqCtx, q, a2a.TaskStateCompleted, msg)
 	case agentturn.ReasonAborted:

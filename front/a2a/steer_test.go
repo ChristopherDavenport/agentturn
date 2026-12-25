@@ -326,7 +326,7 @@ func TestASteerWaitsForTheAnswerToPendingCalls(t *testing.T) {
 	}
 	ids := pendingIDs(t, asking)
 	answer := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.DataPart{Data: map[string]any{"type": "function_call_output", "call_id": ids[0], "output": "found"}})
-	done := sendTask(t, h, answer)
+	done := sendAnswer(t, h, answer)
 	if done.Status.State != a2a.TaskStateCompleted {
 		t.Fatalf("answered task = %s", done.Status.State)
 	}
@@ -395,6 +395,43 @@ func finalOrAsking(t *testing.T, h a2asrv.RequestHandler, id a2a.TaskID) *a2a.Ta
 	return nil
 }
 
+// onceLetGo makes a request on a task read as asking (finalOrAsking). The
+// question can be read before the A2A server has let go of the execution
+// that asked it, and the server refuses a message or a cancel until it has
+// (#349), so a request refused for that is made again.
+func onceLetGo(t *testing.T, request func() error) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := request()
+		// The SDK's errors are in internal packages of its own.
+		if err != nil && time.Now().Before(deadline) &&
+			(strings.Contains(err.Error(), "task execution is already in progress") || strings.Contains(err.Error(), "queue is closed")) {
+			time.Sleep(5 * time.Millisecond)
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+}
+
+// sendAnswer is sendTask for the answer to a task read as asking.
+func sendAnswer(t *testing.T, h a2asrv.RequestHandler, msg *a2a.Message) *a2a.Task {
+	t.Helper()
+	var task *a2a.Task
+	onceLetGo(t, func() error {
+		res, err := h.OnSendMessage(context.Background(), &a2a.MessageSendParams{Message: msg})
+		task, _ = res.(*a2a.Task)
+		return err
+	})
+	if task == nil {
+		t.Fatal("the answer to a message is no task")
+	}
+	return task
+}
+
 // TestACancelDropsAnOwedSteer pins the review of #287: a steer left for
 // the message answering a task's calls is dropped with the task when
 // the caller cancels it, so the conversation's next task never reads
@@ -419,9 +456,10 @@ func TestACancelDropsAnOwedSteer(t *testing.T) {
 	if asking := finalOrAsking(t, h, task.ID); asking.Status.State != a2a.TaskStateInputRequired {
 		t.Fatalf("task = %s, want input-required", asking.Status.State)
 	}
-	if _, err := h.OnCancelTask(context.Background(), &a2a.TaskIDParams{ID: task.ID}); err != nil {
-		t.Fatalf("cancel: %v", err)
-	}
+	onceLetGo(t, func() error {
+		_, err := h.OnCancelTask(context.Background(), &a2a.TaskIDParams{ID: task.ID})
+		return err
+	})
 	next := userMessage("start over")
 	next.ContextID = "c1"
 	if done := sendTask(t, h, next); done.Status.State != a2a.TaskStateCompleted {
@@ -518,7 +556,7 @@ func TestASteerGoesThroughTheRecorder(t *testing.T) {
 	}
 	ids := pendingIDs(t, asking)
 	answer := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.DataPart{Data: map[string]any{"type": "function_call_output", "call_id": ids[0], "output": "found"}})
-	if done := sendTask(t, h, answer); done.Status.State != a2a.TaskStateCompleted {
+	if done := sendAnswer(t, h, answer); done.Status.State != a2a.TaskStateCompleted {
 		t.Fatalf("answered task = %s", done.Status.State)
 	}
 	via.mu.Lock()

@@ -300,10 +300,12 @@ const restWait = 250 * time.Millisecond
 // inMotion reports whether the agent has work its calls handed back that
 // is not settled, which a run that stopped for input must not end: a task
 // still running, or a late result that came after the calls were pending
-// and is queued for the run that answers them. The steers a task left
-// owed are queued too, and are not counted.
+// and is queued for the run that answers them; and, under
+// [WithHoldForWatches], a watch that may wake it, whose events wait for
+// that run too. The steers a task left owed are queued too, and are not
+// counted.
 func (e *Executor) inMotion(ctx context.Context, agent *agentturn.Agent, contextID string) bool {
-	if len(agent.Tasks()) > 0 {
+	if len(agent.Tasks()) > 0 || e.holdWatches && wakingWatches(agent) > 0 {
 		return true
 	}
 	// A task that ended leaves Tasks before its late result is queued:

@@ -712,7 +712,10 @@ type eventHub struct {
 	// guard then holds the calls the run makes.
 	runs    map[string]map[*producer]bool
 	watches map[string]*watch
-	closed  bool
+	// ended is, by source ID, the latest watch of it that ended
+	// ([Agent.EndedWatches]).
+	ended  map[string]WatchedInfo
+	closed bool
 	// done is closed by CloseEvents.
 	done chan struct{}
 	// cursors is the cursor store of a source that names none.
@@ -740,6 +743,7 @@ func (a *Agent) hub() *eventHub {
 			producers: map[*producer]bool{},
 			runs:      map[string]map[*producer]bool{},
 			watches:   map[string]*watch{},
+			ended:     map[string]WatchedInfo{},
 			done:      make(chan struct{}),
 			cursors:   &MemoryCursors{},
 		}
@@ -1344,12 +1348,13 @@ func (a *Agent) parkedItems() openresponses.Items {
 // startForEvents starts the run that takes what producers handed over,
 // under trig, when one may start: the agent idle and not held, no call
 // pending, the last run not ended on a terminating result, which is the
-// host's to read, and the items something a model can answer; a.mu
-// held, and held still on return. p is the producer whose event starts
+// host's to read, the host's first run, where it was asked for
+// ([WithHostFirstRun]), started, and the items something a model can
+// answer; a.mu held, and held still on return. p is the producer whose event starts
 // it, the first queued that may: the run takes p's base context, and an
 // abort of it holds p (abortHeld).
 func (a *Agent) startForEvents(p *producer, trig Trigger) (func() (*RunEnd, error), bool) {
-	if a.running || a.held || len(a.pending) > 0 || a.inbox == nil || a.inbox.closed || p.abortHeld {
+	if a.running || a.held || a.hostFirst || len(a.pending) > 0 || a.inbox == nil || a.inbox.closed || p.abortHeld {
 		return nil, false
 	}
 	if end := a.lastEnd; end != nil && end.Reason == ReasonStopped && (end.Cause == StopTerminate || end.Cause == StopPartialTerminate) {
@@ -1419,55 +1424,39 @@ func (a *Agent) kickOnce() func() {
 
 // kickEvents starts the run that takes a consented task's or source's
 // events left queued with no run to take them, waiting out a hold. It
-// clears the hub's kicking flag before the run goes, so that run's end
-// can kick again.
+// clears the hub's kicking flag in the step that starts its run or finds
+// none to start, under a.mu: so that run's end can kick again, and a
+// run's end that finds the flag set knows the kick has yet to look.
 func (a *Agent) kickEvents() {
-	kicked := false
-	defer func() {
-		if !kicked {
-			if h := a.hub0(); h != nil {
-				h.kicking.Store(false)
-			}
-		}
-	}()
 	for {
 		a.mu.Lock()
 		h := a.inbox
-		if h == nil || a.running {
+		if h == nil {
 			a.mu.Unlock()
 			return
 		}
 		trig, p, ok := h.kickTrigger(a)
-		if !ok {
-			a.mu.Unlock()
-			return
-		}
-		if a.held {
+		if ok && a.held {
 			done := h.done
 			a.mu.Unlock()
 			select {
 			case <-time.After(heldRetry):
-				continue
 			case <-done:
-				return
 			}
+			continue
 		}
-		run, ok := a.startForEvents(p, trig)
+		var run func() (*RunEnd, error)
+		if ok {
+			// Refused while a run is going, whose end kicks again.
+			run, ok = a.startForEvents(p, trig)
+		}
 		h.kicking.Store(false)
-		kicked = true
 		a.mu.Unlock()
 		if ok {
 			_, _ = run()
 		}
 		return
 	}
-}
-
-// hub0 is the agent's event hub, nil when it has none, read under a.mu.
-func (a *Agent) hub0() *eventHub {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.inbox
 }
 
 // release hands what the loop guard held of every producer but the one
