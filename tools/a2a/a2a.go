@@ -116,6 +116,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -153,9 +154,9 @@ type TaskInfo struct {
 
 // ErrAgentCanceled is what a call ends with when the remote agent ended
 // its task cancelled: the caller did not cancel it. Its text is "the
-// agent's task was canceled", and a call that had answers not yet given
+// agent's task was cancelled", and a call that had answers not yet given
 // carries them before it, so test with errors.Is.
-var ErrAgentCanceled = errors.New("the agent's task was canceled")
+var ErrAgentCanceled = errors.New("the agent's task was cancelled")
 
 // InputRequiredError is returned when the remote agent needs more input
 // before it can finish. The model sees the message. A host can resume a
@@ -174,6 +175,8 @@ type InputRequiredError struct {
 	Agent string
 	// waiting is what the task's status message waits on.
 	waiting []agentturn.WaitingCall
+	// credentials is whether the task waits on credentials (auth-required).
+	credentials bool
 	// escalated is whether the task waits on calls the agent's policy
 	// escalated to its caller ([fronta2a.MetaEscalatedCalls]), and
 	// asked the IDs of those calls: a call held beside one is waited
@@ -187,6 +190,13 @@ type InputRequiredError struct {
 // tools/agent names a child's deferred calls, call by call with the
 // arguments abbreviated: one text for a local child and a remote agent.
 func (e *InputRequiredError) Error() string {
+	if e.credentials {
+		text := "the agent needs credentials it was not given; that is for the person who set it up"
+		if e.Message != "" {
+			text += ": " + e.Message
+		}
+		return text
+	}
 	if e.escalated {
 		var calls []agentturn.WaitingCall
 		for _, w := range e.waiting {
@@ -479,16 +489,16 @@ func Answer(final *a2a.Task) openresponses.FunctionCallOutputData {
 // that answers with a message rather than the task an error saying so.
 func Steer(ctx context.Context, client *a2aclient.Client, info TaskInfo, parts ...a2a.Part) (*a2a.Task, error) {
 	if info.TaskID == "" {
-		return nil, errors.New("a2a: steer: no task")
+		return nil, errors.New("a2a: there is no task to send to")
 	}
 	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, a2a.TaskInfo{TaskID: info.TaskID, ContextID: info.ContextID}, parts...)
 	res, err := client.SendMessage(ctx, &a2a.MessageSendParams{Message: msg, Config: &a2a.MessageSendConfig{Blocking: new(bool)}})
 	if err != nil {
-		return nil, fmt.Errorf("a2a: steer: %w", err)
+		return nil, fmt.Errorf("a2a: the message was not delivered: %w", worded{unaddressed(err), err})
 	}
 	task, ok := res.(*a2a.Task)
 	if !ok {
-		return nil, fmt.Errorf("a2a: steer: the agent answered with %T, not the task", res)
+		return nil, errors.New("a2a: the agent answered with a message, not its task")
 	}
 	return task, nil
 }
@@ -671,7 +681,7 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 				// is what ended it. So is a task the call handed back,
 				// when the harness cancels it.
 				c.stop(ctx, out)
-				return agenttool.Result{}, fmt.Errorf("a2a: %w", context.Cause(ctx))
+				return agenttool.Result{}, context.Cause(ctx)
 			}
 			// The call gives up the tasks that have not ended, aborted or
 			// failed alike: its own work is stopped, a detached call's
@@ -681,7 +691,7 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 			if !errors.Is(err, agenttool.ErrTaskLost) {
 				c.leave(ctx, out)
 			}
-			return agenttool.Result{}, err
+			return agenttool.Result{}, r.plain(ctx, err)
 		}
 		if out.state != a2a.TaskStateInputRequired || out.taskID == "" || rounds >= r.inputRounds {
 			break
@@ -693,12 +703,12 @@ func (r *remote) follow(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 			if err != nil {
 				if ctx.Err() != nil {
 					c.stop(ctx, out)
-					return agenttool.Result{}, fmt.Errorf("a2a: %w", context.Cause(ctx))
+					return agenttool.Result{}, context.Cause(ctx)
 				}
 				if !errors.Is(err, agenttool.ErrTaskLost) {
 					c.leave(ctx, out)
 				}
-				return agenttool.Result{}, err
+				return agenttool.Result{}, r.plain(ctx, err)
 			}
 			if !ok {
 				break
@@ -1127,7 +1137,7 @@ func (r *remote) send(ctx context.Context, call agenttool.Call, params *a2a.Mess
 		}
 		res, err := r.client.SendMessage(ctx, params)
 		if err != nil {
-			return fmt.Errorf("a2a: %w", err)
+			return err
 		}
 		final := out.absorb(res)
 		c.learn.learn(out.contextID)
@@ -1155,7 +1165,7 @@ read:
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("a2a: %w", ctx.Err())
+			return ctx.Err()
 		case <-timer.C:
 			c.reportIfDue(ctx, out)
 		case got, ok := <-events:
@@ -1180,10 +1190,7 @@ read:
 		}
 	}
 	if !named || ctx.Err() != nil {
-		if err := cmp.Or(lost, ctx.Err()); err != nil {
-			return fmt.Errorf("a2a: %w", err)
-		}
-		return nil
+		return cmp.Or(lost, ctx.Err())
 	}
 	if settled(out.state) {
 		// Whether or not the status that settled it said Final.
@@ -1195,13 +1202,13 @@ read:
 	err := r.poll(ctx, out, c, true)
 	if err != nil && ctx.Err() == nil && !c.followed() {
 		// A followed task's error says its own cause.
-		err = fmt.Errorf("%w (reading the task after its stream was lost: %w)", err, cmp.Or(lost, errStreamClosed))
+		err = fmt.Errorf("%w (after the connection to it was lost: %w)", err, cmp.Or(lost, errStreamClosed))
 	}
 	return err
 }
 
 // errStreamClosed is a stream that ended before the task did.
-var errStreamClosed = errors.New("the stream closed before the task ended")
+var errStreamClosed = errors.New("the connection closed before the task ended")
 
 // streamed is one step of a streaming send.
 type streamed struct {
@@ -1241,7 +1248,7 @@ func (r *remote) deliver(ctx context.Context, call agenttool.Call, msg *a2a.Mess
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("a2a: %w", ctx.Err())
+			return ctx.Err()
 		case <-time.After(busyEvery):
 		}
 	}
@@ -1302,7 +1309,7 @@ func (r *remote) poll(ctx context.Context, out *outcome, c *callState, lost bool
 		if wait {
 			select {
 			case <-ctx.Done():
-				return fmt.Errorf("a2a: %w", ctx.Err())
+				return ctx.Err()
 			case <-time.After(rs.pause):
 			}
 		}
@@ -1365,7 +1372,7 @@ func (r *remote) read(ctx context.Context, id a2a.TaskID, c *callState, rs *read
 	case ctx.Err() == nil && c.followed():
 		return nil, r.lostSight(id, rs.since, err)
 	}
-	return nil, fmt.Errorf("a2a: %w", err)
+	return nil, err
 }
 
 // followed is whether the call's task is followed in the background:
@@ -1383,7 +1390,59 @@ func (o *outcome) recorded(err error, final bool) error {
 		o.recordErr = err
 		return nil
 	}
-	return fmt.Errorf("a2a: record the callee: %w", err)
+	return fmt.Errorf("%w: %w", errUnrecorded, err)
+}
+
+// errUnrecorded is a [Callee] record that could not be written.
+var errUnrecorded = errors.New("could not be recorded")
+
+// worded is an error in words a model reads, its cause found through it.
+type worded struct {
+	words string
+	cause error
+}
+
+func (w worded) Error() string { return w.words }
+func (w worded) Unwrap() error { return w.cause }
+
+// plain is err, what kept a call from its agent or a task from being
+// followed, as the call or the task ends with it: which agent and what
+// happened. The end of the call's context is nothing of the agent's, and a
+// lost task has its words already (lostSight).
+func (r *remote) plain(ctx context.Context, err error) error {
+	if errors.Is(err, agenttool.ErrTaskLost) {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	agent := "agent " + strconv.Quote(r.agentName())
+	// An HTTP refusal is no typed error of the client's.
+	is := func(typed error, status string) bool {
+		return errors.Is(err, typed) || strings.Contains(err.Error(), "unexpected HTTP status: "+status)
+	}
+	var refusal *a2a.Error
+	switch {
+	case errors.Is(err, errUnrecorded):
+		return worded{"the task of " + agent + " " + err.Error(), err}
+	case is(a2a.ErrUnauthenticated, "401"):
+		return worded{agent + " refused the message: this program is not signed in to it", err}
+	case is(a2a.ErrUnauthorized, "403"):
+		return worded{agent + " refused the message: this program is not allowed to do that", err}
+	case errors.As(err, &refusal):
+		return worded{agent + " refused the message: " + refusal.Error(), err}
+	}
+	return worded{agent + " could not be reached: " + unaddressed(err), err}
+}
+
+// unaddressed is err's text without the agent's address, whose query may
+// hold a credential.
+func unaddressed(err error) string {
+	text := err.Error()
+	if ue := (*url.Error)(nil); errors.As(err, &ue) {
+		text = strings.ReplaceAll(text, strconv.Quote(ue.URL), "its address")
+	}
+	return text
 }
 
 // outcome folds task events into a final view of the task.
@@ -1801,7 +1860,7 @@ func (o *outcome) result() (agenttool.Result, error) {
 		res.Output = output(text, files)
 		return res, nil
 	case a2a.TaskStateInputRequired, a2a.TaskStateAuthRequired:
-		ire := &InputRequiredError{TaskID: o.taskID, ContextID: o.contextID, Message: o.answer(early), waiting: waitingOn(o.taskID, o.status)}
+		ire := &InputRequiredError{TaskID: o.taskID, ContextID: o.contextID, Message: o.answer(early), waiting: waitingOn(o.taskID, o.status), credentials: o.state == a2a.TaskStateAuthRequired}
 		if o.status != nil {
 			escalated, _ := o.status.Metadata[fronta2a.MetaEscalatedCalls].([]any)
 			ire.escalated = len(escalated) > 0
@@ -1837,7 +1896,10 @@ func (o *outcome) result() (agenttool.Result, error) {
 	case a2a.TaskStateFailed:
 		return res, fmt.Errorf("the agent's task failed: %s", o.answer(early))
 	}
-	return res, fmt.Errorf("the agent's task ended in state %q", o.state)
+	if o.state == "" {
+		return res, errors.New("the agent gave no answer")
+	}
+	return res, errors.New("the agent stopped before it finished its task")
 }
 
 // fileParts converts file parts of the artifacts into content parts.

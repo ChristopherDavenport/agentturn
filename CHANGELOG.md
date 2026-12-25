@@ -7,6 +7,14 @@ versions may break the API.
 
 ## Unreleased
 
+- Changed (`tools/a2a`): the errors a model reads are in plain words. A
+  failure to reach an agent, a refusal, a sign-in failure and a record
+  that could not be written name the agent, without the `a2a: ` prefix.
+  `auth-required` says the agent needs credentials, and no protocol state
+  is printed, nor the agent's address, whose query may hold a credential.
+  `Steer`'s errors read as sentences. "canceled" is now "cancelled"
+  (`ErrAgentCanceled`'s text). Causes are still found with `errors.Is` and
+  `errors.As`.
 - Added (experimental): `Agent.WaitForWatches` waits as `WaitForTasks`
   does and also until no watch with consent is open and no queued event is
   about to start a run. `Agent.EndWatches` ends every watch with a reason

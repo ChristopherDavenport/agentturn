@@ -580,7 +580,7 @@ func TestAHandedBackTaskOutOfSightIsLostAndNotCancelled(t *testing.T) {
 				if !errors.Is(st.Err, agenttool.ErrTaskLost) || st.Status != agenttool.TaskFailed {
 					t.Fatalf("state = %+v, want failed, lost", st)
 				}
-				if strings.Contains(st.Message, "after its stream was lost") {
+				if strings.Contains(st.Message, "after the connection to it was lost") {
 					t.Errorf("message = %q, want its own cause alone", st.Message)
 				}
 				for _, want := range says {

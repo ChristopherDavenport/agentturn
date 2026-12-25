@@ -677,8 +677,8 @@ func TestTheFinalResultHoldsTheAnswersThatCameSinceTheLastBoundary(t *testing.T)
 		{"nothing unreported and no final message", true, []string{"a"}, a2a.TaskStateCompleted, "", ""},
 		{"failed keeps its text after the answers", true, []string{"a", "b"}, a2a.TaskStateFailed, "boom", "the agent's task failed: b\n\nboom"},
 		{"rejected keeps its text after the answers", true, []string{"a", "b"}, a2a.TaskStateRejected, "no", "the agent rejected the task: b\n\nno"},
-		{"canceled keeps the answers", true, []string{"a", "b"}, a2a.TaskStateCanceled, "", "b\n\nthe agent's task was canceled"},
-		{"canceled with nothing unreported", true, []string{"a"}, a2a.TaskStateCanceled, "", "the agent's task was canceled"},
+		{"canceled keeps the answers", true, []string{"a", "b"}, a2a.TaskStateCanceled, "", "b\n\nthe agent's task was cancelled"},
+		{"canceled with nothing unreported", true, []string{"a"}, a2a.TaskStateCanceled, "", "the agent's task was cancelled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out outcome
