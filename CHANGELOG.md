@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.63 - 2026-12-25
 
 - Added: `tools/a2a`'s `File` and `ContextWithFiles`: the message a call,
   or `Steer`, sends with the context carries the files after its text, as
