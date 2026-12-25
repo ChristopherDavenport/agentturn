@@ -7,6 +7,9 @@ versions may break the API.
 
 ## Unreleased
 
+- Fixed: `tools/a2a`'s `HandlerRoundTripper`, and so `WithInProcessHTTP`,
+  could end a cancelled call's response as a finished one: the caller got
+  no error where it should get its context's.
 - Changed (`tools/a2a`): the errors a model reads are in plain words. A
   failure to reach an agent, a refusal, a sign-in failure and a record
   that could not be written name the agent, without the `a2a: ` prefix.

@@ -499,6 +499,39 @@ func TestAnAbandonedInProcessRequestEndsItsHandler(t *testing.T) {
 	}
 }
 
+// TestACancelledInProcessRequestNeverReadsAsEnded pins that a caller
+// who cancels reads its context's error and not the end of the response,
+// also from a handler that returns without writing as soon as its own
+// context ends, as the SDK's streaming handler does. The two race, so it
+// is tried many times.
+func TestACancelledInProcessRequestNeverReadsAsEnded(t *testing.T) {
+	client := &http.Client{Transport: HandlerRoundTripper(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))}
+	for i := range 2000 {
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://inprocess.invalid/", http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		read := make(chan error, 1)
+		go func() {
+			_, err := io.ReadAll(resp.Body)
+			read <- err
+		}()
+		cancel()
+		if err := <-read; !errors.Is(err, context.Canceled) {
+			t.Fatalf("try %d: the body's reader got %v, want the context's error", i, err)
+		}
+		_ = resp.Body.Close()
+	}
+}
+
 // TestHandlerRoundTripperCarriesARequestAndItsResponse pins the rest of
 // the round tripper: what the handler gets of the request, what the
 // caller gets of the response, that the request's context ends when
