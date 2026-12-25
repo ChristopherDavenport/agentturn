@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.61 - 2026-12-25
 
 - Added (experimental): `Agent.WaitForWatches` waits as `WaitForTasks`
   does and also until no watch with consent is open and no queued event is
