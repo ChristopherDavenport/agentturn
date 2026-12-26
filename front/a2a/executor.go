@@ -26,7 +26,6 @@ import (
 type Executor struct {
 	cfg         agentturn.Config
 	store       ConversationStore
-	chunkSize   int
 	callerTools []*openresponses.FunctionTool
 	recorderFor RecorderFor
 	chosenBy    func(ctx context.Context, principal string) bool
@@ -104,12 +103,6 @@ type Option func(*Executor)
 // conversation waits on.
 func WithConversationStore(s ConversationStore) Option {
 	return func(e *Executor) { e.store = s }
-}
-
-// WithChunkSize sets how many bytes of assistant text are coalesced into
-// one artifact chunk. The default is [DefaultChunkSize].
-func WithChunkSize(n int) Option {
-	return func(e *Executor) { e.chunkSize = n }
 }
 
 // WithCallerTools declares function tools every caller executes itself,
@@ -1006,30 +999,40 @@ type outcome struct {
 	heldEnd *agentturn.RunEnd
 }
 
-// relay prompts the agent and streams assistant text into artifacts
-// from a subscriber, after whatever RecorderFor subscribed, and
+// relay prompts the agent and writes its assistant text to the task from a
+// subscriber, after whatever RecorderFor subscribed. An artifact is what a
+// run answers with, so a message is held until the run shows what it was:
+// text a tool of the model's is then run after is progress, the message of a
+// working status, and any other is an artifact of its own, whole, written
+// by the next turn or the run's end. A withheld or replaced message is taken
+// as an OutputGuard left it, and an aborted run writes nothing more, since
+// its canceler may have settled the task. It
 // continues it under each configuration WithHandoff returns, and,
 // under [WithDeliverWhileBusy], while a steer a caller delivered into
 // the task is still queued after a run, as a delivery's own continue
 // would. After a run that ended with an answer it waits while the
 // agent's tasks are in motion and follows the runs their late results
-// start (hold). Under a
-// configuration with an OutputGuard a message's artifact is written
-// whole from its item_end, the guard's replacement, so text the guard
-// withheld never enters the task's artifacts. A failed write aborts
-// the run through cancel and is reported on the outcome; the run's
-// own end and error are reported alongside.
+// start (hold). A failed write aborts the run through cancel and is reported
+// on the outcome; the run's own end and error are reported alongside.
 func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc, reqCtx *a2asrv.RequestContext, q eventqueue.Queue, agent *agentturn.Agent, run func(context.Context) (*agentturn.RunEnd, error), offered *offeredTools, rt *running) outcome {
 	var out outcome
-	var writer *artifactWriter
-	// guarded says the configuration running has an OutputGuard, whose
-	// item_end may carry other text than its deltas did.
-	guarded := agent.Config().OutputGuard != nil
+	// unwritten are the messages of the run not on the task yet.
+	var unwritten []string
 	fail := func(err error) {
 		if out.writeErr == nil {
 			out.writeErr = err
 		}
 		cancel()
+	}
+	// answered writes what is unwritten as the run's answers, one artifact
+	// a message.
+	answered := func() {
+		for _, text := range unwritten {
+			if err := writeArtifact(ctx, q, reqCtx, text); err != nil {
+				fail(err)
+			}
+		}
+		unwritten = nil
 	}
 	ends := &runEnds{wake: make(chan struct{}, 1)}
 	if rt != nil {
@@ -1040,45 +1043,38 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 	unsubscribe := agent.Subscribe(func(_ context.Context, ev agentturn.Event) error {
 		switch ev := ev.(type) {
 		case *agentturn.RunEnd:
+			// The canceler of an aborted run may have settled the task.
+			if ev.Reason == agentturn.ReasonAborted {
+				unwritten = nil
+			}
+			answered()
 			ends.add(ev)
 		case *agentturn.RunStart, *agentturn.TurnStart:
-			out.results = nil
+			// Another turn with no tool run since: a steer, a refused call.
+			answered()
+			// The status's text is the last answer's alone.
+			out.lastText, out.results = "", nil
+		case *agentturn.ToolDispatch:
+			// A tool of the model's runs: what it said first was progress.
+			if ev.Parent != "" || len(unwritten) == 0 {
+				return nil
+			}
+			msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: strings.Join(unwritten, "\n\n")})
+			unwritten, out.lastText = nil, ""
+			if err := q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, msg)); err != nil {
+				fail(err)
+			}
 		case *agentturn.ToolEnd:
 			if ev.Parent == "" {
 				out.results = append(out.results, ev)
 			}
-		case *agentturn.ItemStart:
-			if m, ok := ev.Item.(*openresponses.Message); ok && m.Role == openresponses.RoleAssistant {
-				writer = newArtifactWriter(q, reqCtx, e.chunkSize)
-			}
-		case *agentturn.ItemUpdate:
-			if writer == nil || guarded {
-				return nil
-			}
-			var delta string
-			switch s := ev.Stream.(type) {
-			case *openresponses.OutputTextDeltaEvent:
-				delta = s.Delta
-			case *openresponses.RefusalDeltaEvent:
-				delta = s.Delta
-			}
-			if delta != "" {
-				if err := writer.write(ctx, delta); err != nil {
-					fail(err)
-				}
-			}
 		case *agentturn.ItemEnd:
-			if m, ok := ev.Item.(*openresponses.Message); ok && m.Role == openresponses.RoleAssistant && writer != nil {
+			// A hidden or copied message a hook added is not said to the caller.
+			if m, ok := ev.Item.(*openresponses.Message); ok && m.Role == openresponses.RoleAssistant && !ev.Hidden && !ev.Copied {
 				out.lastText = m.Text()
-				if guarded {
-					if err := writer.write(ctx, messageText(m)); err != nil {
-						fail(err)
-					}
+				if text := messageText(m); text != "" {
+					unwritten = append(unwritten, text)
 				}
-				if err := writer.close(ctx); err != nil {
-					fail(err)
-				}
-				writer = nil
 			}
 		}
 		return nil
@@ -1157,7 +1153,6 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		// elicitor is the inherited one.
 		cfg := e.runConfig(inherit(next, prev), offered)
 		if err = agent.SetConfig(cfg); err == nil {
-			guarded = cfg.OutputGuard != nil
 			handed := agentturn.ContextWithTrigger(runCtx, agentturn.Trigger{Kind: "handoff", Ref: prev.Name})
 			if agentturn.CanContinue(agent.State().Transcript) {
 				end, err = agent.Continue(handed)
@@ -1504,8 +1499,7 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 				if out.watchEnded != "" {
 					// The status's text is taken below, and this answer
 					// is in no artifact yet.
-					w := newArtifactWriter(q, reqCtx, e.chunkSize)
-					if err := errors.Join(w.write(ctx, t), w.close(ctx)); err != nil {
+					if err := writeArtifact(ctx, q, reqCtx, t); err != nil {
 						return err
 					}
 				}
@@ -1515,9 +1509,11 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 			// A note beside the answer, which is in the artifacts.
 			text = out.watchEnded
 		}
-		var msg *a2a.Message
+		// Always a message, with no part when there is no text, or a caller
+		// that follows the stream keeps a progress status's for the answer.
+		msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx)
 		if text != "" {
-			msg = a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: text})
+			msg.Parts = a2a.ContentParts{a2a.TextPart{Text: text}}
 		}
 		// A run the watching outlasted gave its answer at a held status,
 		// and the stop that came with it is not said after.
@@ -1528,9 +1524,6 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 			// status message says it was cut, one with no text when the
 			// limit came before any (#314).
 			if details, err := detailsMeta(out.end.Incomplete); err == nil {
-				if msg == nil {
-					msg = a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx)
-				}
 				msg.SetMeta(MetaIncomplete, details)
 			}
 		}
@@ -1540,9 +1533,6 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 			// tell an agent that gave no answer from one that gave an
 			// empty one. A guard's stop after an answer is not told: it
 			// is the host's, as the guard's error is.
-			if msg == nil {
-				msg = a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx)
-			}
 			stopped := map[string]any{"cause": string(out.end.Cause)}
 			if !answered {
 				// The agent gave no answer: the caller is told what it
