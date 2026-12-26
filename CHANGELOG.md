@@ -7,6 +7,12 @@ versions may break the API.
 
 ## Unreleased
 
+- Fixed (`front/a2a`, `tools/a2a`): a message sent with `Steer` just as its
+  task stopped to ask was taken for the answer, and nobody followed the work
+  it started. `Steer` now marks it `MetaSteer` (`agentturn.steer`), and a
+  server under `WithDeliverWhileBusy` refuses a marked message once the task
+  takes no more. A host that answered a task's question with `Steer` sends a
+  plain message instead.
 - Added (`tools/a2a`): `WithTaskResult`: what a task a call handed back ends
   with, a task found again included, goes through a function of the host's
   first, and the task ends with what it returns. A cancelled task that ends in
