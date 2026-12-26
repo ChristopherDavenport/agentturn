@@ -687,6 +687,11 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		}
 		offered = newOfferedTools(caller)
 		agent = agentturn.New(e.runConfig(start, offered), opts...)
+		// What Tell writes through, one for the agent, which a park keeps.
+		// RecorderFor's context has it, so a run of a source it watches does.
+		tl := &teller{}
+		runCtx = context.WithValue(runCtx, tellerKey{}, tl)
+		tl.run = runCtx
 		if e.recorderFor != nil {
 			rctx, d, err := e.recorderFor(runCtx, reqCtx.ContextID, agent)
 			if d != nil {
@@ -715,7 +720,15 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	if len(approvals) > 0 || pk != nil {
 		run = func(ctx context.Context) (*agentturn.RunEnd, error) { return agent.Resume(ctx, answers...) }
 	}
+	// Tell writes to this message's queue while the run goes and to none
+	// after, so no message follows the status that ends the execution.
+	// None, and nothing to open, on a context RecorderFor did not derive
+	// from the one it was given.
+	tl, _ := runCtx.Value(tellerKey{}).(*teller)
+	tl.use(ctx, q, reqCtx)
+	defer tl.use(ctx, nil, nil)
 	out := e.relay(ctx, runCtx, cancel, reqCtx, q, agent, run, offered, rt)
+	tl.use(ctx, nil, nil)
 	if e.holdWatches {
 		// Read before closeTasks ends the watches still open.
 		out.watchEnded = watchEndedText(agent)

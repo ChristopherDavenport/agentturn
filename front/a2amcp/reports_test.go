@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/a2aproject/a2a-go/a2asrv"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -72,6 +73,9 @@ func jobsAgent(t *testing.T, release map[string]chan struct{}, jobs ...string) a
 		if err != nil {
 			return agenttool.Result{}, err
 		}
+		if err := fronta2a.Tell(ctx, "starting "+args.Job); err != nil {
+			return agenttool.Result{}, err
+		}
 		started := agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "started"}}
 		return agenttool.RunAsTask(ctx, started, func(ctx context.Context) (agenttool.Result, error) {
 			select {
@@ -95,10 +99,15 @@ func TestAHeldTasksFurtherAnswerIsAnMCPEvent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(listed) != 1 || listed[0].Name != a2atool.ReportEvent {
-		t.Fatalf("events listed = %+v, want %s", listed, a2atool.ReportEvent)
+	var names []string
+	for _, e := range listed {
+		names = append(names, e.Name)
 	}
-	first, err := remote.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent})
+	slices.Sort(names)
+	if want := []string{a2atool.ArtifactEvent, a2atool.MessageEvent}; !slices.Equal(names, want) {
+		t.Fatalf("events listed = %+v, want %s", listed, want)
+	}
+	first, err := remote.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ArtifactEvent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +139,7 @@ func TestAPlainCallEmitsNoEvent(t *testing.T) {
 	cfg := agentturn.Config{Name: "Echo", Model: &echo.Adapter{}, ModelName: "remote"}
 	remote, tool := mcpRemote(t, bridge(t, a2asrvHandler(cfg), fronta2a.AgentCard(context.Background(), cfg, "", "")))
 	ctx := context.Background()
-	first, err := remote.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent})
+	first, err := remote.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ArtifactEvent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +147,7 @@ func TestAPlainCallEmitsNoEvent(t *testing.T) {
 		t.Fatalf("result = %+v err = %v", res.Output, err)
 	}
 	time.Sleep(300 * time.Millisecond)
-	p, err := remote.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent, Cursor: first.Cursor})
+	p, err := remote.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ArtifactEvent, Cursor: first.Cursor})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +188,8 @@ func TestWithoutReportsTheFurtherAnswersAreInTheFinalResult(t *testing.T) {
 }
 
 // TestEachClientPollsOnlyItsOwnReports: two clients of one server each hold
-// a task that reports; each polls its own report and not the other's.
+// a task that reports and whose agent tells its caller where it is; each
+// polls its own reports and messages and not the other's.
 func TestEachClientPollsOnlyItsOwnReports(t *testing.T) {
 	relA := map[string]chan struct{}{"a": make(chan struct{}), "forever": make(chan struct{})}
 	srv := newServerWith(t, a2amcp.Options{PollInterval: 100 * time.Millisecond, Reports: true}, jobsAgent(t, relA, "a", "forever"))
@@ -187,11 +197,19 @@ func TestEachClientPollsOnlyItsOwnReports(t *testing.T) {
 	remoteB, toolB := connect(t, srv)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	firstA, err := remoteA.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent})
+	firstA, err := remoteA.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ArtifactEvent})
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstB, err := remoteB.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent})
+	firstB, err := remoteB.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ArtifactEvent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	toldA, err := remoteA.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.MessageEvent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	toldB, err := remoteB.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.MessageEvent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,9 +233,21 @@ func TestEachClientPollsOnlyItsOwnReports(t *testing.T) {
 	if len(gotA) != 1 || len(gotB) != 1 || idOf(gotA[0].Data) == idOf(gotB[0].Data) {
 		t.Errorf("A read %d reports (task %q), B read %d (task %q): want one each, of different tasks", len(gotA), idOf(gotA[0].Data), len(gotB), idOf(gotB[0].Data))
 	}
+	// Each agent said two things, one a job; a client reads those of its own
+	// task, by the task its report named.
+	saidA := waitEvents(t, ctx, remoteA, a2atool.MessageEvent, toldA.Cursor, 2)
+	saidB := waitEvents(t, ctx, remoteB, a2atool.MessageEvent, toldB.Cursor, 2)
+	for _, c := range []struct {
+		said []mcpclient.EventOccurrence
+		task string
+	}{{saidA, idOf(gotA[0].Data)}, {saidB, idOf(gotB[0].Data)}} {
+		if len(c.said) != 2 || idOf(c.said[0].Data) != c.task || idOf(c.said[1].Data) != c.task || !strings.Contains(string(c.said[0].Data), "starting ") {
+			t.Errorf("messages = %d, %s, want the two of task %q", len(c.said), c.said[0].Data, c.task)
+		}
+	}
 	close(relA["forever"])
 	// What a client reads carries nothing of the scope that routed it.
-	for _, ev := range append(gotA, gotB...) {
+	for _, ev := range slices.Concat(gotA, gotB, saidA, saidB) {
 		all, _ := json.Marshal(ev)
 		if strings.Contains(string(all), "a2amcp-scope") || len(ev.Meta) != 0 {
 			t.Errorf("a polled report shows the routing key: %s", all)

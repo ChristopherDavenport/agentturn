@@ -282,7 +282,7 @@ func (r *remote) askWatching(ctx context.Context, out *outcome, c *callState) (p
 				// Read once more, so an answer is not sent to a task
 				// that moved on since the last read.
 				if now, left, err := read(); err == nil && left {
-					c.absorb(out, now)
+					c.absorb(ctx, out, now)
 					return nil, false, true, nil
 				}
 			}
@@ -300,7 +300,7 @@ func (r *remote) askWatching(ctx context.Context, out *outcome, c *callState) (p
 			continue
 		}
 		withdraw()
-		c.absorb(out, now)
+		c.absorb(ctx, out, now)
 		return nil, false, true, nil
 	}
 }
@@ -504,7 +504,7 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 		defer cut(nil)
 		var out outcome
 		var err error
-		final := out.absorb(first)
+		final := c.absorb(pctx, &out, first)
 		if !final {
 			// What a task still under way held when it was found again is
 			// not a report. What one that had ended held was never told

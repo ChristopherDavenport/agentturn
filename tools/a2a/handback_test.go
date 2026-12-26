@@ -407,7 +407,7 @@ func TestATaskHandedBackAtOnceReportsAndIsSteered(t *testing.T) {
 	saidNothingLost(t, res)
 	waitFor(t, "the report", func() bool { return len(sink.events()) > 0 })
 	var report struct{ Text string }
-	if ev := sink.events()[0]; ev.Name != ReportEvent || json.Unmarshal(ev.Data, &report) != nil || report.Text != "looking" {
+	if ev := sink.events()[0]; ev.Name != ArtifactEvent || json.Unmarshal(ev.Data, &report) != nil || report.Text != "looking" {
 		t.Errorf("report = %s %s", ev.Name, ev.Data)
 	}
 	if _, err := Steer(context.Background(), client, TaskInfo{TaskID: a2a.TaskID(res.Task.ID())}, a2a.TextPart{Text: "also check the cache"}); err != nil {
