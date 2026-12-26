@@ -5,6 +5,16 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (`tools/a2a`): `WithHandBack`: where the harness takes tasks, a call
+  returns as soon as the remote agent names a task it has not settled, with
+  the A2A task as the call's task, instead of only when the task is held or
+  its stream is lost. It implies `WithTaskPermissions`. An agent whose card
+  does not stream is sent a non-blocking `message/send`, which a2a-go makes
+  blocking again for a client configured with a push config or accepted
+  output modes. A reply to such an agent's question waits for its answer.
+
 ## v0.0.63 - 2026-12-25
 
 - Added: `tools/a2a`'s `File` and `ContextWithFiles`: the message a call,
