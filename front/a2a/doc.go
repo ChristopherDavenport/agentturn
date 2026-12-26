@@ -6,9 +6,8 @@
 //
 // [Executor] implements a2asrv.AgentExecutor. Each message/send runs the
 // loop once, on an agentturn.Agent seeded with the transcript stored
-// for the message's context ID, streams assistant text as artifact
-// chunks, and ends the task from the run's reason: completed, canceled,
-// failed or, when the model called a tool the caller owns,
+// for the message's context ID, writes what it says to the task, and
+// ends the task from the run's reason: completed, canceled, failed or, when the model called a tool the caller owns,
 // input-required with the pending function_call items on the status
 // message. A run a guard stopped
 // (agentturn.StopGuard) with no answer (agentturn.RunEnd.Answer) is a
@@ -40,18 +39,28 @@
 // one as tools/agent fails a local child's, with the same account of
 // its partial work.
 //
-// A task keeps its artifacts, so under a configuration with an
-// OutputGuard the executor does not stream a message's text: it writes
-// the message's artifact whole when the message completes, from what
-// the guard left. The original text of a message the guard replaced,
-// or stopped the run on, never enters the task.
+// An artifact is what a run answers with. The text the model writes before
+// a tool of its own is run is progress: it is the message of a working
+// status, with no metadata, and no artifact. Everything else the model says
+// is an artifact, one a message, written whole: by the model's next turn
+// when no tool ran, or when the run ends, so the words before a call put to
+// the caller are kept, and the messages a run that failed had completed. A
+// message an abort or a failed stream cut off is no answer and is not sent,
+// and an aborted run writes no more artifacts. A completed status always has
+// a message, its text the last answer's and with no part where there is
+// none, so a caller that follows the stream does not keep the progress for
+// the answer.
+//
+// Under a configuration with an OutputGuard a message is taken from what the
+// guard left when the message completes: the original text of a message the
+// guard replaced, or stopped the run on, never enters the task.
 //
 // A run that a terminating tool result stopped
 // (agentturn.StopTerminate or agentturn.StopPartialTerminate) is how a
 // handoff ends the sender's part. [WithHandoff] is asked for the
 // receiver's configuration, which the executor sets on the task's
 // agent before continuing it, so the receiver answers within the same
-// task, its text streamed as the sender's was, and the record holds
+// task, its text written as the sender's was, and the record holds
 // both runs, the receiver's under a trigger of kind "handoff" naming
 // the sender. The agent attributes each reasoning item to the model
 // that produced it, so the receiver's requests leave out the sender's

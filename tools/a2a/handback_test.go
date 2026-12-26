@@ -377,11 +377,12 @@ func (saysThenWorks) CreateStream(ctx context.Context, req openresponses.Request
 	return em.Complete()
 }
 
-// TestATaskHandedBackAtOnceReportsAndIsSteered: what the agent says while
-// it works is a timed report, and Steer reaches it by the task's ID.
-func TestATaskHandedBackAtOnceReportsAndIsSteered(t *testing.T) {
-	release := make(chan struct{})
+// TestATaskHandedBackAtOnceIsSteered: Steer reaches the working agent by the
+// task's ID.
+func TestATaskHandedBackAtOnceIsSteered(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
 	work := agenttool.New("work", "works until released", func(ctx context.Context, _ struct{}) (string, error) {
+		close(entered)
 		<-release
 		return "worked", nil
 	})
@@ -395,21 +396,13 @@ func TestATaskHandedBackAtOnceReportsAndIsSteered(t *testing.T) {
 	t.Cleanup(func() { _ = client.Destroy() })
 	releaseWork := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(releaseWork)
-	tool := New(client, card, WithHandBack()).(*remote)
-	tool.reportQuiet = 50 * time.Millisecond
-	sink := &fakeSink{}
 	var local agenttool.LocalTasks
-	ctx := agenttool.ContextWithEvents(agenttool.ContextWithTasks(context.Background(), &local), sink)
-	res, err := tool.Execute(ctx, agenttool.Call{ID: "c1", Args: json.RawMessage(`{"input":"lint the repo"}`)})
+	res, err := New(client, card, WithHandBack()).Execute(agenttool.ContextWithTasks(context.Background(), &local), agenttool.Call{ID: "c1", Args: json.RawMessage(`{"input":"lint the repo"}`)})
 	if err != nil || res.Task == nil {
 		t.Fatalf("result = %+v, %v, want the task handed back", res, err)
 	}
 	saidNothingLost(t, res)
-	waitFor(t, "the report", func() bool { return len(sink.events()) > 0 })
-	var report struct{ Text string }
-	if ev := sink.events()[0]; ev.Name != ArtifactEvent || json.Unmarshal(ev.Data, &report) != nil || report.Text != "looking" {
-		t.Errorf("report = %s %s", ev.Name, ev.Data)
-	}
+	<-entered
 	if _, err := Steer(context.Background(), client, TaskInfo{TaskID: a2a.TaskID(res.Task.ID())}, a2a.TextPart{Text: "also check the cache"}); err != nil {
 		t.Fatalf("steer: %v", err)
 	}
