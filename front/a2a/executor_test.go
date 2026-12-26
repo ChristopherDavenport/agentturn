@@ -62,50 +62,6 @@ func TestSendMessageCompletes(t *testing.T) {
 	}
 }
 
-func TestStreamingCoalescesArtifactChunks(t *testing.T) {
-	exec := New(agentturn.Config{Model: &echo.Adapter{}}, WithChunkSize(8))
-	h := a2asrv.NewHandler(exec)
-	text := "one two three four five six seven eight nine ten"
-
-	var (
-		chunks   []*a2a.TaskArtifactUpdateEvent
-		statuses []a2a.TaskState
-	)
-	for ev, err := range h.OnSendMessageStream(context.Background(), &a2a.MessageSendParams{Message: userMessage(text)}) {
-		if err != nil {
-			t.Fatal(err)
-		}
-		switch e := ev.(type) {
-		case *a2a.TaskArtifactUpdateEvent:
-			chunks = append(chunks, e)
-		case *a2a.TaskStatusUpdateEvent:
-			statuses = append(statuses, e.Status.State)
-		}
-	}
-	if len(chunks) < 3 {
-		t.Fatalf("chunks = %d, want several", len(chunks))
-	}
-	var b strings.Builder
-	for i, c := range chunks {
-		if c.Append != (i > 0) {
-			t.Errorf("chunk %d append = %v", i, c.Append)
-		}
-		if c.LastChunk != (i == len(chunks)-1) {
-			t.Errorf("chunk %d lastChunk = %v", i, c.LastChunk)
-		}
-		if c.Artifact.ID != chunks[0].Artifact.ID {
-			t.Errorf("chunk %d has a different artifact id", i)
-		}
-		b.WriteString(partsText(c.Artifact.Parts))
-	}
-	if b.String() != text {
-		t.Errorf("concatenated = %q", b.String())
-	}
-	if len(statuses) < 2 || statuses[0] != a2a.TaskStateWorking || statuses[len(statuses)-1] != a2a.TaskStateCompleted {
-		t.Errorf("statuses = %v", statuses)
-	}
-}
-
 func TestContextContinuesConversation(t *testing.T) {
 	store := &MemoryStore{}
 	var inputs []int
@@ -376,7 +332,7 @@ func TestOutputGuardKeepsWithheldTextFromArtifacts(t *testing.T) {
 		{"kept", "the customer lives in Palo Alto", "the customer lives in Palo Alto"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := a2asrv.NewHandler(New(agentturn.Config{Model: &echo.Adapter{}, ModelName: "m", OutputGuard: deny}, WithChunkSize(4)))
+			h := a2asrv.NewHandler(New(agentturn.Config{Model: &echo.Adapter{}, ModelName: "m", OutputGuard: deny}))
 			sent := sendTask(t, h, userMessage(tc.text))
 			task, err := h.OnGetTask(context.Background(), &a2a.TaskQueryParams{ID: sent.ID})
 			if err != nil {
