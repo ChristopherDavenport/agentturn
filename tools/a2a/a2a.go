@@ -369,6 +369,23 @@ func WithHandBack() Option {
 	return func(r *remote) { r.handsBack, r.taskPermissions = true, true }
 }
 
+// WithTaskResult has what a task the call handed back ends with go through fn
+// first, so a harness can word how the remote agent's work ended. The task
+// ends with what fn returns: completed with its result when the error is nil,
+// failed with the error otherwise. fn is called once, when the following of
+// the task ends and before its Done is closed, for an answer, a question, a
+// failure and a lost task, of a task found again (agenttool.TaskResumer) as of
+// one handed back. It is not called for a task that was cancelled and ends in
+// an error, which stays cancelled, nor for a call that returns without handing
+// a task back. A Cancel that comes while fn runs does not stop it: a result fn
+// returns stands, and an error reads as cancelled. ctx has the values of the
+// call, or of ResumeTask, and is not cancelled. fn may read the task's state,
+// and must not wait for the task's end. An error it words wraps the one it was
+// given, so a caller still finds agenttool.ErrTaskLost in it.
+func WithTaskResult(fn func(ctx context.Context, taskID a2a.TaskID, res agenttool.Result, err error) (agenttool.Result, error)) Option {
+	return func(r *remote) { r.taskResult = fn }
+}
+
 // WithAskCaller answers a task that waits only on calls the remote
 // agent's own policy escalated to its caller, as front/a2a's
 // WithEscalation puts them (the status message's
@@ -583,8 +600,9 @@ type remote struct {
 	inputRequired InputRequired
 	// taskPermissions is [WithTaskPermissions].
 	taskPermissions bool
-	// handsBack is [WithHandBack].
-	handsBack bool
+	// handsBack is [WithHandBack], taskResult [WithTaskResult].
+	handsBack  bool
+	taskResult func(context.Context, a2a.TaskID, agenttool.Result, error) (agenttool.Result, error)
 	// waitingExpiry is [WithWaitingExpiry]; waits are the tasks left
 	// waiting on a question, by conversation, and closed says no more are
 	// kept.

@@ -65,7 +65,7 @@ func TestAStoppedRunSaysSoOnItsCompletedStatus(t *testing.T) {
 			"cause":   string(agentturn.StopMaxTurns),
 			"partial": frame + "It wrote no text.\nThe tool calls it made before it stopped:\n- work({})",
 		}},
-		{name: "at its turn limit with text", say: "so far: half", text: "so far: half", want: map[string]any{
+		{name: "at its turn limit with text", say: "so far: half", want: map[string]any{
 			"cause":   string(agentturn.StopMaxTurns),
 			"partial": frame + "The last text it wrote:\nso far: half\nThe tool calls it made after that text:\n- work({})",
 		}},

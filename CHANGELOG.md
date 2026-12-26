@@ -7,6 +7,20 @@ versions may break the API.
 
 ## Unreleased
 
+- Added (`tools/a2a`): `WithTaskResult`: what a task a call handed back ends
+  with, a task found again included, goes through a function of the host's
+  first, and the task ends with what it returns. A cancelled task that ends in
+  an error does not go through it.
+- Changed (breaking, `front/a2a`): an artifact is what a run answers with.
+  Answers arrive whole, one artifact a message, and no longer word by word.
+  Text the model writes before a tool of its own is run is the message of a
+  working status, with no metadata, and no artifact. `tools/a2a` shows that
+  text neither as progress nor in a report. A message an abort or a failed
+  stream cut off is not sent, and an aborted run writes no more artifacts.
+  A completed status always has a message, with no part when there is no
+  text, and its text is never one said before a tool ran: a run stopped at
+  its turn limit, or by a terminating tool with no output, says none where it
+  repeated that text. `WithChunkSize` and `DefaultChunkSize` are removed.
 - Changed (breaking, `tools/a2a`, `front/a2amcp`): the `agent.report` event
   is now `agent.artifact` (`ArtifactEvent`), with the same data and IDs.
   `ReportEvent` is removed: whoever reads old sessions matches the string

@@ -36,6 +36,10 @@ type remoteTask struct {
 	done chan struct{}
 	// cut ends the following of the task, with the cause.
 	cut context.CancelCauseFunc
+	// taskResult is [WithTaskResult], and ctx the following's, whose values
+	// it is called with.
+	taskResult func(context.Context, a2a.TaskID, agenttool.Result, error) (agenttool.Result, error)
+	ctx        context.Context
 
 	mu        sync.Mutex
 	state     agenttool.TaskState
@@ -347,8 +351,15 @@ func (r *remote) lostSight(id a2a.TaskID, since time.Time, err error) error {
 	return fmt.Errorf("%w: contact with agent %q was lost at %s; its task %q may still be running there and was not cancelled: %w", agenttool.ErrTaskLost, r.agentName(), since.UTC().Format(time.RFC3339), id, worded{unaddressed(err), err})
 }
 
-// end settles the task with what following it returned.
+// end settles the task with what following it returned, worded by
+// [WithTaskResult] first, outside the lock and before Done is closed.
 func (t *remoteTask) end(res agenttool.Result, err error) {
+	t.mu.Lock()
+	word := t.taskResult != nil && !(t.cancelled && err != nil)
+	t.mu.Unlock()
+	if word {
+		res, err = t.taskResult(context.WithoutCancel(t.ctx), a2a.TaskID(t.id), res, err)
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.state.Updated = time.Now()
@@ -447,6 +458,7 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 			note = fmt.Sprintf("the connection to agent %s was lost while it works on its task %q; it is followed in the background. Its answer will follow as this call's late result", strconv.Quote(r.agentName()), out.taskID)
 		}
 		t = newRemoteTask(out.taskID, cut, status)
+		t.taskResult, t.ctx = r.taskResult, fctx
 		c.task = t
 		if text != "" {
 			text += "\n\n"
@@ -497,6 +509,7 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 	}
 	pctx, cut := context.WithCancelCause(context.WithoutCancel(ctx))
 	t := newRemoteTask(id, cut, "")
+	t.taskResult, t.ctx = r.taskResult, pctx
 	// The call's Callee record is on the session's record already.
 	resumed, _ := agenttool.CallFrom(ctx)
 	c := &callState{remote: r, ep: &endpoint{}, handed: true, task: t, callID: resumed.ID, key: convKey{scope: scopeOf(ctx)}, tasks: []*task{{id: id, contextID: first.ContextID, running: true, reported: true}}}
