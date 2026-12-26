@@ -41,7 +41,8 @@ import (
 // a data part, a call's output or an approval, or declaring caller
 // tools, is refused while the task runs, since what it answers has not
 // been asked yet; a message naming a task that is not working, one
-// waiting on input among them, is served as without the option. The
+// waiting on input among them, is served as without the option, or refused
+// when it is marked [MetaSteer]. The
 // owner check applies as to any message. The steer is served by the
 // handler [Executor.RequestHandler] builds; a handler built with
 // a2asrv.NewHandler refuses it, as the A2A server refuses a second
@@ -245,16 +246,21 @@ func (e *Executor) dropOwed(contextID string, task a2a.TaskID) {
 // deliver hands msg to the running agent of the task it names, under
 // [WithDeliverWhileBusy]. It reports false, with nothing done, when
 // the task has no run in flight that still takes a steer, so the
-// message is served as any other; an error refuses the message.
+// message is served as any other; an error refuses the message, one marked
+// [MetaSteer] among them that no run takes.
 func (e *Executor) deliver(ctx context.Context, msg *a2a.Message) (bool, error) {
 	if !e.deliverBusy || msg == nil || msg.TaskID == "" {
 		return false, nil
+	}
+	var late error
+	if steer, _ := msg.Metadata[MetaSteer].(bool); steer {
+		late = a2a.NewError(a2a.ErrInvalidRequest, "the task takes no more messages for the work it was doing")
 	}
 	e.mu.Lock()
 	rt := e.running[msg.TaskID]
 	e.mu.Unlock()
 	if rt == nil {
-		return false, nil
+		return false, late
 	}
 	ctx, _, err := e.authenticated(ctx)
 	if err != nil {
@@ -269,7 +275,7 @@ func (e *Executor) deliver(ctx context.Context, msg *a2a.Message) (bool, error) 
 	open := rt.open
 	rt.mu.Unlock()
 	if !open {
-		return false, nil
+		return false, late
 	}
 	for i, part := range msg.Parts {
 		if _, ok := part.(a2a.DataPart); ok {
@@ -293,7 +299,7 @@ func (e *Executor) deliver(ctx context.Context, msg *a2a.Message) (bool, error) 
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if !rt.open {
-		return false, nil
+		return false, late
 	}
 	if left := rt.untaken(); len(left)+len(items) > MaxSteers {
 		return false, a2a.NewError(fmt.Errorf("%w: the task holds %d steers it has not taken", a2a.ErrInvalidRequest, len(left)), "the task holds as many steers as it takes; send again once it has taken one")

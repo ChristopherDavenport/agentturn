@@ -524,7 +524,9 @@ func Answer(final *a2a.Task) openresponses.FunctionCallOutputData {
 // to a task that is still working, such as the one a
 // [WithDetach] call follows, which info names: a message naming the
 // task, the steer A2A allows an agent to accept (§3.3.3), as
-// front/a2a's WithDeliverWhileBusy does. The send does not wait for the
+// front/a2a's WithDeliverWhileBusy does. It is marked for that work
+// (front/a2a's MetaSteer), so such an agent refuses it once the task has
+// ended or stopped to ask, where it would else be the answer. The send does not wait for the
 // task (§3.2.2); it returns the task as the remote agent answered with
 // it, and the call that follows the task reads the rest. A remote agent
 // that refuses a message for a working task returns its error, and one
@@ -534,6 +536,7 @@ func Steer(ctx context.Context, client *a2aclient.Client, info TaskInfo, parts .
 		return nil, errors.New("a2a: there is no task to send to")
 	}
 	msg := a2a.NewMessageForTask(a2a.MessageRoleUser, a2a.TaskInfo{TaskID: info.TaskID, ContextID: info.ContextID}, slices.Concat(parts, sentFiles(ctx))...)
+	msg.Metadata = map[string]any{fronta2a.MetaSteer: true}
 	res, err := client.SendMessage(ContextWithFiles(ctx), &a2a.MessageSendParams{Message: msg, Config: &a2a.MessageSendConfig{Blocking: new(bool)}})
 	if err != nil {
 		return nil, fmt.Errorf("a2a: the message was not delivered: %w", worded{unaddressed(err), err})

@@ -76,6 +76,12 @@ const (
 	// what the agent says to its caller on purpose ([Tell]), while it goes
 	// on working: it is not progress text and is no answer.
 	MetaMessage = "agentturn.message"
+	// MetaSteer, true on a user message that names a task, says it is for
+	// the work the task is doing (tools/a2a's Steer): under
+	// [WithDeliverWhileBusy] it is refused once the task takes no steer,
+	// and is not taken for the answer to a question the task stopped on.
+	// Without the option the mark is ignored.
+	MetaSteer = "agentturn.steer"
 )
 
 // ItemsFromMessage converts a caller's A2A message into Open Responses
