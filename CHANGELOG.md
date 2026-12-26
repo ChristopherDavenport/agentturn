@@ -7,6 +7,10 @@ versions may break the API.
 
 ## Unreleased
 
+- Added (`tools/a2a`): `WithTaskResult`: what a task a call handed back ends
+  with, a task found again included, goes through a function of the host's
+  first, and the task ends with what it returns. A cancelled task that ends in
+  an error does not go through it.
 - Changed (breaking, `front/a2a`): an artifact is what a run answers with.
   Answers arrive whole, one artifact a message, and no longer word by word.
   Text the model writes before a tool of its own is run is the message of a
