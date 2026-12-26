@@ -366,7 +366,9 @@ func (t *remoteTask) end(res agenttool.Result, err error) {
 }
 
 // handOff hands the call's task back, once, when the remote agent says
-// the task is held open: the call returns, and the task is followed on.
+// the task is held open, when the stream is lost, or under [WithHandBack]
+// as soon as the task is named: the call returns, and the task is followed
+// on.
 func (c *callState) handOff(out *outcome) {
 	if c.hand == nil || c.handed || out.taskID == "" {
 		return
@@ -381,8 +383,14 @@ func (c *callState) handOff(out *outcome) {
 	c.mu.Unlock()
 	c.handed = true
 	// The answer so far goes with the call; the reports follow from here.
+	// A reply's task holds what an earlier call gave with its question,
+	// which a hand-back at once does not give again.
+	said := out.artifactText()
+	if c.remote.handsBack && out.partial {
+		said = out.sinceReport()
+	}
 	out.markReported()
-	c.hand(out)
+	c.hand(out, said)
 }
 
 // tasked is a call where the harness takes tasks. It follows the remote
@@ -391,8 +399,9 @@ func (c *callState) handOff(out *outcome) {
 // says the task is held open for work the agent left running, or the
 // stream is lost while the task runs, when it returns the agent's answer
 // so far and hands the task back
-// (agenttool.Result.Task). The task is then followed until it ends,
-// whatever becomes of the call's context and the run: the harness owns
+// (agenttool.Result.Task). Under [WithHandBack] it hands the task back as
+// soon as the agent names one it has not settled. The task is then
+// followed until it ends, whatever becomes of the call's context and the run: the harness owns
 // waiting for it, delivers its end as the call's late result, and
 // cancels it, which sends tasks/cancel. A question the task asks after
 // that is nobody's to answer from here, and ends the call's task as
@@ -412,7 +421,7 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 	})
 	var t *remoteTask
 	handed := make(chan agenttool.Result, 1)
-	c.hand = func(out *outcome) {
+	c.hand = func(out *outcome, text string) {
 		status := "waiting on work the agent started in the background"
 		does := "waits on work it started in the background. Its answer will follow as this call's late result"
 		tasks, _ := out.heldOn["tasks"].(float64)
@@ -426,14 +435,19 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 			}
 		}
 		note := fmt.Sprintf("agent %s is still working: its task %q %s", strconv.Quote(r.agentName()), out.taskID, does)
-		if !out.held {
+		switch {
+		case out.held:
+		case r.handsBack:
+			// Handed back as soon as it was named: nothing was lost.
+			status = "followed in the background: the agent has the message and is working on it"
+			note = fmt.Sprintf("agent %s has the message and is working on it: task %q. Its answer follows by itself as this call's late result", strconv.Quote(r.agentName()), out.taskID)
+		default:
 			// The stream was lost, and nobody said what the task waits on.
 			status = "followed in the background: the connection to the agent was lost"
 			note = fmt.Sprintf("the connection to agent %s was lost while it works on its task %q; it is followed in the background. Its answer will follow as this call's late result", strconv.Quote(r.agentName()), out.taskID)
 		}
 		t = newRemoteTask(out.taskID, cut, status)
 		c.task = t
-		text := out.artifactText()
 		if text != "" {
 			text += "\n\n"
 		}

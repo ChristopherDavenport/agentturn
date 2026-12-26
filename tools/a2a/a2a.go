@@ -346,6 +346,25 @@ func WithInputRequired(fn InputRequired) Option { return func(r *remote) { r.inp
 // ends failed, saying what it waits on.
 func WithTaskPermissions() Option { return func(r *remote) { r.taskPermissions = true } }
 
+// WithHandBack has a call, where the harness takes tasks
+// (agenttool.TasksFrom), return as soon as the remote agent names a task it
+// has not settled, with the A2A task as the call's task
+// (agenttool.Result.Task), rather than only once the agent says it is held
+// or the stream is lost. What the agent answers from then on is the task's
+// result. It implies [WithTaskPermissions], since nothing is asked in a call
+// that has returned: with [WithInputRequired] the hook is not reached after
+// the hand-back. A task whose first status already asks something is not
+// handed back: the call goes on with it as without the option. Under
+// [WithBlocking] or [WithDetach], or where the harness
+// takes no tasks, it does nothing, and the call goes as without it. An agent
+// whose card does not stream is told not to block, which a2a-go overrides
+// for a client configured with a push config or accepted output modes: such
+// a call waits for the task's end, and so does a reply to a question of an
+// agent that does not stream.
+func WithHandBack() Option {
+	return func(r *remote) { r.handsBack, r.taskPermissions = true, true }
+}
+
 // WithAskCaller answers a task that waits only on calls the remote
 // agent's own policy escalated to its caller, as front/a2a's
 // WithEscalation puts them (the status message's
@@ -560,6 +579,8 @@ type remote struct {
 	inputRequired InputRequired
 	// taskPermissions is [WithTaskPermissions].
 	taskPermissions bool
+	// handsBack is [WithHandBack].
+	handsBack bool
 	// waitingExpiry is [WithWaitingExpiry]; waits are the tasks left
 	// waiting on a question, by conversation, and closed says no more are
 	// kept.
@@ -941,7 +962,7 @@ type callState struct {
 	// it left running ([fronta2a.MetaHeld]); handed is whether it was,
 	// and the call has returned with the task. Both are the following
 	// goroutine's.
-	hand   func(*outcome)
+	hand   func(out *outcome, said string)
 	handed bool
 	// key is the conversation the call is of. continued is set when its
 	// first message goes on a task left waiting, prior is that task as
@@ -1158,6 +1179,13 @@ func (r *remote) send(ctx context.Context, call agenttool.Call, params *a2a.Mess
 	// when send returns, which ends the goroutine.
 	sctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if r.handsBack && c.hand != nil && params.Message.TaskID == "" {
+		// An agent that does not stream is sent message/send, which waits
+		// for the task's end unless told not to. A message on a task that
+		// asked something waits: the task as it stands then may still show
+		// the question the message answers.
+		params.Config = &a2a.MessageSendConfig{Blocking: new(bool)}
+	}
 	events := r.stream(sctx, params)
 	named := false
 	var lost error // nil for a stream that only closed
@@ -1185,6 +1213,9 @@ read:
 				return err
 			}
 			c.start(out)
+			if r.handsBack && !settled(out.state) {
+				c.handOff(out)
+			}
 			if out.held {
 				c.onHeld(ctx, out)
 			}
