@@ -467,11 +467,11 @@ func TestOneToolServedByTwoServersReportsToEach(t *testing.T) {
 	remoteB, _ := mcpRemote(t, tool)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	firstA, err := remoteA.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent})
+	firstA, err := remoteA.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ArtifactEvent})
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstB, err := remoteB.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent})
+	firstB, err := remoteB.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ArtifactEvent})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -481,7 +481,7 @@ func TestOneToolServedByTwoServersReportsToEach(t *testing.T) {
 	close(release["a"])
 	waitReports(t, ctx, remoteA, firstA.Cursor, 1)
 	time.Sleep(200 * time.Millisecond) // a report that wrongly went to B would have arrived by now
-	p, err := remoteB.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent, Cursor: firstB.Cursor})
+	p, err := remoteB.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ArtifactEvent, Cursor: firstB.Cursor})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -495,12 +495,18 @@ func TestOneToolServedByTwoServersReportsToEach(t *testing.T) {
 // them.
 func waitReports(t *testing.T, ctx context.Context, r *mcpclient.Remote, cursor *string, n int) []mcpclient.EventOccurrence {
 	t.Helper()
+	return waitEvents(t, ctx, r, a2atool.ArtifactEvent, cursor, n)
+}
+
+// waitEvents is waitReports for the events of name.
+func waitEvents(t *testing.T, ctx context.Context, r *mcpclient.Remote, name string, cursor *string, n int) []mcpclient.EventOccurrence {
+	t.Helper()
 	var got []mcpclient.EventOccurrence
 	for deadline := time.Now().Add(15 * time.Second); len(got) < n; time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("polled %d reports, want %d", len(got), n)
 		}
-		p, err := r.PollEvents(ctx, mcpclient.PollParams{Name: a2atool.ReportEvent, Cursor: cursor})
+		p, err := r.PollEvents(ctx, mcpclient.PollParams{Name: name, Cursor: cursor})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -369,6 +369,17 @@
 // executor is closed: what the calls started is then closed with the
 // question.
 //
+// # Telling the caller
+//
+// A tool of the served agent says something to its caller in the middle of
+// the work with [Tell], and the agent goes on: the message is on a working
+// status marked [MetaMessage], which tools/a2a delivers as an event of its
+// own. It is no part of the answer and is not stored in the conversation. An
+// OutputGuard does not see it, since it is a tool call's arguments and not the
+// model's output: the host's tool policy decides what may be sent. A status
+// replaces the one before it, so a caller that polls may miss a message
+// replaced by a later status before it looked.
+//
 // # Durability
 //
 // Two stores keep what a conversation needs, and both are the host's.

@@ -33,11 +33,11 @@
 // [WithTaskPermissions]. Each time the
 // agent answers again while work it started still runs, front/a2a
 // writes another held status, and the text that arrived since the last one, the hand-off
-// before it, is emitted as a [ReportEvent] on the call's inbox
+// before it, is emitted as an [ArtifactEvent] on the call's inbox
 // (agenttool.EventsFrom), which agentturn keeps open for the task under
 // Config.Events: the calling agent reads each answer at once, and an
 // idle one is woken by it when the call's consent is not empty. The
-// event's data is the report whole and structured (see [ReportEvent]):
+// event's data is the report whole and structured (see [ArtifactEvent]):
 // the agent, the A2A task and context, the state, the text and the
 // artifacts that gained something, none of it cut: the frame the model
 // reads cuts the payload, saying so. The task's final
@@ -60,6 +60,10 @@
 // whole answer, so what such a report told is in it again; a handed-back
 // task's is what came since the last report, a timed one too. From the
 // first held status on, the reports end at held statuses alone.
+//
+// What an agent served by front/a2a says to its caller on purpose while it
+// works (its Tell) is no report: it is emitted at once as a [MessageEvent],
+// in the call as after it.
 //
 // A stream that ends before the task it named is settled is not the task's
 // end: the task is read with tasks/get at once, and then every
@@ -1165,7 +1169,7 @@ func (r *remote) send(ctx context.Context, call agenttool.Call, params *a2a.Mess
 		if err != nil {
 			return err
 		}
-		final := out.absorb(res)
+		final := c.absorb(ctx, out, res)
 		c.learn.learn(out.contextID)
 		c.detachOn(out, final)
 		if err := out.recorded(c.report(ctx, out), final); err != nil || final || !c.detached || out.taskID == "" {
@@ -1206,7 +1210,7 @@ read:
 				break read
 			}
 			named = named || got.ev.TaskInfo().TaskID != ""
-			final := c.absorb(out, got.ev)
+			final := c.absorb(ctx, out, got.ev)
 			c.learn.learn(out.contextID)
 			c.detachOn(out, final)
 			if err := out.recorded(c.report(ctx, out), final); err != nil || final {
@@ -1356,7 +1360,7 @@ func (r *remote) poll(ctx context.Context, out *outcome, c *callState, lost bool
 		if task == nil {
 			continue
 		}
-		final := c.absorb(out, task)
+		final := c.absorb(ctx, out, task)
 		if err := out.recorded(c.report(ctx, out), final); err != nil || final {
 			return err
 		}
@@ -1506,6 +1510,11 @@ type outcome struct {
 	// artifact's text a report took.
 	heldID  string
 	heldNew bool
+	// said is the message to the caller ([fronta2a.MetaMessage]) the event
+	// just absorbed brought, nil for none, and saidID the last one's ID
+	// (hear).
+	said   *a2a.Message
+	saidID string
 	// heldOn is the last held status's [fronta2a.MetaHeld] object, what
 	// it says the task waits on.
 	heldOn      map[string]any
@@ -1553,7 +1562,7 @@ func (o *outcome) answered() {
 
 // absorb applies one event and reports whether it was final.
 func (o *outcome) absorb(ev a2a.Event) bool {
-	o.heldNew = false
+	o.heldNew, o.said = false, nil
 	info := ev.TaskInfo()
 	if info.TaskID != "" {
 		o.taskID = info.TaskID
@@ -1569,7 +1578,10 @@ func (o *outcome) absorb(ev a2a.Event) bool {
 		o.state = e.Status.State
 		// The progress text is built anew from a snapshot.
 		o.rebuild = !o.quiet
-		if o.held = isHeld(e.Status); o.held {
+		if o.hear(e.Status) {
+			// What the task waits on, if anything, it still waits on.
+			o.status = nil
+		} else if o.held = isHeld(e.Status); o.held {
 			o.status = nil
 			o.noteHeld(e.Status.Message)
 		} else {
@@ -1581,6 +1593,9 @@ func (o *outcome) absorb(ev a2a.Event) bool {
 		return settled(e.Status.State)
 	case *a2a.TaskStatusUpdateEvent:
 		o.state = e.Status.State
+		if o.hear(e.Status) {
+			return e.Final
+		}
 		if o.held = isHeld(e.Status); o.held {
 			o.noteHeld(e.Status.Message)
 		} else if e.Status.Message != nil {

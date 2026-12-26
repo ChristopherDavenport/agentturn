@@ -72,6 +72,10 @@ const (
 	// them, may fail its call on it as tools/agent fails a local
 	// child's.
 	MetaStopped = "agentturn.stopped"
+	// MetaMessage, true on a working status message, says the message is
+	// what the agent says to its caller on purpose ([Tell]), while it goes
+	// on working: it is not progress text and is no answer.
+	MetaMessage = "agentturn.message"
 )
 
 // ItemsFromMessage converts a caller's A2A message into Open Responses

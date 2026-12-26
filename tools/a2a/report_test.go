@@ -340,8 +340,8 @@ func TestAHeldTasksFurtherAnswerReachesTheCallerAtOnce(t *testing.T) {
 			close(rig.release["a"])
 			de, data := rig.report(t)
 			id := rig.task.ID()
-			if de.Event.Name != ReportEvent || de.Event.ID != id+"/report/1" || de.Origin.TaskID != id || de.Origin.Tool != "worker" {
-				t.Errorf("event %s %s from %+v, want %s %s/report/1 of the call's task", de.Event.Name, de.Event.ID, de.Origin, ReportEvent, id)
+			if de.Event.Name != ArtifactEvent || de.Event.ID != id+"/report/1" || de.Origin.TaskID != id || de.Origin.Tool != "worker" {
+				t.Errorf("event %s %s from %+v, want %s %s/report/1 of the call's task", de.Event.Name, de.Event.ID, de.Origin, ArtifactEvent, id)
 			}
 			if data["text"] != "late: a done" || data["agent"] != "Worker" || data["task"] != id {
 				t.Errorf("event data = %v, want the agent's answer, its name and its task", data)
@@ -486,7 +486,7 @@ func TestAResumedTaskReportsFurtherAnswersByPolling(t *testing.T) {
 	waitFor(t, "the report", func() bool { return len(sink.events()) > 0 })
 	ev := sink.events()[0]
 	data := stringMembers(t, ev.Data)
-	if ev.Name != ReportEvent || ev.ID != rig.task.ID()+"/report/1" || data["text"] != "late: a done" {
+	if ev.Name != ArtifactEvent || ev.ID != rig.task.ID()+"/report/1" || data["text"] != "late: a done" {
 		t.Errorf("event %+v data %v, want the answer, reported once", ev, data)
 	}
 	time.Sleep(3 * MinPollInterval)
@@ -593,8 +593,8 @@ func TestReportBoundaries(t *testing.T) {
 
 	ids := map[string]bool{}
 	for _, ev := range sink.events() {
-		if ev.Name != ReportEvent || ids[ev.ID] || !strings.HasPrefix(ev.ID, "t1/report/") {
-			t.Errorf("event %s %s: want a name %s and a unique id of the task", ev.Name, ev.ID, ReportEvent)
+		if ev.Name != ArtifactEvent || ids[ev.ID] || !strings.HasPrefix(ev.ID, "t1/report/") {
+			t.Errorf("event %s %s: want a name %s and a unique id of the task", ev.Name, ev.ID, ArtifactEvent)
 		}
 		ids[ev.ID] = true
 	}
@@ -848,7 +848,7 @@ func TestACallThatIsATasksWorkReportsEveryHeldStatus(t *testing.T) {
 			rig := newReportRigWith(t, tc.consent, true, "a", "b", "forever")
 			de, data := rig.report(t)
 			id := rig.task.ID()
-			if de.Event.Name != ReportEvent || !strings.HasSuffix(de.Event.ID, "/report/1") || de.Origin.TaskID != id {
+			if de.Event.Name != ArtifactEvent || !strings.HasSuffix(de.Event.ID, "/report/1") || de.Origin.TaskID != id {
 				t.Errorf("event %s %s from %+v, want a report of the call's task %s", de.Event.Name, de.Event.ID, de.Origin, id)
 			}
 			if data["text"] != "first: started" {
@@ -1072,7 +1072,7 @@ func TestTheStructureAfterTheTextCostsTheDefaultFrameNoText(t *testing.T) {
 		t.Fatalf("events = %d, want 1", len(evs))
 	}
 	frame := func(data json.RawMessage) string {
-		item, err := agentturn.EventItem(agentturn.DeliveredEvent{Event: agenttool.EventOccurrence{ID: "x", Name: ReportEvent, Data: data}})
+		item, err := agentturn.EventItem(agentturn.DeliveredEvent{Event: agenttool.EventOccurrence{ID: "x", Name: ArtifactEvent, Data: data}})
 		if err != nil {
 			t.Fatal(err)
 		}

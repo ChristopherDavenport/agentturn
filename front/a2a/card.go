@@ -15,6 +15,7 @@ const ExtensionURI = "https://github.com/ChristopherDavenport/agentturn/front/a2
 
 const extensionDescription = "Metadata on a task's status messages: " +
 	MetaHeld + " (working, held open for background tasks or watched sources), " +
+	MetaMessage + " (working, said to the caller while it goes on), " +
 	MetaPendingCalls + " and " + MetaEscalatedCalls + " (input-required), " +
 	MetaIncomplete + ", " + MetaStopped + " and " + MetaWatchEnded + " (completed)."
 

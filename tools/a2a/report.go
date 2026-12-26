@@ -2,6 +2,7 @@ package a2a
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -37,9 +38,22 @@ import (
 // what its artifacts gain, or a minute of gains, ends a report. A status's
 // text alone makes none.
 
-// ReportEvent is the name of the event that carries one of a followed
-// remote task's further answers: a held task's, or one of an agent that
-// sends no held status. Its data is a JSON object, the report whole:
+// MessageEvent is the name of the event that carries what the remote agent
+// says to its caller on purpose while it works (front/a2a's Tell), at once,
+// in the call and after it. Its data is that of [ArtifactEvent] without
+// "artifacts": the message's text as "text", cut to fit an agent that takes
+// less, and its ID, or a fingerprint of the text of one that has none, as
+// "message_id". A message is an event and nothing else: with no inbox, or
+// when the emit fails, it is not delivered, and no result holds it. A task
+// found again reads the message its status holds, so the last one before a
+// restart may be read twice. A message is marked by
+// [fronta2a.MetaMessage]; an agent that does not mark has none.
+const MessageEvent = "agent.message"
+
+// ArtifactEvent is the name of the event that carries one of a followed
+// remote task's further answers, the report: a held task's, or one of an
+// agent that sends no held status. Its data is a JSON object, the report
+// whole:
 //
 //   - "agent": the remote agent's name, "task": the A2A task's ID and
 //     "text": the answer since the last report, whole, first in that
@@ -76,7 +90,24 @@ import (
 // status message's own text and parts are what the task waits on and are
 // no answer, so they are not carried; neither are an artifact's
 // extensions and metadata, nor the status's timestamp.
-const ReportEvent = "agent.report"
+const ArtifactEvent = "agent.artifact"
+
+// hear takes status as a message to the caller, when it is one, and reports
+// whether it was. It is just said unless its ID is the last one seen, which
+// a poll shows again.
+func (o *outcome) hear(status a2a.TaskStatus) bool {
+	if status.State != a2a.TaskStateWorking || status.Message == nil {
+		return false
+	}
+	if marked, _ := status.Message.Metadata[fronta2a.MetaMessage].(bool); !marked {
+		return false
+	}
+	// One with no ID is told apart by its text.
+	if id := cmp.Or(status.Message.ID, sigOf([]byte(partsText(status.Message.Parts)))); id != o.saidID {
+		o.said, o.saidID = status.Message, id
+	}
+	return true
+}
 
 // noteHeld applies a held status's message: what it says the task waits
 // on, and its ID. The status is a new one, the end of a report, when its
@@ -253,8 +284,10 @@ func (c *callState) timed(out *outcome) bool {
 }
 
 // absorb is out.absorb, noting for a timed report what a snapshot's
-// artifacts gained; what an artifact event gains, out notes itself.
-func (c *callState) absorb(out *outcome, ev a2a.Event) bool {
+// artifacts gained (what an artifact event gains, out notes itself) and
+// passing on what the agent just said to its caller.
+func (c *callState) absorb(ctx context.Context, out *outcome, ev a2a.Event) bool {
+	defer c.emitMessage(ctx, out)
 	if _, ok := ev.(*a2a.Task); !ok || !c.timed(out) {
 		return out.absorb(ev)
 	}
@@ -289,17 +322,26 @@ func (c *callState) reportIfDue(ctx context.Context, out *outcome) {
 	}
 }
 
-// emitReport emits what the artifacts gained since the last report, as
-// reportHeld says.
-func (c *callState) emitReport(ctx context.Context, out *outcome) {
-	sink, ok := agenttool.EventsFrom(ctx)
-	if !ok {
+// emitMessage emits the message the event just absorbed brought, if it
+// brought one with text.
+func (c *callState) emitMessage(ctx context.Context, out *outcome) {
+	if out.said == nil {
 		return
 	}
-	before, beforeParts, beforeSig := maps.Clone(out.reportedLen), maps.Clone(out.reportedParts), maps.Clone(out.reportedSig)
-	text := out.sinceReport()
-	if text == "" && len(out.gained) == 0 {
-		return
+	if text := partsText(out.said.Parts); text != "" {
+		c.emit(ctx, out, MessageEvent, fmt.Sprintf("%s/message/%s", out.taskID, out.saidID), out.saidID, text, nil)
+	}
+}
+
+// emit sends the event name of out's task on the call's inbox. forms are its
+// artifacts, from whole to least, one empty for a message: an
+// agent that takes less than the whole gets the first that fits, the text
+// cut. It reports false when nobody was told; an event the agent took none
+// of for its size counts as told.
+func (c *callState) emit(ctx context.Context, out *outcome, name, id, messageID, text string, forms ...[]map[string]any) bool {
+	sink, ok := agenttool.EventsFrom(ctx)
+	if !ok {
+		return false
 	}
 	// agent, task and text come first: the default frame cuts the compact
 	// JSON at a fixed size, and what is cut is the end, so the structure
@@ -314,34 +356,47 @@ func (c *callState) emitReport(ctx context.Context, out *outcome) {
 			State     string           `json:"state,omitempty"`
 			MessageID string           `json:"message_id,omitempty"`
 			Artifacts []map[string]any `json:"artifacts,omitempty"`
-		}{c.remote.agentName(), string(out.taskID), text, cut, out.contextID, string(out.state), out.heldID, arts})
+		}{c.remote.agentName(), string(out.taskID), text, cut, out.contextID, string(out.state), messageID, arts})
 	}
-	data, err := build(text, nil, out.gained)
-	tooLarge := false
-	if err == nil {
-		c.reports++
-		id := fmt.Sprintf("%s/report/%d", out.taskID, c.reports)
-		emit := func(data []byte) error {
-			return sink.Emit(ctx, agenttool.EventOccurrence{ID: id, Name: ReportEvent, Time: time.Now(), Data: data})
-		}
-		err = emit(data)
-		var big *agentturn.EventTooLargeError
-		if errors.As(err, &big) {
-			tooLarge = true
-			// The agent takes less than the report holds, and the report
-			// is sent all the same: the structure is described by size
-			// where it does not fit whole (a data part by its byte count,
-			// then an artifact by the count of its parts), and the text is
-			// cut to fit, saying so, rather than the report being lost.
-			for _, arts := range [][]map[string]any{out.gained, describeData(out.gained), omitParts(out.gained), nil} {
-				if cut, ok := fitReport(text, build, arts, big.Bound); ok {
-					err = emit(cut)
-					break
-				}
+	send := func(data []byte) error {
+		return sink.Emit(ctx, agenttool.EventOccurrence{ID: id, Name: name, Time: time.Now(), Data: data})
+	}
+	data, err := build(text, nil, forms[0])
+	if err != nil {
+		return false
+	}
+	err = send(data)
+	var big *agentturn.EventTooLargeError
+	if errors.As(err, &big) {
+		// The agent takes less than the event holds, and it is sent all the
+		// same: the structure is described by size where it does not fit
+		// whole (a data part by its byte count, then an artifact by the
+		// count of its parts), and the text is cut to fit, saying so, rather
+		// than the event being lost.
+		for _, form := range forms {
+			if cut, ok := fitReport(text, build, form, big.Bound); ok {
+				err = send(cut)
+				break
 			}
 		}
 	}
-	if err != nil && !tooLarge {
+	return err == nil || errors.As(err, &big)
+}
+
+// emitReport emits what the artifacts gained since the last report, as
+// reportHeld says.
+func (c *callState) emitReport(ctx context.Context, out *outcome) {
+	if _, ok := agenttool.EventsFrom(ctx); !ok {
+		return
+	}
+	before, beforeParts, beforeSig := maps.Clone(out.reportedLen), maps.Clone(out.reportedParts), maps.Clone(out.reportedSig)
+	text := out.sinceReport()
+	if text == "" && len(out.gained) == 0 {
+		return
+	}
+	c.reports++
+	if !c.emit(ctx, out, ArtifactEvent, fmt.Sprintf("%s/report/%d", out.taskID, c.reports), out.heldID, text,
+		out.gained, describeData(out.gained), omitParts(out.gained), nil) {
 		// Nobody was told: the text stays unreported, so the call's final
 		// result holds it. A report the agent took none of for its size
 		// is not held back: the marks have moved on, or every later

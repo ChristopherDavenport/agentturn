@@ -7,6 +7,24 @@ versions may break the API.
 
 ## Unreleased
 
+- Changed (breaking, `tools/a2a`, `front/a2amcp`): the `agent.report` event
+  is now `agent.artifact` (`ArtifactEvent`), with the same data and IDs.
+  `ReportEvent` is removed: whoever reads old sessions matches the string
+  `agent.report` itself. The bridge serves `agent.artifact` and no longer
+  `agent.report`.
+- Added (`front/a2a`): `Tell`: a tool of the served agent says a text to
+  the agent's caller while the agent goes on working, on a working status
+  marked `MetaMessage` (`agentturn.message`). At most 32 a task;
+  `ErrNoListener` once the task has ended or while it waits for a reply. An
+  OutputGuard does not see these, and a caller that polls may miss one a
+  later status replaced.
+- Added (`tools/a2a`): such a message is emitted at once on the call's
+  inbox as an `agent.message` event (`MessageEvent`), in the call and after
+  it, and is not in the final result. It is delivered as an event or not at
+  all: without an inbox, or when the emit fails, it is dropped. The last one
+  before a restart may be read twice.
+- Added (`front/a2amcp`): with `Reports`, the bridge serves `agent.message`
+  too, to the session whose call it was.
 - Added (`tools/a2a`): `WithHandBack`: where the harness takes tasks, a call
   returns as soon as the remote agent names a task it has not settled, with
   the A2A task as the call's task, instead of only when the task is held or

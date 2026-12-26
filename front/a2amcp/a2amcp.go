@@ -56,7 +56,7 @@ func Tool(client *a2aclient.Client, card *a2a.AgentCard, opts ...a2atool.Option)
 // mcpserver to adopt under a fresh id; [handed] reads an agent's own cancel.
 type served struct {
 	agenttool.Tool
-	events *mcpserver.EventType
+	events map[string]*mcpserver.EventType
 	scopes *scopes
 }
 
@@ -114,10 +114,10 @@ func (r *scopes) count() int {
 // Sequential keeps the tool's own answer.
 func (s *served) Sequential() bool { return agenttool.IsSequential(s.Tool) }
 
-// reports is the sink a served tool's further answers go to: the server's
-// event type.
+// reports is the sink a served tool's further answers and messages go to:
+// the server's event types, by name.
 type reports struct {
-	t      *mcpserver.EventType
+	types  map[string]*mcpserver.EventType
 	scopes *scopes
 }
 
@@ -127,14 +127,15 @@ type reports struct {
 const scopeMeta = "io.github.christopherdavenport.agentturn/a2amcp-scope"
 
 func (r reports) Emit(ctx context.Context, ev agenttool.EventOccurrence) error {
-	if ev.Name != a2atool.ReportEvent {
+	t := r.types[ev.Name]
+	if t == nil {
 		return nil
 	}
 	session, ok := mcpserver.SessionFrom(ctx)
 	if !ok {
 		return nil // a report no session's call made has no reader
 	}
-	return r.t.Emit(mcpserver.Event{ID: ev.ID, Time: ev.Time, Data: ev.Data, Meta: map[string]any{scopeMeta: r.scopes.of(session)}})
+	return t.Emit(mcpserver.Event{ID: ev.ID, Time: ev.Time, Data: ev.Data, Meta: map[string]any{scopeMeta: r.scopes.of(session)}})
 }
 
 func (reports) Gap(context.Context, string) error { return nil }
@@ -195,8 +196,9 @@ func (h *handed) State(ctx context.Context) (agenttool.TaskState, error) {
 	return st, nil
 }
 
-// reportSchema is the payload of a report ([a2atool.ReportEvent]); the
-// members after the three required are the report's optional ones.
+// reportSchema is the payload of a report ([a2atool.ArtifactEvent]) and of
+// a message ([a2atool.MessageEvent]), which has no "artifacts"; the members
+// after the three required are the optional ones.
 const reportSchema = `{"type":"object","properties":{` +
 	`"agent":{"type":"string"},"task":{"type":"string"},"text":{"type":"string"},` +
 	`"text_cut":{"type":"object"},"context_id":{"type":"string"},"state":{"type":"string"},` +
@@ -213,16 +215,18 @@ type Options struct {
 	PollInterval time.Duration
 	// Instructions is the server's guidance for whoever uses it.
 	Instructions string
-	// Reports serves the further answers of a held task as events. An
-	// agent whose task is held open for background work may answer again
-	// before the task ends; with Reports on, each such answer is emitted
-	// as an [a2atool.ReportEvent] on an emit-only, pollable event type, so
-	// a client reads it at once. Off (the default) no event type is served
-	// and the answers are in the task's final result alone: with reports
-	// off a held agent's further answers are all in the final result; with
-	// them on the final result holds only the text since the last report.
+	// Reports serves the further answers of a held task, and what an agent
+	// says to its caller while it works, as events. An agent whose task is
+	// held open for background work may answer again before the task ends;
+	// with Reports on, each such answer is emitted as an
+	// [a2atool.ArtifactEvent], and each message as an
+	// [a2atool.MessageEvent], on emit-only, pollable event types, so a
+	// client reads it at once. Off (the default) no event type is served
+	// and no message is delivered: the answers are in the call's or the
+	// task's final result alone. With reports on the final result holds only
+	// the answers since the last report.
 	//
-	// A client polls only the reports of calls its own session made.
+	// A client polls only the events of calls its own session made.
 	Reports bool
 }
 
@@ -230,10 +234,11 @@ type Options struct {
 // tool hands back a task is answered with an MCP task, and a question a
 // tool asks its elicitor during a call reaches the client as an
 // elicitation. A session that ends has the tasks waiting for its reply
-// cancelled. Reports are served only
-// with [Options.Reports]: then the server also serves one emit-only,
-// pollable event type, [a2atool.ReportEvent], on which each tool emits the
-// further answers of a held task. Without it no events are served.
+// cancelled. Events are served only
+// with [Options.Reports]: then the server also serves two emit-only,
+// pollable event types, [a2atool.ArtifactEvent], on which each tool emits
+// the further answers of a held task, and [a2atool.MessageEvent], on which
+// it emits what its agent says to the caller. Without it none are served.
 func NewServer(name, version string, o Options, tools ...agenttool.Tool) (*sdk.Server, error) {
 	mo := mcpserver.Options{Instructions: o.Instructions}
 	s, err := mo.NewServer(name, version)
@@ -247,7 +252,7 @@ func NewServer(name, version string, o Options, tools ...agenttool.Tool) (*sdk.S
 	if scopesHook != nil {
 		scopesHook(sc)
 	}
-	var typ *mcpserver.EventType
+	var types map[string]*mcpserver.EventType
 	if o.Reports {
 		ev, err := mcpserver.AddEvents(s, mcpserver.EventsOptions{
 			// A client polls only the reports of calls its own session
@@ -262,33 +267,39 @@ func NewServer(name, version string, o Options, tools ...agenttool.Tool) (*sdk.S
 		if err != nil {
 			return nil, err
 		}
-		typ, err = ev.Register(mcpserver.EventDef{
-			Name:          a2atool.ReportEvent,
-			Description:   "A held A2A task's further answer, while it still waits on background work of its agent.",
-			EmitOnly:      true,
-			Delivery:      []string{mcpserver.DeliveryPoll},
-			PayloadSchema: json.RawMessage(reportSchema),
-			Match: func(c mcpserver.EventContext, ev mcpserver.Event, _ json.RawMessage) bool {
-				scope, _ := ev.Meta[scopeMeta].(string)
-				return c.Principal != "" && scope == c.Principal
-			},
-			Transform: func(_ mcpserver.EventContext, ev mcpserver.Event, _ json.RawMessage) (mcpserver.Event, error) {
-				meta := maps.Clone(ev.Meta)
-				delete(meta, scopeMeta)
-				if len(meta) == 0 {
-					meta = nil
-				}
-				ev.Meta = meta
-				return ev, nil
-			},
-		})
-		if err != nil {
-			return nil, err
+		types = map[string]*mcpserver.EventType{}
+		for _, e := range [][2]string{
+			{a2atool.ArtifactEvent, "A held A2A task's further answer, while it still waits on background work of its agent."},
+			{a2atool.MessageEvent, "What a task's A2A agent says to its caller while it goes on working."},
+		} {
+			types[e[0]], err = ev.Register(mcpserver.EventDef{
+				Name:          e[0],
+				Description:   e[1],
+				EmitOnly:      true,
+				Delivery:      []string{mcpserver.DeliveryPoll},
+				PayloadSchema: json.RawMessage(reportSchema),
+				Match: func(c mcpserver.EventContext, ev mcpserver.Event, _ json.RawMessage) bool {
+					scope, _ := ev.Meta[scopeMeta].(string)
+					return c.Principal != "" && scope == c.Principal
+				},
+				Transform: func(_ mcpserver.EventContext, ev mcpserver.Event, _ json.RawMessage) (mcpserver.Event, error) {
+					meta := maps.Clone(ev.Meta)
+					delete(meta, scopeMeta)
+					if len(meta) == 0 {
+						meta = nil
+					}
+					ev.Meta = meta
+					return ev, nil
+				},
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	wrapped := make([]agenttool.Tool, len(tools))
 	for i, tl := range tools {
-		wrapped[i] = &served{Tool: tl, events: typ, scopes: sc}
+		wrapped[i] = &served{Tool: tl, events: types, scopes: sc}
 	}
 	if err := mo.AddTools(s, wrapped...); err != nil {
 		return nil, err
