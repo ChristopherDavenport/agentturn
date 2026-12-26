@@ -380,6 +380,54 @@ func TestAnAnswerAtOnceIsNoSteer(t *testing.T) {
 	}
 }
 
+// TestALateSteerIsNoAnswer pins a steer (MetaSteer) that arrives once the
+// task has stopped, on a question or for good: it is refused, from the write
+// of the status on, and the question still waits for its answer.
+func TestALateSteerIsNoAnswer(t *testing.T) {
+	exec := New(agentturn.Config{Model: callsThenDone{"remote"}}, WithDeliverWhileBusy(), WithCallerTools(remoteTool))
+	h := exec.RequestHandler()
+	task := sendTask(t, h, userMessage("go"))
+	if task.Status.State != a2a.TaskStateInputRequired {
+		t.Fatalf("the task is %s, want it asking", task.Status.State)
+	}
+	steer := func() *a2a.Message {
+		msg := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.TextPart{Text: "also this"})
+		msg.Metadata = map[string]any{MetaSteer: true}
+		return msg
+	}
+	late := func(when string) {
+		t.Helper()
+		if _, err := h.OnSendMessage(context.Background(), &a2a.MessageSendParams{Message: steer()}); !errors.Is(err, a2a.ErrInvalidRequest) {
+			t.Errorf("a steer of the task %s = %v, want it refused", when, err)
+		}
+	}
+	late("that asks")
+	if got := finalOrAsking(t, h, task.ID); got.Status.State != a2a.TaskStateInputRequired {
+		t.Fatalf("the refused steer left the task %s", got.Status.State)
+	}
+	calls, _ := task.Status.Message.Metadata[MetaPendingCalls].([]any)
+	answer := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.DataPart{Data: map[string]any{"type": "function_call_output", "call_id": calls[0], "output": "found"}})
+	if got := sendAnswer(t, h, answer); got.Status.State != a2a.TaskStateCompleted {
+		t.Fatalf("the answered task is %s", got.Status.State)
+	}
+	late("that ended")
+	// As the question is written, before the execution has returned.
+	var atOnce error
+	q := atWrite{on: func(ev a2a.Event) {
+		if status, ok := ev.(*a2a.TaskStatusUpdateEvent); ok && status.Status.State == a2a.TaskStateInputRequired {
+			msg := steer()
+			msg.TaskID = "t1"
+			_, atOnce = exec.deliver(context.Background(), msg)
+		}
+	}}
+	if err := exec.Execute(context.Background(), &a2asrv.RequestContext{Message: userMessage("go"), TaskID: "t1", ContextID: "c1"}, q); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(atOnce, a2a.ErrInvalidRequest) {
+		t.Errorf("a steer as the question is written = %v, want it refused", atOnce)
+	}
+}
+
 // finalOrAsking polls h until task is final or waits on input.
 func finalOrAsking(t *testing.T, h a2asrv.RequestHandler, id a2a.TaskID) *a2a.Task {
 	t.Helper()
