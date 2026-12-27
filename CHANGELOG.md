@@ -44,6 +44,11 @@ versions may break the API.
   its message, with the A2A task, as `session`, `call` and `task`. Without the
   option none is sent and a caller's is dropped. It says nothing of who may
   decide an approval, which stays `WithChosenBy`.
+- Changed (`front/a2a`), behaviour: of several messages the model writes before a
+  tool runs each is the message of a working status of its own, with its own
+  origin, as each answer is an artifact of its own. They were joined in one. A
+  caller that reads the task rather than its stream sees the last as the status
+  and the others in the history.
 - Added (`session`): `Recorder.Judged` writes that another session judged this
   one, or an entry of it, as the `judged_by` link, where `Annotate` writes its
   entries.

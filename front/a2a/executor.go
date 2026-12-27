@@ -1045,7 +1045,7 @@ type unsaid struct {
 // subscriber, after whatever RecorderFor subscribed. An artifact is what a
 // run answers with, so a message is held until the run shows what it was:
 // text a tool of the model's is then run after is progress, the message of a
-// working status, and any other is an artifact of its own, whole, written
+// working status of its own, and any other is an artifact of its own, whole, written
 // by the next turn or the run's end. A withheld or replaced message is taken
 // as an OutputGuard left it, and an aborted run writes nothing more, since
 // its canceler may have settled the task. It
@@ -1067,19 +1067,22 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		}
 		cancel()
 	}
-	// answered writes what is unwritten as the run's answers, one artifact
-	// a message.
-	answered := func() {
+	// each writes what is unwritten, a message at a time with its origin.
+	each := func(write func(text string, origin map[string]any) error) {
 		for _, m := range unwritten {
 			if m.origin == nil {
 				// Recorded since, once its stream had named the response.
 				m.origin = from.of(m.ctx, m.item)
 			}
-			if err := writeArtifact(ctx, q, reqCtx, m.text, m.origin); err != nil {
+			if err := write(m.text, m.origin); err != nil {
 				fail(err)
 			}
 		}
 		unwritten = nil
+	}
+	// answered writes what is unwritten as the run's answers.
+	answered := func() {
+		each(func(text string, origin map[string]any) error { return writeArtifact(ctx, q, reqCtx, text, origin) })
 	}
 	ends := &runEnds{wake: make(chan struct{}, 1)}
 	if rt != nil {
@@ -1106,17 +1109,12 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 			if ev.Parent != "" || len(unwritten) == 0 {
 				return nil
 			}
-			msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx)
-			text := make([]string, len(unwritten))
-			for i, m := range unwritten {
-				text[i] = m.text
-				setOrigin(msg, m.origin)
-			}
-			msg.Parts = a2a.ContentParts{a2a.TextPart{Text: strings.Join(text, "\n\n")}}
-			unwritten, out.lastText = nil, ""
-			if err := q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, msg)); err != nil {
-				fail(err)
-			}
+			out.lastText = ""
+			each(func(text string, origin map[string]any) error {
+				msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: text})
+				setOrigin(msg, origin)
+				return q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, msg))
+			})
 		case *agentturn.ToolEnd:
 			if ev.Parent == "" {
 				out.results = append(out.results, ev)

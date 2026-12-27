@@ -130,7 +130,7 @@ func TestAnArtifactIsAnAnswer(t *testing.T) {
 	}{
 		{name: "text, tools, text",
 			steps: []step{{says: []string{"looking", "closely"}, calls: []string{"work", "work"}}, {says: []string{"done"}}},
-			want:  []string{"working looking\n\nclosely", "told", "told", "artifact done", "completed done"}},
+			want:  []string{"working looking", "working closely", "told", "told", "artifact done", "completed done"}},
 		{name: "two messages in one answer",
 			steps: []step{{says: []string{"one", "two"}}},
 			want:  []string{"artifact one", "artifact two", "completed two"}},

@@ -125,6 +125,39 @@ func TestOriginsCrossAConnectionTheHostSaysSoOf(t *testing.T) {
 	}
 }
 
+// recordedLate is a recorder that holds a message only once it was asked for it
+// before, as one does whose response was named after its items ended. The entry
+// of a message is its text.
+type recordedLate struct {
+	mu    sync.Mutex
+	asked map[string]bool
+}
+
+func (*recordedLate) SessionOf(context.Context) string { return "agents-session" }
+func (r *recordedLate) EntryOf(_ context.Context, item openresponses.Item) (string, bool) {
+	m, ok := item.(*openresponses.Message)
+	if !ok {
+		return "", false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	held := r.asked[m.Text()]
+	r.asked[m.Text()] = true
+	return m.Text(), held
+}
+
+// Each message said before a tool runs has a status, and so an origin, of its
+// own, found though the message ended before it was recorded.
+func TestEachProgressMessageHasItsOwnOrigin(t *testing.T) {
+	model := &played{steps: []step{{says: []string{"looking", "closely"}, calls: []string{"say"}}, {says: []string{"done"}}}}
+	rig := newOriginRig(model, false, &recordedLate{asked: map[string]bool{}}, WithOrigins(func(context.Context, string) bool { return true }))
+	got := rig.said(t, "a", userMessage("go"))
+	want := []string{"working agents-session/looking", "working agents-session/closely", "working", "artifact agents-session/done", "completed"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("said %q, want %q", got, want)
+	}
+}
+
 // What a caller says of its origin is data: only short strings are kept.
 func TestACallersOriginThatIsNoneIsDropped(t *testing.T) {
 	all := WithOrigins(func(context.Context, string) bool { return true })

@@ -40,8 +40,8 @@
 // its partial work.
 //
 // An artifact is what a run answers with. The text the model writes before
-// a tool of its own is run is progress: it is the message of a working
-// status, with no metadata, and no artifact. Everything else the model says
+// a tool of its own is run is progress: each message is that of a working
+// status, with no metadata but its origin ([WithOrigins]), and no artifact. Everything else the model says
 // is an artifact, one a message, written whole: by the model's next turn
 // when no tool ran, or when the run ends, so the words before a call put to
 // the caller are kept, and the messages a run that failed had completed. A
