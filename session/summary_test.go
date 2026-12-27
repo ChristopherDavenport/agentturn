@@ -19,7 +19,11 @@ import (
 // scribe reasons, calls slow when told "work" and otherwise answers, as an
 // adapter that runs Present, a fold's under an issuer of its own; it keeps the request of each fold as the fold
 // made it.
-type scribe struct{ folds []openresponses.Request }
+type scribe struct {
+	folds []openresponses.Request
+	// mute says nothing of what it sent in place of an item.
+	mute bool
+}
 
 func (m *scribe) CreateStream(ctx context.Context, req openresponses.Request, sink openresponses.EventSink) error {
 	fold, issuer := compact.IsFold(ctx), "scribe"
@@ -37,7 +41,9 @@ func (m *scribe) CreateStream(ctx context.Context, req openresponses.Request, si
 		}
 	}
 	resp := openresponses.NewResponse(req)
-	openresponses.SetResponsePresentations(resp, made)
+	if !m.mute {
+		openresponses.SetResponsePresentations(resp, made)
+	}
 	em := openresponses.NewEmitter(sink, resp)
 	if !fold {
 		r, err := em.Reasoning()
@@ -125,8 +131,10 @@ func TestACompactionsRequestVerifies(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name string
-		// server folds through the compaction endpoint.
+		// server folds through the compaction endpoint, and mute has no
+		// presentation in force.
 		server  bool
+		mute    bool
 		media   string
 		tool    agenttool.Tool
 		opts    []compact.Option
@@ -222,6 +230,12 @@ func TestACompactionsRequestVerifies(t *testing.T) {
 					t.Errorf("request = %+v", c.Request)
 				}
 			}},
+		{name: "a server's compaction of an event nothing says the form of", server: true, mute: true, tool: emitting(t, `{"path":"a.go"}`), foldAt: []int{2}, want: []error{agentsession.ErrNoHash},
+			check: func(t *testing.T, s *agentsession.Session, c *agentsession.CompactionEntry, cx agentsession.Context) {
+				if ps := presentationsOf(s); len(ps) != 0 {
+					t.Errorf("presentations = %+v, want none: what was offered is not known to be sent", ps)
+				}
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -235,7 +249,7 @@ func TestACompactionsRequestVerifies(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			model := &scribe{}
+			model := &scribe{mute: tc.mute}
 			if tc.tool == nil {
 				tc.tool = agenttool.NewFunc("slow", "", nil, func(context.Context, agenttool.Call) (agenttool.Result, error) {
 					return agenttool.Text("worked"), nil

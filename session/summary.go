@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/ChristopherDavenport/agentsession"
+	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/agentturn/compact"
 	"github.com/ChristopherDavenport/openresponses"
 )
@@ -55,6 +57,11 @@ func (w *writer) summaryRequest(ctx context.Context, f compact.Fold, split int) 
 		return nil, err
 	}
 
+	if k := w.unsaid(f, req.Input[:n], ids); k >= 0 {
+		slog.Warn("session: a fold's request has no hash: a server's compaction does not say in what form it was sent an event, and no presentation in force does", "session", w.id, "response", f.ResponseID, "index", k)
+		return out, nil
+	}
+
 	hash, err := w.hashOf(req, sent)
 	if err != nil {
 		return nil, err
@@ -78,6 +85,25 @@ func (w *writer) summaryRequest(ctx context.Context, f compact.Fold, split int) 
 	why := divergence(have, want)
 	slog.Warn("session: a fold's request has no hash: the path does not rebuild it", "session", w.id, "response", f.ResponseID, "index", why.Index, "sent", why.Sent, "recorded", why.Recorded, "error", err)
 	return out, nil
+}
+
+// unsaid is the first position of a server's compaction's input that holds
+// an event nothing says the form of, -1 for none: no provider takes an event
+// as it is, and the answer of a compaction endpoint has no place to say what
+// was sent, so a presentation in force has to. Any other fold's adapter says.
+func (w *writer) unsaid(f compact.Fold, input openresponses.Items, ids []string) int {
+	if f.Added > 0 {
+		return -1
+	}
+	for k, item := range input {
+		if t := item.ItemType(); t != agenttool.EventItemType && t != agenttool.EventGapItemType {
+			continue
+		}
+		if !slices.ContainsFunc(w.forced, func(p *forcedPresentation) bool { return slices.Contains(p.entry.Of, ids[k]) }) {
+			return k
+		}
+	}
+	return -1
 }
 
 // notSent is, for a fold's context that omit cannot describe, the omit
