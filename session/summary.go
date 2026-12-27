@@ -66,8 +66,9 @@ func (w *writer) summaryRequest(ctx context.Context, f compact.Fold, split int) 
 	if err != nil {
 		return nil, err
 	}
-	// The store holds the session being written, so this reads no file, as
-	// [Recorder.peek] would.
+	// A store that keeps the sessions it has open, as jsonl, cas and sqlite
+	// do, gives the one being written and reads nothing, where [Recorder.peek]
+	// would read it again. One that keeps none reads it on every fold.
 	s, err := w.rec.store.Open(ctx, w.id)
 	if err != nil {
 		return nil, fmt.Errorf("session: open for fold: %w", err)

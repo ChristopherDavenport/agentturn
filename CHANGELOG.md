@@ -7,6 +7,14 @@ versions may break the API.
 
 ## Unreleased
 
+- Added (`session`): an event's item names in `from_link` the link of the agent
+  whose words it gives, by the URL and task of a2a-mcp's record, and so does the
+  output of a call that read or cancelled the work another call began. It does
+  whether or not the record has origins, so an agent elsewhere, which gives
+  none, is traced to its link too. A record that says no more than that is no
+  longer kept as a custom entry. The trigger of such an event names the URL and
+  the task as its member `callee`. It needs the agentsession version whose
+  `from_link` names a `subsession` link (format 0.28).
 - Added (`session`): a compaction records the request that wrote its summary
   (agentsession RFC 0001, format 0.28), so a reader rebuilds it from the path and
   `Session.Verify` checks it: its settings, the summary prompt, and as `omit` the

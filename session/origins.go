@@ -105,71 +105,115 @@ func triggerMember(t *agentsession.Trigger, name string) (s string) {
 	return s
 }
 
-// converge keeps refs for the output of the call callID that comes next:
-// by session, since a writer made for one record is dropped after it.
-func (w *writer) converge(callID string, refs []agentsession.EntryRef) {
-	if len(refs) == 0 || callID == "" {
+// words is what a record says of the agent whose words an output or an event
+// gives.
+type words struct {
+	// refs are the entries of the agent's own session they were written in,
+	// for the item's parents.
+	refs []agentsession.EntryRef
+	// link is the link of the agent, for the item's from_link, nil when the
+	// path holds none.
+	link *agentsession.LinkEntry
+}
+
+// calleeMember is the member of an input's trigger that names the callee whose
+// words the input holds, by the url and the task of its link: the recorder puts
+// it there, so an input owed across a restart names the link too.
+const calleeMember = "callee"
+
+// calleeName is the value of a [calleeMember].
+type calleeName struct {
+	URL  string `json:"url"`
+	Task string `json:"task"`
+}
+
+// converge keeps said for the output of the call callID that comes next: by
+// session, since a writer made for one record is dropped after it. The link of
+// the call itself is none for its output, which a reader finds by the call.
+func (w *writer) converge(callID string, said words) {
+	if said.link != nil && said.link.CallID == callID {
+		said.link = nil
+	}
+	if len(said.refs) == 0 && said.link == nil || callID == "" {
 		return
 	}
 	if w.rec.converging == nil {
-		w.rec.converging = map[[2]string][]agentsession.EntryRef{}
+		w.rec.converging = map[[2]string]words{}
 	}
 	at := [2]string{w.id, callID}
-	for _, r := range refs {
-		if !slices.Contains(w.rec.converging[at], r) {
-			w.rec.converging[at] = append(w.rec.converging[at], r)
+	kept := w.rec.converging[at]
+	for _, r := range said.refs {
+		if !slices.Contains(kept.refs, r) {
+			kept.refs = append(kept.refs, r)
 		}
 	}
+	if said.link != nil {
+		kept.link = said.link
+	}
+	w.rec.converging[at] = kept
 }
 
 // converged takes what [writer.converge] keeps for item, an output that
 // carries what its call returned: not an interim one, whose task may have
 // ended before it is written.
-func (w *writer) converged(item openresponses.Item) []agentsession.EntryRef {
+func (w *writer) converged(item openresponses.Item) words {
 	out, ok := item.(*openresponses.FunctionCallOutput)
 	if !ok {
-		return nil
+		return words{}
 	}
 	if _, interim := agentsession.InterimOf(out); interim {
-		return nil
+		return words{}
 	}
 	at := [2]string{w.id, out.CallID}
-	refs := w.rec.converging[at]
+	said := w.rec.converging[at]
 	delete(w.rec.converging, at)
-	return refs
+	return said
 }
 
-// arrived sets in.parents, for an input about to be written as queued:
-// what a late output's call was told of its origin, or, for an event, what
-// the emitter's record says, which is written as a record of the emitting
-// call, or for a watched source's of the call it tells of, and taken off the
-// trigger.
+// arrived sets in.parents and the [calleeMember] of its trigger, for an input
+// about to be written as queued: what a late output's call was told of whose
+// words it returned, or, for an event, what the emitter's record says, which is
+// written as a record of the emitting call, or for a watched source's of the
+// call it tells of, and taken off the trigger.
 func (w *writer) arrived(ctx context.Context, in *inboxItem) error {
-	in.parents = append(in.parents, w.converged(in.item)...)
+	said := w.converged(in.item)
+	in.parents = append(in.parents, said.refs...)
 	if in.trigger == nil {
 		return nil
 	}
-	raw, ok := in.trigger.Unknown[eventRecordMember]
-	if !ok || in.trigger.Kind != agentturn.TriggerToolEvent && in.trigger.Kind != agentturn.TriggerSourceEvent {
+	if raw, ok := in.trigger.Unknown[eventRecordMember]; ok && (in.trigger.Kind == agentturn.TriggerToolEvent || in.trigger.Kind == agentturn.TriggerSourceEvent) {
+		in.trigger = in.trigger.Clone()
+		delete(in.trigger.Unknown, eventRecordMember)
+		var err error
+		if said, err = w.told(ctx, in.trigger, raw); err != nil {
+			return err
+		}
+		in.parents = append(in.parents, said.refs...)
+	}
+	if said.link == nil {
 		return nil
 	}
 	in.trigger = in.trigger.Clone()
-	delete(in.trigger.Unknown, eventRecordMember)
+	return in.trigger.SetMember(calleeMember, calleeName{URL: said.link.URL, Task: said.link.Task})
+}
+
+// told writes the emitter's record of an event that arrived under by, and
+// returns what it says of the event's words.
+func (w *writer) told(ctx context.Context, by *agentsession.Trigger, raw json.RawMessage) (words, error) {
 	var rec struct {
 		NS   string          `json:"ns"`
 		Data json.RawMessage `json:"data"`
 	}
 	if json.Unmarshal(raw, &rec) != nil || rec.NS == "" {
-		return nil
+		return words{}, nil
 	}
 	callID, own := w.toldOf(rec.NS, rec.Data), true
-	if in.trigger.Kind == agentturn.TriggerToolEvent {
-		callID = w.heldCall(in.trigger.Ref)
-		own = callID == in.trigger.Ref
+	if by.Kind == agentturn.TriggerToolEvent {
+		callID = w.heldCall(by.Ref)
+		own = callID == by.Ref
 	}
-	_, refs, err := w.record(ctx, rec.NS, rec.Data, callID, own)
-	in.parents = append(in.parents, refs...)
-	return err
+	_, said, err := w.record(ctx, rec.NS, rec.Data, callID, own)
+	return said, err
 }
 
 // toldOf is the call a watched source's record is of, "" for none: a source

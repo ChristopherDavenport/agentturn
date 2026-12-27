@@ -373,9 +373,19 @@
 //     and its record is taken as one of the call linked to the record's URL
 //     and task: a host that watches a source takes a record from it only where
 //     it would name its tools (mcpclient's WithRecords).
+//   - whose words an event gives, or the output of a call that reached no
+//     agent itself, such as a read or a cancel of the task another call began:
+//     the item's from_link names the link on the path to the URL and task of
+//     a2a-mcp's record (format 0.28), under the same conditions and whether or
+//     not the record has origins and they are accepted. So the words of an
+//     agent elsewhere, which gives none, lead to its link, where the trail
+//     ends. The trigger of a queued input names the URL and the task as its
+//     member "callee", so one owed across a restart names the link too. A
+//     record that says no more is not written. One whose agent has no link
+//     stays the custom entry it was, where the trail ends.
 //   - a peer's late result: an input that arrived under
 //     agentturn.CalleeTrigger, a detached tools/a2a call's answer the
-//     host delivered, is written with format 0.14's from_link naming
+//     host delivered, is written with from_link naming
 //     the latest peer link of that call on the path, to the task the
 //     trigger names when it names one, and none when there is no such
 //     link. The trigger rides on the queued entry, so an input owed
@@ -1045,9 +1055,9 @@ type Recorder struct {
 	now      func() time.Time
 	// calleeTools are the tools [WithCalleeTools] names.
 	calleeTools map[string]bool
-	// converging holds, by session and call, the entries of an agent's own
-	// session the call's next output converges ([writer.converge]).
-	converging map[[2]string][]agentsession.EntryRef
+	// converging holds, by session and call, whose words the call's next
+	// output gives ([writer.converge]).
+	converging map[[2]string]words
 	// blobs is the writer [WithMedia] names, nil for the store's; stored
 	// holds the hash of each blob put, so a blob is stored once however
 	// many items name it.
@@ -1703,6 +1713,8 @@ type callRecord struct {
 	ranEntry string
 	// ranParents are the parents of ranEntry, when it is this session's.
 	ranParents []agentsession.EntryRef
+	// ranLink is its from_link.
+	ranLink    string
 	childOff   string
 	calleesOff []agentsession.CalleeLink
 	// ranSession is the session holding ranEntry when it is not this
@@ -4230,8 +4242,8 @@ func (r *Recorder) write(ctx context.Context, ns string, data any, about string,
 		// A link names the call that wrote the record, not one whose
 		// tool made it through agentturn.Invoke.
 		call, ok := agenttool.CallFrom(ctx)
-		id, refs, err := w.record(context.WithoutCancel(ctx), ns, raw, callID, ok && call.ID == callID)
-		w.converge(callID, refs)
+		id, said, err := w.record(context.WithoutCancel(ctx), ns, raw, callID, ok && call.ID == callID)
+		w.converge(callID, said)
 		return id, err
 	}
 	return w.append(context.WithoutCancel(ctx), &agentsession.CustomEntry{NS: ns, Data: raw, CallID: callID})
@@ -4790,6 +4802,7 @@ func (w *writer) seedCalls(ctx context.Context, s *agentsession.Session, calls [
 		ranEntry, childOff := "", ""
 		var calleesOff []agentsession.CalleeLink
 		var ranParents []agentsession.EntryRef
+		ranLink := ""
 		if c.Output == nil && len(c.Dispatches) == 0 {
 			at, d, err := o.dispatchOff(s, c.Entry.ID)
 			if err != nil {
@@ -4822,12 +4835,15 @@ func (w *writer) seedCalls(ctx context.Context, s *agentsession.Session, calls [
 					calleesOff = calleesAt(at, ranEntry, d.ID, c.ID())
 					if e, ok := at.Entry(ranEntry); ok {
 						ranParents = e.Base().Parents
+						if ie, ok := e.(*agentsession.ItemEntry); ok {
+							ranLink = ie.FromLink
+						}
 					}
 				}
 			}
 		}
 		rec := callRecordOf(c, s.Header(), off)
-		rec.ranEntry, rec.childOff, rec.calleesOff, rec.ranParents = ranEntry, childOff, calleesOff, ranParents
+		rec.ranEntry, rec.childOff, rec.calleesOff, rec.ranParents, rec.ranLink = ranEntry, childOff, calleesOff, ranParents, ranLink
 		rec.ranSession, rec.ranTrust, rec.ranPathTrust, rec.ranItem = ranSession, ranTrust, ranPathTrust, ranItem
 		rec.dispatchEntry = lastDispatch(c)
 		rec.lastWithdrawn = withdrawn[rec.dispatchEntry]
@@ -6715,8 +6731,8 @@ func (w *writer) toolEnd(ctx context.Context, e *agentturn.ToolEnd) error {
 		owner = e.Parent
 	}
 	callID := w.heldCall(owner)
-	_, refs, err := w.record(ctx, rec.NS, rec.Data, callID, e.Parent == "")
-	w.converge(callID, refs)
+	_, said, err := w.record(ctx, rec.NS, rec.Data, callID, e.Parent == "")
+	w.converge(callID, said)
 	return err
 }
 
@@ -7924,7 +7940,12 @@ func (w *writer) itemFrom(ctx context.Context, item openresponses.Item, response
 				if err := w.copyCallees(ctx, out.CallID, c.calleesOff); err != nil {
 					return err
 				}
-				w.converge(out.CallID, c.ranParents)
+				said := words{refs: c.ranParents}
+				if i := slices.IndexFunc(w.callees, func(l *agentsession.LinkEntry) bool { return l.ID == c.ranLink }); i >= 0 {
+					// The link is on this branch too.
+					said.link = w.callees[i]
+				}
+				w.converge(out.CallID, said)
 			}
 			if origin := agentturn.OriginFromContext(ctx, out.CallID); origin != "" && origin == c.ranEntry && c.ranSession != "" && from == nil {
 				// The output repeats the one the fork's origin
@@ -8064,7 +8085,11 @@ func (w *writer) itemFrom(ctx context.Context, item openresponses.Item, response
 		}
 	}
 	if b := entry.Base(); len(b.Parents) == 0 {
-		b.Parents = w.converged(item)
+		said := w.converged(item)
+		b.Parents = said.refs
+		if e, ok := entry.(*agentsession.ItemEntry); ok && said.link != nil {
+			e.FromLink = said.link.ID
+		}
 	}
 	id, err := w.append(ctx, entry)
 	if err != nil {
