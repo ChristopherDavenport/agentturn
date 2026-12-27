@@ -7,6 +7,18 @@ versions may break the API.
 
 ## Unreleased
 
+- Added (`compact`): `Fold` says all that its summary's model was asked:
+  `Added`, how many items at the end of `Request`'s input the transform added
+  (the summary prompt), and `Presented`, what the adapter says it sent in place
+  of items. `New` reports its `Request` too, which was nil, and
+  `WithCompactRequest` edits what it sends, as `WithRequest` does for `NewLocal`.
+- Changed (`compact`): a fold's request holds the event items themselves and
+  offers their frames, as the loop's requests do, where the frames stood in
+  their place before. The model reads the same, but the request's hash differs,
+  so a strict replay of an earlier recording that folded an event diverges.
+- Changed (breaking, experimental): `EventOffers` is in the place of
+  `FrameEvents`: it returns the offers of the frames, by position, and leaves
+  the items as they are.
 - Changed (breaking, `session`): a record of the agent a call reached becomes a
   link only for the tools the host names, with the new option
   `WithCalleeTools`; the default is none, and the record is then a custom

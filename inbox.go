@@ -489,30 +489,26 @@ func (o *itemOrigins) originOfItem(item openresponses.Item) (EventOrigin, bool) 
 
 type eventFramerKey struct{}
 
-// FrameOption configures [FrameEvents].
+// FrameOption configures [EventOffers].
 //
 // Experimental: agenttool RFC 0002.
-type FrameOption func(*frameOptions)
+type FrameOption func(*Config)
 
-type frameOptions struct {
-	hook func(DeliveredEvent) (openresponses.Item, error)
-}
-
-// FrameWith gives [FrameEvents] the host's frame, a [Config.FrameEvent],
+// FrameWith gives [EventOffers] the host's frame, a [Config.FrameEvent],
 // for a call outside the loop's transform, where it has no configuration
 // to read it from.
 //
 // Experimental: agenttool RFC 0002.
 func FrameWith(hook func(DeliveredEvent) (openresponses.Item, error)) FrameOption {
-	return func(o *frameOptions) { o.hook = hook }
+	return func(c *Config) { c.FrameEvent = hook }
 }
 
-// FrameEvents returns items with each event and event gap item replaced
-// by its frame, as the model is sent them, for a transform that sends
-// items to a model of its own, a compaction's summary among them: an
-// adapter refuses an item of a type it does not know, and the loop's
-// offers cover the request it builds, not the one a transform makes.
-// Other items are returned as they are.
+// EventOffers returns the offer of each event and event gap item of
+// items, by its position there: the frame the model is sent in its place
+// ([openresponses.WithOffers]). It is for a transform that sends items to
+// a model of its own, a compaction's summary among them: an adapter
+// refuses an item of a type it does not know, and the loop's offers cover
+// the request it builds, not the one a transform makes.
 //
 // On the context of the loop's call to the transform the frame is the
 // loop's own, [Config.FrameEvent] included, naming where the agent knows
@@ -521,34 +517,21 @@ func FrameWith(hook func(DeliveredEvent) (openresponses.Item, error)) FrameOptio
 // known, and not the configuration's FrameEvent.
 //
 // Experimental: agenttool RFC 0002.
-func FrameEvents(ctx context.Context, items openresponses.Items, opts ...FrameOption) openresponses.Items {
-	var o frameOptions
-	for _, opt := range opts {
-		opt(&o)
+func EventOffers(ctx context.Context, items openresponses.Items, opts ...FrameOption) []openresponses.Presentation {
+	r, _ := ctx.Value(eventFramerKey{}).(*runner)
+	if r == nil {
+		r = &runner{}
+		for _, opt := range opts {
+			opt(&r.cfg)
+		}
 	}
-	frame, _ := ctx.Value(eventFramerKey{}).(func(openresponses.Item) openresponses.Item)
-	var out openresponses.Items
+	var offers []openresponses.Presentation
 	for i, item := range items {
-		if !isEventItem(item) {
-			if out != nil {
-				out = append(out, item)
-			}
-			continue
-		}
-		if out == nil {
-			out = append(make(openresponses.Items, 0, len(items)), items[:i]...)
-		}
-		if frame != nil {
-			out = append(out, frame(item))
-		} else {
-			r := &runner{cfg: Config{FrameEvent: o.hook}}
-			out = append(out, r.frameOfEvent(item))
+		if isEventItem(item) {
+			offers = append(offers, openresponses.Presentation{Of: []int{i}, Items: openresponses.Items{r.frameOfEvent(item)}})
 		}
 	}
-	if out == nil {
-		return items
-	}
-	return out
+	return offers
 }
 
 func reflectComparable(item openresponses.Item) bool { return reflect.TypeOf(item).Comparable() }

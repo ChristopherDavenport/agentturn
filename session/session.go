@@ -8831,6 +8831,11 @@ func foldCall(f compact.Fold) (FoldCall, error) {
 		if call.Model == "" {
 			call.Model = f.Request.Model
 		}
+		if f.Added == 0 {
+			// A server's compaction, which is no response call: a replay
+			// serves it by its place and has no hash to compare.
+			return call, nil
+		}
 		hash, err := RequestHash(Canonical(*f.Request))
 		if err != nil {
 			return call, err

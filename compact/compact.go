@@ -303,9 +303,20 @@ func WithSummaryPrompt(prompt string) Option { return func(t *Transform) { t.pro
 // a summary that runs away is cut by the server; fn may change or
 // clear it. fn runs once per attempt on a
 // fresh request; the edited request is the one reported as
-// [Fold.Request]. [New] ignores it.
+// [Fold.Request]. A fn that adds or drops input items MUST leave the
+// summary prompt last, since [Fold.Added] counts it there. The offers of
+// the frames of event items are put on the request after fn, in place of
+// any it set. [New] ignores it: see [WithCompactRequest].
 func WithRequest(fn func(*openresponses.Request)) Option {
 	return func(t *Transform) { t.request = fn }
+}
+
+// WithCompactRequest sets a function that edits the request [New] sends
+// to the compaction endpoint before it is sent, as [WithRequest] does for
+// [NewLocal]'s, such as to replace the images a model does not take. What
+// it leaves is what [Fold.Request] reports. [NewLocal] ignores it.
+func WithCompactRequest(fn func(*openresponses.CompactRequest)) Option {
+	return func(t *Transform) { t.compactRequest = fn }
 }
 
 // Fold describes one compaction attempt on the transcript passed to
@@ -360,13 +371,21 @@ type Fold struct {
 	// names. They follow Output on the request and are not part
 	// of it.
 	Pinned openresponses.Items
-	// Request is the request [NewLocal] sent for the fold's last
-	// attempt, as [WithRequest] left it: the items being folded and the
-	// summary prompt. A failed fold carries it too. Its input is no
-	// path's context, so a hash of it never rebuilds from a stored
-	// path; a recorder that keeps it must mark it as the fold's own
-	// call. nil for [New], whose compaction request is not a Request.
+	// Request is the request of the fold's last attempt, whose answer is
+	// the summary: the items being folded, event items as they are, and
+	// then the Added ones. For [NewLocal] it is as [WithRequest] left it;
+	// for [New] it holds what the compaction request handed over, as
+	// [WithCompactRequest] left it. A failed fold carries it too.
 	Request *openresponses.Request
+	// Added is how many items at the end of Request's input the transform
+	// added to those it folds: one for [NewLocal], the summary prompt with
+	// a person's instructions in it, and none for [New].
+	Added int
+	// Presented is what the adapter says it sent in place of items of
+	// Request's input, by their positions there: the frames of events and
+	// late outputs. A compaction endpoint's answer has no place to say it,
+	// so it is empty for [New].
+	Presented []openresponses.Presentation
 	// Forced says the fold was asked for, by [Transform.FoldNext] or by
 	// the loop after the server refused a request as too long, rather
 	// than made because the estimate passed the budget.
@@ -475,6 +494,7 @@ type Transform struct {
 	personTotal    int
 	personTotalSet bool
 	request        func(*openresponses.Request)
+	compactRequest func(*openresponses.CompactRequest)
 	// modelOfRequest is WithModelOfRequest's.
 	modelOfRequest bool
 	// minFoldOf is NewLocal's default minimum fold for a budget, kept
@@ -521,18 +541,24 @@ func New(c Compactor, opts ...Option) *Transform {
 		t.minFold = 0
 	}
 	t.fold = func(ctx context.Context, input openresponses.Items, args foldArgs) (folded, error) {
-		resp, err := c.Compact(MarkFold(ctx), openresponses.CompactRequest{Model: args.model, Input: input})
+		req := openresponses.CompactRequest{Model: args.model, Input: input}
+		if t.compactRequest != nil {
+			t.compactRequest(&req)
+		}
+		handed := openresponses.Request{Model: req.Model, Input: req.Input, Instructions: req.Instructions, PromptCacheKey: req.PromptCacheKey, Extra: req.Extra}
+		f := folded{attempts: 1, model: req.Model, request: &handed}
+		req.Extra = t.offerEvents(ctx, handed).Extra
+		resp, err := c.Compact(MarkFold(ctx), req)
 		if err != nil {
-			return folded{attempts: 1, model: args.model}, fmt.Errorf("compact: %w", err)
+			return f, fmt.Errorf("compact: %w", err)
+		}
+		if resp != nil {
+			f.usage, f.responseID = resp.Usage, resp.ID
 		}
 		if resp == nil || len(resp.Output) == 0 {
-			f := folded{attempts: 1, model: args.model}
-			if resp != nil {
-				f.usage, f.responseID = resp.Usage, resp.ID
-			}
 			return f, errors.New("compact: empty compaction response")
 		}
-		f := folded{output: append(openresponses.Items(nil), resp.Output...), usage: resp.Usage, responseID: resp.ID, outputTypes: itemTypes(resp.Output), attempts: 1, model: args.model}
+		f.output, f.outputTypes = append(openresponses.Items(nil), resp.Output...), itemTypes(resp.Output)
 		for _, item := range f.output {
 			if c, ok := item.(*openresponses.Compaction); ok {
 				f.summary = c
@@ -555,6 +581,8 @@ type folded struct {
 	usage       *openresponses.Usage
 	responseID  string
 	request     *openresponses.Request
+	added       int
+	presented   []openresponses.Presentation
 	outputTypes []string
 	attempts    int
 	// model is the model the fold's request named.
@@ -722,10 +750,12 @@ func (t *Transform) summarize(ctx context.Context, model openresponses.Streamer,
 	if t.request != nil {
 		t.request(&req)
 	}
-	f := folded{request: &req, model: req.Model}
-	resp, err := openresponses.CollectStream(ctx, model, req)
+	f := folded{request: &req, added: 1, model: req.Model}
+	resp, err := openresponses.CollectStream(ctx, model, t.offerEvents(ctx, req))
 	if resp != nil {
 		f.usage, f.responseID, f.outputTypes = resp.Usage, resp.ID, itemTypes(resp.Output)
+		// A malformed member says nothing of what was sent.
+		f.presented, _ = openresponses.ResponsePresentations(resp)
 	}
 	if err != nil {
 		return f, fmt.Errorf("compact: summary: %w", err)
@@ -756,6 +786,18 @@ func (t *Transform) summarize(ctx context.Context, model openresponses.Streamer,
 	}
 	f.output, f.summary = openresponses.Items{item}, item
 	return f, nil
+}
+
+// offerEvents returns req offering, for each event item of its input, the
+// frame its model is sent in its place: an event the agent delivered is
+// an item no provider knows. The input keeps the item, which is what the
+// record holds.
+func (t *Transform) offerEvents(ctx context.Context, req openresponses.Request) openresponses.Request {
+	offers := agentturn.EventOffers(ctx, req.Input, agentturn.FrameWith(t.eventFrame))
+	if len(offers) == 0 {
+		return req
+	}
+	return openresponses.WithOffers(req, offers)
 }
 
 // withoutReasoning returns a copy of items without its reasoning
@@ -1037,11 +1079,9 @@ func (t *Transform) Transform(ctx context.Context, items agentturn.Transcript) (
 
 	// The model call runs unlocked so concurrent callers do not
 	// serialise on the network.
-	// An event the agent delivered is an item no adapter knows: what its
-	// model is sent is the frame the loop offers for it.
-	f, err := t.fold(ctx, agentturn.FrameEvents(ctx, input, agentturn.FrameWith(t.eventFrame)), args)
+	f, err := t.fold(ctx, input, args)
 	if err != nil {
-		failed := Fold{Split: split, TokensBefore: tokens, Usage: f.usage, ResponseID: f.responseID, OutputTypes: f.outputTypes, Attempts: f.attempts, Request: f.request, Forced: forced, Requested: requested, Instructions: instructions, Budget: args.budget, Model: f.model, Err: err}
+		failed := Fold{Split: split, TokensBefore: tokens, Usage: f.usage, ResponseID: f.responseID, OutputTypes: f.outputTypes, Attempts: f.attempts, Request: f.request, Added: f.added, Presented: f.presented, Forced: forced, Requested: requested, Instructions: instructions, Budget: args.budget, Model: f.model, Err: err}
 		if unfolded(err) {
 			failed.PrefixHash = PrefixHash(items[:split])
 		}
@@ -1086,7 +1126,7 @@ func (t *Transform) Transform(ctx context.Context, items agentturn.Transcript) (
 	t.mu.Unlock()
 	// The fold's own output and the pinned items, as locals: the memory
 	// they were written to belongs to the lock that was just released.
-	if err := t.report(ctx, Fold{Split: split, First: first, Output: f.output, Summary: f.summary, Pinned: pinned, TokensBefore: tokens, Usage: f.usage, ResponseID: f.responseID, OutputTypes: f.outputTypes, Attempts: f.attempts, Request: f.request, Forced: forced, Requested: requested, Instructions: instructions, Budget: args.budget, Model: f.model}); err != nil {
+	if err := t.report(ctx, Fold{Split: split, First: first, Output: f.output, Summary: f.summary, Pinned: pinned, TokensBefore: tokens, Usage: f.usage, ResponseID: f.responseID, OutputTypes: f.outputTypes, Attempts: f.attempts, Request: f.request, Added: f.added, Presented: f.presented, Forced: forced, Requested: requested, Instructions: instructions, Budget: args.budget, Model: f.model}); err != nil {
 		return nil, err
 	}
 	return out, nil
