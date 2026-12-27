@@ -360,13 +360,13 @@ func (e *Executor) Secure(card *a2a.AgentCard) *a2a.AgentCard {
 // it may be, says nothing of what another agent wrote.
 func (e *Executor) authenticated(ctx context.Context) (context.Context, string, error) {
 	if e.auth == nil {
-		return agentturn.ContextWithTrigger(ctx, agentturn.Trigger{Kind: "a2a"}), "", nil
+		return agentturn.ContextWithTrigger(ctx, agentturn.Trigger{Kind: agentturn.TriggerA2A}), "", nil
 	}
 	principal, ok := PrincipalFrom(ctx)
 	if guarded, _ := ctx.Value(guardedKey{}).(bool); !ok || !guarded {
 		return nil, "", unauthenticated()
 	}
-	return agentturn.ContextWithTrigger(ctx, agentturn.Trigger{Kind: "a2a", Ref: principal}), principal, nil
+	return agentturn.ContextWithTrigger(ctx, agentturn.Trigger{Kind: agentturn.TriggerA2A, Ref: principal}), principal, nil
 }
 
 // takeOwnership makes the task and its conversation the principal's,

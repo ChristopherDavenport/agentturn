@@ -42,7 +42,7 @@ func fileStore(t *testing.T) (store agentsession.Store, again func(id string) *a
 func trailOf(t *testing.T, s *agentsession.Session, entry string, resolve func(string) *agentsession.Session) []string {
 	t.Helper()
 	steps, err := agentsession.Trace(s, entry, func(id string) (*agentsession.Session, error) { return resolve(id), nil },
-		agentsession.TraceWords{Claims: []string{a2aReachedNS}, Callers: []string{triggerA2A}})
+		agentsession.TraceWords{Claims: []string{a2aReachedNS}, Callers: []string{agentturn.TriggerA2A}})
 	if err != nil {
 		t.Fatal(err)
 	}

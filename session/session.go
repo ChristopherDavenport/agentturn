@@ -1255,6 +1255,8 @@ type writer struct {
 	cancelled map[string]bool
 	// spawns holds the sessions the spawn links on the path name.
 	spawns map[string]bool
+	// callers is [callersOf] the path the writer was seeded with.
+	callers map[string]bool
 	// copied holds the IDs of the copied calls on the path: calls
 	// another session made, which this one holds as context alone and
 	// writes no decision, dispatch or result for (format 0.15).
@@ -2873,7 +2875,9 @@ func TranscriptModels(s *agentsession.Session, opts ...ReadOption) (openresponse
 }
 
 // TranscriptMarks is [TranscriptModels] with, beside it, which messages
-// of the transcript the person wrote, keyed to those very items, for
+// of the transcript whom the agent works for wrote (agentturn.PersonMessages),
+// the person or, in the record of an agent front/a2a served, its caller,
+// keyed to those very items, for
 // agentturn.WithPersonMessages, Agent.SetPersonMessages or
 // agentturn.ContextWithPersonMessages, so a transform keeps them after
 // a resume as it did before (#298). A message is the person's when its
@@ -2881,7 +2885,9 @@ func TranscriptModels(s *agentsession.Session, opts ...ReadOption) (openresponse
 // (agentsession.WordsOf) and is neither hidden nor copied, which
 // agentturn writes without the kind human: a user message whose source
 // has the kind human, composed from no instruction layers and
-// forwarded from no link. One a fold pinned, which the context holds
+// forwarded from no link. A caller's is the same of a source of the kind
+// agentturn.TriggerA2A, and stays no person's words to WordsOf. One a fold
+// pinned, which the context holds
 // from its compaction entry, is the person's when the path before it
 // holds that message, as written, as the person's. The compaction entry
 // holds its pinned items by value and names no entry for them, so that
@@ -2951,7 +2957,7 @@ func personsOf(path []agentsession.Entry, items openresponses.Items, entries []s
 	var written [][]byte
 	for _, e := range path {
 		byID[e.Base().ID] = e
-		if ie, ok := e.(*agentsession.ItemEntry); ok && personEntry(ie) {
+		if ie, ok := e.(*agentsession.ItemEntry); ok && workedFor(ie) {
 			if c, ok := canonicalValue(ie.Item); ok {
 				written = append(written, c)
 			}
@@ -2964,7 +2970,7 @@ func personsOf(path []agentsession.Entry, items openresponses.Items, entries []s
 		}
 		switch e := byID[entries[i]].(type) {
 		case *agentsession.ItemEntry:
-			out[i] = personEntry(e)
+			out[i] = workedFor(e)
 		case *agentsession.CompactionEntry:
 			// The summary is the compaction's too; a pinned message is
 			// told from it by being one the path holds as the person's.
@@ -2976,14 +2982,63 @@ func personsOf(path []agentsession.Entry, items openresponses.Items, entries []s
 	return out
 }
 
-// personEntry reports whether e holds a message the person wrote: one
-// agentsession.WordsOf reads as theirs that is neither hidden nor
+// workedFor reports whether e holds a message whom the agent works for wrote:
+// one agentsession.WordsOf reads as the person's, or a caller's, composed from
+// no instruction layers and come from no link, that is neither hidden nor
 // copied, which agentturn never writes as the person's (#303).
-func personEntry(e *agentsession.ItemEntry) bool {
-	if agentsession.WordsOf(e) != agentsession.WordsPerson || e.CopiedFrom != nil {
+func workedFor(e *agentsession.ItemEntry) bool {
+	if e.CopiedFrom != nil || e.Visible != nil && !*e.Visible {
 		return false
 	}
-	return e.Visible == nil || *e.Visible
+	return agentsession.WordsOf(e) == agentsession.WordsPerson || callerEntry(e)
+}
+
+// callerEntry reports whether e holds a message front/a2a made of what the
+// agent's caller sent, hidden or copied ones aside.
+func callerEntry(e *agentsession.ItemEntry) bool {
+	m, ok := e.Item.(*openresponses.Message)
+	return ok && m.Role == openresponses.RoleUser && e.Source != nil && e.Source.Kind == agentturn.TriggerA2A && e.Layers() == nil && e.FromLink == ""
+}
+
+// callersOf returns what the caller's messages on path say, each true, and
+// false for one that another user message of the path says too: which of the
+// two a copy is, the record does not say.
+func callersOf(path []agentsession.Entry) map[string]bool {
+	var out map[string]bool
+	for _, e := range path {
+		ie, ok := e.(*agentsession.ItemEntry)
+		if !ok || !callerEntry(ie) || !workedFor(ie) {
+			continue
+		}
+		if c, ok := canonicalValue(ie.Item); ok {
+			if out == nil {
+				out = map[string]bool{}
+			}
+			out[string(c)] = true
+		}
+	}
+	for _, e := range path {
+		if ie, ok := e.(*agentsession.ItemEntry); ok && len(out) > 0 && !workedFor(ie) {
+			if c, ok := canonicalValue(ie.Item); ok && out[string(c)] {
+				out[string(c)] = false
+			}
+		}
+	}
+	return out
+}
+
+// callersIn returns the messages of t that w's record says the agent's caller
+// wrote, known by what they say.
+func (w *writer) callersIn(t agentturn.Transcript) agentturn.PersonMessages {
+	out := agentturn.PersonMessages{}
+	for _, item := range t {
+		if m, ok := item.(*openresponses.Message); ok && len(w.callers) > 0 && m.Role == openresponses.RoleUser {
+			if c, ok := canonicalValue(w.recordForm(m)); ok && w.callers[string(c)] {
+				out[m] = true
+			}
+		}
+	}
+	return out
 }
 
 // producedModels returns, for each entry of path that holds a
@@ -4722,6 +4777,7 @@ func (w *writer) seed(ctx context.Context, s *agentsession.Session, owed bool) e
 	w.seededNotes, w.heldNotes = lastHeldNotes(s.Path(s.Leaf())), nil
 	w.callees, w.cancelled = calleesOf(s.Path(s.Leaf()))
 	w.spawns = spawnsOf(s.Path(s.Leaf()))
+	w.callers = callersOf(s.Path(s.Leaf()))
 	// The env in force is the last on the path, one a compaction left
 	// out of the context included: an env entry contributes nothing to
 	// it, and still says where the calls after it ran. So is the cause
@@ -6077,7 +6133,10 @@ func (r *Recorder) Store() agentsession.Store { return r.store }
 // front/a2a's is, leaves out what the record says it left out rather
 // than sending it again. An agent seeded from the record, with
 // [AgentOptions] or [Transcript], holds the context as omit shaped it
-// and has nothing to quarantine (#281).
+// and has nothing to quarantine (#281). In the record of an agent front/a2a
+// served, what a's transcript holds of its caller's messages is named to a the
+// same way (agentturn.Agent.SetPersonMessages), so its folds keep them after a
+// restart.
 //
 // Subscribers are called in registration order and the recorder writes
 // a call's dispatch when tool_dispatch reaches it, durably, before the
@@ -6093,11 +6152,14 @@ func (r *Recorder) Attach(a *agentturn.Agent) (unsubscribe func()) {
 	cfg := a.Config()
 	r.root.cfg = &cfg
 	quarantined := r.root.quarantinedIn(t)
+	callers := r.root.callersIn(t)
 	r.mu.Unlock()
 	// What the record says is quarantined stays so: an agent seeded
 	// with the whole conversation, from a store beside the record,
 	// would otherwise send it again (#281).
 	_ = a.Quarantine(quarantined...)
+	// And whom it works for, in the record of a served agent.
+	_ = a.SetPersonMessages(callers)
 	unsub := a.Subscribe(r.Handle)
 	return func() {
 		unsub()

@@ -69,14 +69,11 @@ func (w *writer) verified(ctx context.Context, said reached, callID string) (ref
 	return refs, refused
 }
 
-// triggerA2A is the kind of the trigger front/a2a puts on a caller's message,
-// whose members "session" and "call" it keeps only of a connection the host
-// made itself (its WithOrigins).
-const triggerA2A = "a2a"
-
 // asked returns the session id when it is the one that answered said, the
 // record of the call callID, and nil otherwise: a spawn link on the path names
-// it, and it holds an input that says this session sent it, by that very call
+// it, and it holds an input whose trigger, of front/a2a's and with the members
+// it keeps only of a connection its host made ("session", "call"; its
+// WithOrigins), says this session sent it, by that very call
 // or by one whose link on the path is to the URL and the task of said. The URL
 // is the harness's own word; the task is the agent's, and proves nothing alone.
 func (w *writer) asked(ctx context.Context, id string, said reached, callID string) *agentsession.Session {
@@ -89,7 +86,7 @@ func (w *writer) asked(ctx context.Context, id string, said reached, callID stri
 	}
 	for _, e := range child.Entries() {
 		in, ok := e.(*agentsession.ItemEntry)
-		if !ok || in.Source == nil || in.Source.Kind != triggerA2A || triggerMember(in.Source, "session") != w.id {
+		if !ok || in.Source == nil || in.Source.Kind != agentturn.TriggerA2A || triggerMember(in.Source, "session") != w.id {
 			continue
 		}
 		if call := triggerMember(in.Source, "call"); call != "" && (call == callID || w.calleeAt(said.URL, said.Task, call) != nil) {

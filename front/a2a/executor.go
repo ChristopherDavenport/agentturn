@@ -3,6 +3,7 @@ package a2a
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,6 +64,9 @@ type Executor struct {
 	// quarantined, one copy of each item, which the next task's agent
 	// builds under (#281).
 	quarantines map[string]*agentturn.QuarantineSet
+	// heard holds, by context ID, what the conversation's callers said, each
+	// message by its hash ([wordsOf]).
+	heard map[string]map[[sha256.Size]byte]bool
 	// holdWatches is [WithHoldForWatches].
 	holdWatches bool
 	// parks holds, by task, the agents of tasks that stopped for their
@@ -695,7 +699,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		// The task's first run is the message's: an event of a source
 		// RecorderFor has the agent watch starts none before it, which
 		// would not be relayed, and would refuse the message's own.
-		opts := []agentturn.Option{agentturn.WithTranscript(seen), agentturn.WithReasoningModels(models), agentturn.WithQuarantineSet(quarantined), agentturn.WithHostFirstRun()}
+		opts := []agentturn.Option{agentturn.WithTranscript(seen), agentturn.WithReasoningModels(models), agentturn.WithQuarantineSet(quarantined), agentturn.WithPersonMessages(e.heardIn(reqCtx.ContextID, seen)), agentturn.WithHostFirstRun()}
 		if len(approvals) > 0 {
 			// The calls the last run deferred, the caller's and the escalated
 			// ones alike, were never handed to a tool; an escalated one
@@ -765,6 +769,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		e.closeTasks(runCtx, agent)
 	}
 	e.keepQuarantine(reqCtx.ContextID, quarantined)
+	e.keepHeard(reqCtx.ContextID, agent.PersonMessages())
 	if err := e.persist(ctx, reqCtx.ContextID, transcript, out); err != nil {
 		return err
 	}
@@ -889,6 +894,47 @@ func (e *Executor) keepQuarantine(contextID string, task *agentturn.QuarantineSe
 		e.quarantines[contextID] = held
 	}
 	held.Merge(task)
+}
+
+// heardIn returns the messages of t, the transcript a task loaded, that the
+// conversation's earlier agents knew as the caller's own
+// (agentturn.PersonMessages), so the next one's folds keep them as theirs did.
+// They are known by what they say: a store may decode the transcript afresh.
+func (e *Executor) heardIn(contextID string, t agentturn.Transcript) agentturn.PersonMessages {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	heard := e.heard[contextID]
+	out := agentturn.PersonMessages{}
+	for _, item := range t {
+		if m, ok := item.(*openresponses.Message); ok && m.Role == openresponses.RoleUser && len(heard) > 0 && heard[wordsOf(m)] {
+			out[m] = true
+		}
+	}
+	return out
+}
+
+// keepHeard adds m, what a task's agent knows of its caller's messages, to the
+// conversation's.
+func (e *Executor) keepHeard(contextID string, m agentturn.PersonMessages) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.heard == nil {
+		e.heard = map[string]map[[sha256.Size]byte]bool{}
+	}
+	if e.heard[contextID] == nil && len(m) > 0 {
+		e.heard[contextID] = map[[sha256.Size]byte]bool{}
+	}
+	for msg := range m {
+		e.heard[contextID][wordsOf(msg)] = true
+	}
+}
+
+// wordsOf is the hash of what m says, whatever ID or status a store gave it.
+func wordsOf(m *openresponses.Message) [sha256.Size]byte {
+	said := *m
+	said.ID, said.Status = "", ""
+	data, _ := json.Marshal(&said)
+	return sha256.Sum256(data)
 }
 
 // errCanceled is what claim returns for a task a cancel ended with no

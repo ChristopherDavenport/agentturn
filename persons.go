@@ -7,15 +7,19 @@ import (
 	"github.com/ChristopherDavenport/openresponses"
 )
 
-// PersonMessages names the messages of a transcript a person wrote:
-// the user messages the loop appended from a prompt, a steer, a
+// PersonMessages names the messages of a transcript written by whom the
+// agent works for: a person who talks to it, or the caller of an agent
+// served to others, which for it is what the person is to the first. They
+// are the user messages the loop appended from a prompt, a steer, a
 // follow-up or a delivery ([Agent.Deliver], [Agent.Accept]), a person's
 // steer a view forwarded among them, that came in under a trigger of
-// kind [TriggerHuman] and
+// kind [TriggerHuman], or [TriggerA2A] for a caller's, and
 // that the host did not compose, copy or hide. A message composed from
 // instruction layers, one marked [Copied] or [Hidden], and one whose
-// [Provenance] names a source of another kind are not the person's,
+// [Provenance] names a source of another kind are not among them,
 // as a session recorder does not write them as the person's (#303).
+// What a record says of a caller's message is another thing: it is no
+// person's words.
 // The transform reads them from its context
 // ([PersonMessagesFromContext]), so a fold keeps what the person asked
 // for rather than a summary's paraphrase of it, as compact's reference
@@ -69,13 +73,13 @@ func (m PersonMessages) retain(t Transcript) PersonMessages {
 }
 
 // add names item, which the loop appended as the run's input under
-// trigger, when it is the person's own message: a user message under a
-// trigger of kind [TriggerHuman], not copied, not hidden and composed
-// from no instruction layers. trigger is the one the item's record
+// trigger, when whom the agent works for wrote it: a user message under a
+// trigger of kind [TriggerHuman] or [TriggerA2A], not copied, not hidden
+// and composed from no instruction layers. trigger is the one the item's record
 // names, its provenance's source when it has one. m must not be nil.
 func (m PersonMessages) add(item openresponses.Item, trigger Trigger, prov *Provenance, hidden, copied bool) {
 	msg, ok := item.(*openresponses.Message)
-	if !ok || msg.Role != openresponses.RoleUser || trigger.Kind != TriggerHuman || hidden || copied {
+	if !ok || msg.Role != openresponses.RoleUser || trigger.Kind != TriggerHuman && trigger.Kind != TriggerA2A || hidden || copied {
 		return
 	}
 	if prov != nil && len(prov.Layers) > 0 {
@@ -149,4 +153,14 @@ func (a *Agent) SetPersonMessages(m PersonMessages) error {
 	}
 	a.persons = a.persons.merged(m)
 	return nil
+}
+
+// PersonMessages returns the messages of the transcript that whom the agent
+// works for wrote, as the agent knows them: for a host that gives the
+// conversation to another agent, with [WithPersonMessages]. A run going on
+// adds its own when it ends.
+func (a *Agent) PersonMessages() PersonMessages {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return maps.Clone(a.persons)
 }

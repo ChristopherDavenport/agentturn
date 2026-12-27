@@ -116,6 +116,18 @@ versions may break the API.
   more. Background work of its that ended in that moment had its late result
   start a run nobody followed or stopped, which asked the model and could call
   tools after the cancel was answered.
+- Changed (`front/a2a`, `session`), behaviour: a fold of a served agent keeps its
+  caller's messages word for word, by the code, the bound and the total that keep
+  a person's: whom an agent works for is its caller, as the person is the main
+  agent's. After a dozen folds the brief was in no request. `PersonMessages` names
+  them, those that came under a trigger of the new kind `TriggerA2A`, which
+  `front/a2a` puts on what it makes of a caller's message, a steer's too; not a
+  late result, an event, a note, or what a host or a hook adds. The set goes on
+  to the conversation's next task and through a hand-off. After a restart
+  `TranscriptMarks` and `AgentOptions` name them, and `Recorder.Attach` does to an
+  agent seeded from a store beside the record. What the record says of such a
+  message is as it was: no person's words.
+- Added: `Agent.PersonMessages`, what the agent knows of them.
 - Added (`front/a2a`): `WithEndedTasks` names the tasks of another owner, a
   server's, that end with the A2A task whose agent has them. They are left
   running without it, as they were, though the package documentation said that

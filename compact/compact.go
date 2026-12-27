@@ -243,7 +243,8 @@ const DefaultPersonBound = 8 << 10
 // which a fold keeps verbatim each of the person's own messages in the
 // part it folds: the messages the loop names on the transform's
 // context (agentturn.PersonMessagesFromContext), which a person typed
-// under a trigger of kind human and the host did not compose, copy or
+// under a trigger of kind human, or the caller of an agent front/a2a
+// serves sent it, and the host did not compose, copy or
 // hide (agentturn RFC 0001 The request, step 2; #298). They follow
 // the summary in the request, in their order, as [WithPin]'s items do,
 // and are reported in [Fold.Pinned], so a session recorder names them

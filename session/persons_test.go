@@ -19,7 +19,16 @@ import (
 // pinned into the compaction entry included, and not the summary nor
 // a message the host composed, so the fold after a restart keeps them
 // verbatim as the fold before it did.
+// The messages of a served agent's caller are read the same, and are no
+// person's words for that. An agent seeded from a store beside the record is
+// told of them by Attach, which knows a caller's and not a person's.
 func TestAResumeKnowsThePersonsMessages(t *testing.T) {
+	for _, kind := range []string{agentturn.TriggerHuman, agentturn.TriggerA2A} {
+		t.Run(kind, func(t *testing.T) { resumeKnows(t, kind) })
+	}
+}
+
+func resumeKnows(t *testing.T, kind string) {
 	store := agentsession.NewMemoryStore()
 	rec, _, err := Start(context.Background(), store, agentsession.Header{})
 	if err != nil {
@@ -29,7 +38,7 @@ func TestAResumeKnowsThePersonsMessages(t *testing.T) {
 		compact.WithEstimator(countItems), compact.WithOnFold(rec.Fold))
 	a := agentturn.New(agentturn.Config{Model: &echo.Adapter{}, ModelName: "m", Transform: tr.Transform})
 	detach := rec.Attach(a)
-	person := agentturn.ContextWithTrigger(context.Background(), agentturn.Trigger{Kind: agentturn.TriggerHuman})
+	person := agentturn.ContextWithTrigger(context.Background(), agentturn.Trigger{Kind: kind})
 	reminder, err := agentturn.WithProvenance(openresponses.UserText("a reminder"), agentturn.Provenance{Source: agentturn.Trigger{Kind: "reminder"}})
 	if err != nil {
 		t.Fatal(err)
@@ -85,6 +94,33 @@ func TestAResumeKnowsThePersonsMessages(t *testing.T) {
 		if strings.HasPrefix(text, "Summary of") || text == "a reminder" {
 			t.Errorf("the resumed transform was told the person wrote %q", text)
 		}
+	}
+	verifyAll(t, s2)
+	for _, e := range s2.Entries() {
+		if ie, ok := e.(*agentsession.ItemEntry); ok && kind == agentturn.TriggerA2A && agentsession.WordsOf(ie) == agentsession.WordsPerson {
+			t.Errorf("the record says a person wrote %+v", ie.Item)
+		}
+	}
+
+	rec3, _, err := Resume(context.Background(), store, rec.SessionID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	beside := agentturn.Transcript{openresponses.UserText("one"), openresponses.UserText("a reminder"), openresponses.UserText("two"), openresponses.UserText("not on the record")}
+	c := agentturn.New(agentturn.Config{Model: &echo.Adapter{}}, agentturn.WithTranscript(beside))
+	defer rec3.Attach(c)()
+	var told openresponses.Items
+	for _, item := range beside {
+		if c.PersonMessages().Has(item) {
+			told = append(told, item)
+		}
+	}
+	var want []string
+	if kind == agentturn.TriggerA2A {
+		want = []string{"one", "two"}
+	}
+	if got := texts(told); !slices.Equal(got, want) {
+		t.Errorf("Attach told the agent of %q, want %q", got, want)
 	}
 }
 

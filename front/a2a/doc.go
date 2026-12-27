@@ -399,6 +399,15 @@
 //
 // # Durability
 //
+// What the caller says is to the agent what a person's words are to the one
+// they talk to: a fold keeps it word for word, under compact's bound and
+// total for a person's (agentturn.PersonMessages), over the tasks of the
+// conversation and through a hand-off. The executor marks the messages itself
+// and remembers them by hash while it lives. After a restart the record says
+// which they were: agentturn/session's Recorder.Attach names them to the agent,
+// and a [RecorderFor] that records another way gives the agent what
+// session.TranscriptMarks reads (Agent.SetPersonMessages).
+//
 // Two stores keep what a conversation needs, and both are the host's.
 // The [ConversationStore] holds the transcript, with the calls the last
 // task left pending, and the executor loads it for every message; the
