@@ -16,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -125,7 +126,9 @@ type agentTasks struct {
 	mu         sync.Mutex
 	live       map[string]*liveTask
 	isClosed   bool
-	watchers   sync.WaitGroup
+	// ends is [Agent.CloseTasksFunc]'s.
+	ends     func(KeptTask) bool
+	watchers sync.WaitGroup
 	// moving counts the tasks watched whose end the agent has not yet
 	// done with: one still running, and one ended whose late result is
 	// not yet settled. rest is open while it is not zero, and nil or
@@ -184,7 +187,7 @@ type liveTask struct {
 	runID string
 	// foreign is set for a task the agent's LocalTasks does not run: a
 	// remote server's, or one a resume found. The agent writes its
-	// records, and CloseTasks leaves it running.
+	// records, and CloseTasks leaves it running, unless CloseTasksFunc says.
 	foreign bool
 	// rec is the call's context for the records: the call and the
 	// recorder, without cancellation.
@@ -224,6 +227,19 @@ func (lt *liveTask) cancel(why string, quiet bool) {
 	lt.mu.Unlock()
 	lt.endAsking()
 	_ = lt.task.Cancel(agenttool.ContextWithCancelReason(context.Background(), why))
+}
+
+func (lt *liveTask) asKept() KeptTask {
+	return KeptTask{CallID: lt.callID, Tool: lt.tool, TaskID: lt.task.ID()}
+}
+
+// leaves reports whether closing the tasks leaves lt running. It asks the host,
+// so ts.mu is not held.
+func (ts *agentTasks) leaves(lt *liveTask) bool {
+	ts.mu.Lock()
+	ends := ts.ends
+	ts.mu.Unlock()
+	return lt.foreign && (ends == nil || !ends(lt.asKept()))
 }
 
 func (lt *liveTask) endAsking() {
@@ -344,12 +360,16 @@ func (ts *agentTasks) watch(lt *liveTask) {
 	ts.mu.Lock()
 	if ts.isClosed {
 		ts.mu.Unlock()
+		leave := ts.leaves(lt)
 		// The inbox of a task nobody waits on takes no more events.
 		ts.a.endProducer(lt.inbox)
 		// A task of another owner stays running, its started record
 		// open, as CloseTasks leaves one; the agent's own ends with it.
-		if !lt.foreign {
+		if !leave {
 			lt.cancel(CancelReasonSessionClosed, true)
+			if lt.foreign {
+				_ = agenttool.BackgroundEnd(lt.rec, agenttool.BackgroundKindTask, lt.task.ID(), string(agenttool.TaskCancelled)+": "+CancelReasonSessionClosed)
+			}
 		}
 		return
 	}
@@ -381,7 +401,7 @@ func (ts *agentTasks) watch(lt *liveTask) {
 		select {
 		case <-lt.task.Done():
 		case <-ts.closed.Done():
-			if lt.foreign {
+			if ts.leaves(lt) {
 				lt.endAsking()
 				ts.forget(lt)
 				return
@@ -930,19 +950,35 @@ func (a *Agent) WaitForWatches(ctx context.Context) error {
 //
 // Experimental: agenttool RFC 0002.
 func (a *Agent) CloseTasks(ctx context.Context) ([]KeptTask, error) {
+	return a.CloseTasksFunc(ctx, nil)
+}
+
+// CloseTasksFunc is [Agent.CloseTasks], but a task of another owner that
+// ends reports true for is cancelled as the agent's own are and not left
+// running, one handed back after the close too: for a host whose agent goes
+// with the work it was made for, such as work that agent gave one of its own,
+// whose answer nobody will read. It is waited for as they are. ends is called
+// from more than one goroutine; nil ends none.
+//
+// Experimental: agenttool RFC 0002.
+func (a *Agent) CloseTasksFunc(ctx context.Context, ends func(KeptTask) bool) ([]KeptTask, error) {
 	eerr := a.CloseEvents(ctx)
 	ts := a.taskState()
 	ts.mu.Lock()
+	if ends != nil {
+		ts.ends = ends
+	}
 	ts.isClosed = true
 	// No late output will be appended for a note still held.
 	ts.notes = nil
+	live := slices.Collect(maps.Values(ts.live))
+	ts.mu.Unlock()
 	var kept []KeptTask
-	for id, lt := range ts.live {
-		if lt.foreign {
-			kept = append(kept, KeptTask{CallID: lt.callID, Tool: lt.tool, TaskID: id})
+	for _, lt := range live {
+		if ts.leaves(lt) {
+			kept = append(kept, lt.asKept())
 		}
 	}
-	ts.mu.Unlock()
 	ts.closeTasks()
 	done := make(chan struct{})
 	go func() { ts.watchers.Wait(); close(done) }()

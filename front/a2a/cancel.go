@@ -47,7 +47,7 @@ func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q 
 	ctx = context.WithoutCancel(ctx)
 	said := false
 	cancel, release, park, wait := e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
-	for wait != nil {
+	for cancel != nil || wait != nil {
 		if cancel != nil {
 			cancel()
 			if !said {
@@ -56,6 +56,9 @@ func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q 
 				}
 				said = true
 			}
+		}
+		if wait == nil {
+			break
 		}
 		// The task's run is ending, its park is still to be ended, or the
 		// conversation's is ending: the cancel waits, and claims again. The
@@ -160,6 +163,8 @@ func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.Cance
 				return cancel, nil, nil, &cancelWait{free: held.done}
 			}
 		}
+		// No claim to wait for: the run is stopped all the same.
+		return cancel, nil, nil, nil
 	}
 	if contextID == "" {
 		return nil, nil, nil, nil

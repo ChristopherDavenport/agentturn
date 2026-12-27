@@ -116,6 +116,13 @@ versions may break the API.
   more. Background work of its that ended in that moment had its late result
   start a run nobody followed or stopped, which asked the model and could call
   tools after the cancel was answered.
+- Added (`front/a2a`): `WithEndedTasks` names the tasks of another owner, a
+  server's, that end with the A2A task whose agent has them. They are left
+  running without it, as they were, though the package documentation said that
+  each was cancelled: a host whose agent sends work to agents of its own names
+  that tool, or a cancel stops the first agent alone and the others work on.
+- Added (experimental): `Agent.CloseTasksFunc`, `CloseTasks` that cancels the
+  tasks of another owner the host says end.
 - Fixed (`front/a2a`): a message on a task whose cancel was settling its calls was
   refused as on a busy conversation, which failed the task and the cancel with
   it. It waits, and finds the task canceled.

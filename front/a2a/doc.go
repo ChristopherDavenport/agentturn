@@ -338,10 +338,12 @@
 // the park ends, so do its watches.
 //
 // When the task ends completed, canceled, failed or rejected, the
-// agent's tasks are closed (agentturn's Agent.CloseTasks): one still
-// running is cancelled with the reason "session closed", which its
-// record says, and no late result is delivered for it, since the agent
-// goes with the task. An abort leaves the agent's tasks to that close,
+// agent's tasks are closed (agentturn's Agent.CloseTasksFunc): one still
+// running is cancelled with the reason "session closed", which its record
+// says, and one of another owner, a server's, is left running unless
+// [WithEndedTasks] names it, as work given an agent of the agent's own is
+// to be. No late result is delivered for either, since the agent goes with
+// the task. An abort leaves the agent's tasks to that close,
 // whatever the configuration's KeepTasksOnAbort says, so none of them
 // queues a late result for a run the agent never has.
 //

@@ -472,7 +472,7 @@ func TestAnEndedTasksAgentRunsNoMore(t *testing.T) {
 	agent.Abort()
 	close(release)
 	<-again
-	closeTasks(context.Background(), agent)
+	New(agentturn.Config{Model: model}).closeTasks(context.Background(), agent)
 	select {
 	case <-ended:
 	default:

@@ -32,6 +32,8 @@ type Executor struct {
 	origins     func(ctx context.Context, principal string) bool
 	handoff     func(context.Context, *agentturn.RunEnd, []*agentturn.ToolEnd) (agentturn.Config, bool)
 	maxHandoffs int
+	// ended is [WithEndedTasks]'s.
+	ended       func(agentturn.KeptTask) bool
 	trim        func(ctx context.Context, from, to agentturn.Config, t agentturn.Transcript) agentturn.Transcript
 	start       func(context.Context, agentturn.Transcript) (agentturn.Config, bool)
 	route       Route
@@ -344,6 +346,19 @@ func WithTransfers(route Route) Option {
 	}
 }
 
+// WithEndedTasks says which tasks of another owner end with the A2A task whose
+// agent has them: ends reports true for one that is to be cancelled when that
+// task ends or is canceled, or its parked agent is let go of. A task the agent's
+// own tools run is cancelled in any case; one of a server the agent calls is
+// left running without the option, as a command it started may be meant to be.
+//
+// A host whose agent has agents of its own names the tool that sends to them.
+// Without that a cancel stops the first agent alone, and those it gave work to
+// go on asking their models and calling tools for nobody.
+func WithEndedTasks(ends func(agentturn.KeptTask) bool) Option {
+	return func(e *Executor) { e.ended = ends }
+}
+
 // New builds an executor for cfg.
 func New(cfg agentturn.Config, opts ...Option) *Executor {
 	e := &Executor{cfg: cfg, cancels: map[a2a.TaskID]context.CancelFunc{}, busy: map[string]*lease{}}
@@ -620,7 +635,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	closing := false
 	defer func() {
 		if closing {
-			closeTasks(runCtx, agent)
+			e.closeTasks(runCtx, agent)
 		}
 		if detach != nil && !handedOff {
 			detach()
@@ -747,7 +762,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	closing = true
 	if !keep {
 		closing = false
-		closeTasks(runCtx, agent)
+		e.closeTasks(runCtx, agent)
 	}
 	e.keepQuarantine(reqCtx.ContextID, quarantined)
 	if err := e.persist(ctx, reqCtx.ContextID, transcript, out); err != nil {
@@ -804,7 +819,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 			kept, handedOff, closing = pk, true, false
 		} else {
 			closing = false
-			closeTasks(runCtx, agent)
+			e.closeTasks(runCtx, agent)
 		}
 	}
 	if detach != nil && !handedOff {
@@ -1062,6 +1077,9 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 	// unwritten are the messages of the run not on the task yet.
 	var unwritten []unsaid
 	tl, _ := runCtx.Value(tellerKey{}).(*teller)
+	// mu guards unwritten and what the subscriber keeps on out: a late result
+	// or an event may start a run while relay reads how the last one ended.
+	var mu sync.Mutex
 	fail := func(err error) {
 		if out.writeErr == nil {
 			out.writeErr = err
@@ -1093,7 +1111,6 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 	}
 	// over is set once the outcome is given: a run a late result or an event
 	// starts after that is none of the task's, and is ended with the agent.
-	var mu sync.Mutex
 	over := false
 	done := func() outcome {
 		mu.Lock()
@@ -1171,6 +1188,8 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		}
 		msg.SetMeta(MetaHeld, meta)
 		if err := q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, msg)); err != nil {
+			mu.Lock()
+			defer mu.Unlock()
 			fail(err)
 		}
 	}
@@ -1188,14 +1207,17 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		ends.drop(end)
 		out.end = end
 		out.items = append(out.items, end.Items...)
-		if out.writeErr != nil {
+		mu.Lock()
+		failed, results := out.writeErr != nil, out.results
+		mu.Unlock()
+		if failed {
 			e.outstanding(rt, nil)
 			return done()
 		}
 		var next agentturn.Config
 		ok := false
 		if e.handoff != nil && terminated(end) {
-			next, ok = e.handoff(runCtx, end, out.results)
+			next, ok = e.handoff(runCtx, end, results)
 		}
 		if !ok {
 			var more bool
@@ -1241,7 +1263,7 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 				// receiver's input, so the run appends it, the store
 				// and a recorder keep it, and a later task's trim of
 				// the history adds none (#276).
-				end, err = agent.Prompt(handed, responses.HandoffNote(responses.TransferName(out.results), prev, next))
+				end, err = agent.Prompt(handed, responses.HandoffNote(responses.TransferName(results), prev, next))
 			}
 		} else {
 			end = nil
@@ -1404,7 +1426,7 @@ func (e *Executor) hold(runCtx context.Context, agent *agentturn.Agent, rt *runn
 			// cancellation, so only an abort stops it. The tasks go too, so
 			// none that ends now starts another.
 			agent.AbortCause(context.Cause(runCtx))
-			closeTasks(runCtx, agent)
+			e.closeTasks(runCtx, agent)
 			_ = agent.WaitForIdle(context.WithoutCancel(runCtx))
 			return ends.take(), true
 		}
@@ -1481,13 +1503,14 @@ const closeTasksWait = 5 * time.Second
 
 // closeTasks ends what the task's agent still has in motion when the
 // task ends, before the record lets go of the session: the agent goes
-// with the task, and no run of it would take a late result. One that came
+// with the task, and no run of it would take a late result. A task of another
+// owner is left running but for one [WithEndedTasks] names. One that came
 // before the tasks were closed may have started a run nobody follows, which
 // only an abort stops: the agent would work on for a caller that stopped it.
-func closeTasks(ctx context.Context, agent *agentturn.Agent) {
+func (e *Executor) closeTasks(ctx context.Context, agent *agentturn.Agent) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTasksWait)
 	defer cancel()
-	_, _ = agent.CloseTasks(ctx)
+	_, _ = agent.CloseTasksFunc(ctx, e.ended)
 	agent.Abort()
 	_ = agent.WaitForIdle(ctx)
 }

@@ -189,7 +189,7 @@ func (p *parked) expire() {
 func (p *parked) end() {
 	p.once.Do(func() {
 		p.unwatch()
-		closeTasks(p.ctx, p.agent)
+		p.e.closeTasks(p.ctx, p.agent)
 		if p.detach != nil {
 			p.detach()
 		}
