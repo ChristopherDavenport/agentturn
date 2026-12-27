@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.65 - 2026-12-27
 
 - Added (`front/a2a`): `HandlerRoundTripper`, moved from `tools/a2a`: a
   program calls an agent it serves itself, with any A2A client that takes an
