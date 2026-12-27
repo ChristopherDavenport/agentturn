@@ -41,6 +41,14 @@ versions may break the API.
 - Added (`session`): `Recorder.Judged` writes that another session judged this
   one, or an entry of it, as the `judged_by` link, where `Annotate` writes its
   entries.
+- Fixed (`front/a2a`): a message is under a trigger of kind `a2a` with no
+  authenticator too. It took the trigger of the context the handler was called
+  with, so a program that serves an agent in its own process and calls it
+  directly, under a context saying that a person typed something, had the
+  agent's session say that a person wrote what another agent did, to a steer as
+  well. `HandlerRoundTripper` and a socket carry no context and were not
+  affected. A host whose caller is the person's own client says so on the
+  context its `RecorderFor` returns.
 - Fixed: the record in the `Details` of a background task's end goes to
   `Config.ToolRecorder`, beside the call that started the task, before its late
   output is delivered. It was dropped, where the same result of a call that

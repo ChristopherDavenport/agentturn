@@ -34,7 +34,7 @@ func TestTheInProcessJoinBehavesAsHTTP(t *testing.T) {
 	}{
 		// A direct call would hand the served run the caller's context.
 		{"the served run's tool sees nothing of the caller's context", servedContext,
-			`value=false elicitor=false recorder=false tasks=false trigger="" | the caller's person was asked 0 times | 0 of the served tool's records in the caller's record`},
+			`value=false elicitor=false recorder=false tasks=false trigger="a2a" | the caller's person was asked 0 times | 0 of the served tool's records in the caller's record`},
 		// A direct call would return the handler's own error values.
 		{"an unknown task", unknownTask,
 			`*a2a.Error is=[ErrTaskNotFound] text="task not found"`},

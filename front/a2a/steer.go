@@ -320,13 +320,9 @@ func (e *Executor) deliver(ctx context.Context, msg *a2a.Message) (bool, error) 
 	return true, nil
 }
 
-// steerTrigger is the caller's trigger, of kind "a2a" when it has
-// none, naming the A2A message a steer arrived in as its "message"
-// member.
+// steerTrigger is the caller's trigger, naming the A2A message a steer
+// arrived in as its "message" member.
 func steerTrigger(t agentturn.Trigger, messageID string) agentturn.Trigger {
-	if t.Kind == "" {
-		t.Kind = "a2a"
-	}
 	if messageID == "" {
 		return t
 	}

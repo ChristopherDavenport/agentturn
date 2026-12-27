@@ -78,9 +78,6 @@ func (e *Executor) fromCaller(ctx context.Context, principal string, msg *a2a.Me
 		return ctx
 	}
 	t := agentturn.TriggerFromContext(ctx)
-	if t.Kind == "" {
-		t.Kind = "a2a"
-	}
 	extra := make(map[string]any, len(t.Extra)+3)
 	maps.Copy(extra, t.Extra)
 	extra["task"] = string(task)

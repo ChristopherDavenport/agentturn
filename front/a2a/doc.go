@@ -165,7 +165,11 @@
 // conversation another principal owns, or a stored conversation whose
 // owner was lost, and it does not serve tasks/list. The executor runs no
 // task for a call that did not pass the interceptor. Each task's run is prompted under the trigger
-// {Kind: "a2a", Ref: principal}, so the record says who asked.
+// {Kind: "a2a", Ref: principal}, so the record says who asked. With no
+// authenticator it is {Kind: "a2a"}: a message over A2A is never a person's
+// by the context its handler is called with, and a host that knows a caller
+// to be the person's own client puts another trigger on the context its
+// [RecorderFor] returns, for the runs a message starts.
 // [Executor.Handler] answers an HTTP request early with 401;
 // [Executor.Secure] declares the scheme on the card, which is served
 // apart, unauthenticated, so a caller can learn it. TLS is the

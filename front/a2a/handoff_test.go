@@ -193,7 +193,7 @@ func TestHandoffTrigger(t *testing.T) {
 	if task.Status.State != a2a.TaskStateCompleted {
 		t.Fatalf("task = %s %q", task.Status.State, taskText(task))
 	}
-	want := []agentturn.Trigger{{}, {Kind: "handoff", Ref: "triage"}}
+	want := []agentturn.Trigger{{Kind: "a2a"}, {Kind: "handoff", Ref: "triage"}}
 	if !reflect.DeepEqual(turns, want) {
 		t.Errorf("BeforeTurn triggers = %+v, want %+v", turns, want)
 	}
