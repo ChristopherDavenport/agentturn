@@ -53,14 +53,18 @@ const (
 	// event. Its source is "tool:" and the tool's name, its ref the
 	// emitting call's ID, and beside them, each when known, the task's
 	// ID (task_id), the event's ID (event_id), type (event_type) and
-	// time (event_time, RFC 3339), and the call that caused it (cause).
+	// time (event_time, RFC 3339), the call that caused it (cause), and the
+	// emitter's own record of it (record, its ns and data), which is for a
+	// recorder, is in no frame, and which agentturn/session writes as a
+	// record of the call rather than on the trigger.
 	TriggerToolEvent = "tool-event"
 	// TriggerSourceEvent is the kind of a watched source's event. Its
 	// source is what the source is ([WatchedSource.Source], its ID when
 	// that is empty), its ref the event's ID, and beside them the
 	// source's ID (source_id), which names its started record, the
 	// event's type (event_type), and, each when known, its time
-	// (event_time) and the call that caused it (cause).
+	// (event_time), the call that caused it (cause) and the emitter's
+	// record (record), as a tool event's.
 	TriggerSourceEvent = "source-event"
 )
 
@@ -203,6 +207,9 @@ func (o EventOrigin) trigger(ev agenttool.EventOccurrence) Trigger {
 	}
 	if ev.Cause != "" {
 		t.Extra["cause"] = ev.Cause
+	}
+	if ev.Record != nil {
+		t.Extra["record"] = map[string]any{"ns": ev.Record.NS, "data": ev.Record.Data}
 	}
 	return t
 }

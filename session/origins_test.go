@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ChristopherDavenport/agentsession"
@@ -376,4 +377,77 @@ func TestAForkNamesItsOriginsAgent(t *testing.T) {
 	}
 	parentsAre(t, "the fork's output", callsOf(t, fork)["remote"].Output, at)
 	verifyAll(t, fork)
+}
+
+// TestAnEmittersRecordReachesTheRecorder: the record a tool's event has beside
+// it goes by the agent's own inbox to the recorder, and the model reads none of
+// it.
+func TestAnEmittersRecordReachesTheRecorder(t *testing.T) {
+	ctx := context.Background()
+	rec, s, err := Start(ctx, agentsession.NewMemoryStore(), agentsession.Header{}, WithCalleeTools("remote"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := spawned(t, ctx, rec, "made")
+	said := claims("", originClaim(at))
+	emitted := false
+	tool := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+		sink, ok := agenttool.EventsFrom(ctx)
+		if !ok || emitted {
+			// The model answers an event with one more call.
+			return agenttool.Text("done"), nil
+		}
+		emitted = true
+		return agenttool.Text("done"), sink.Emit(ctx, agenttool.EventOccurrence{ID: "e1", Name: "a2a.message", Data: json.RawMessage(`{"text":"half way"}`),
+			Record: &agenttool.Record{NS: said.ns, Data: json.RawMessage(said.data)}})
+	})
+	model := &requestLog{}
+	a := agentturn.New(agentturn.Config{Model: model, Tools: []agenttool.Tool{tool}, Events: true, ToolRecorder: rec.RecordFunc()})
+	defer rec.Attach(a)()
+	if _, err := a.Prompt(ctx, openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range s.Path(s.Leaf()) {
+		if ie, ok := e.(*agentsession.ItemEntry); ok && ie.Item.ItemType() == agenttool.EventItemType {
+			found = true
+			parentsAre(t, "event", ie, at)
+		}
+	}
+	if !found {
+		t.Errorf("no event item in %s", entryTypes(s))
+	}
+	if len(model.requests) < 2 {
+		t.Errorf("%d requests", len(model.requests))
+	}
+	for _, r := range model.requests {
+		if strings.Contains(r, at.Entry) || strings.Contains(r, at.Session) {
+			t.Errorf("a model was sent the origin: %s", r)
+		}
+	}
+	verifyAll(t, s)
+}
+
+// requestLog is allCalls, keeping each request as it was sent, its offers
+// included.
+type requestLog struct {
+	allCalls
+	requests []string
+}
+
+func (m *requestLog) CreateStream(ctx context.Context, req openresponses.Request, sink openresponses.EventSink) error {
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	offers, err := openresponses.RequestOffers(req)
+	if err != nil {
+		return err
+	}
+	offered, err := json.Marshal(offers)
+	if err != nil {
+		return err
+	}
+	m.requests = append(m.requests, string(raw)+string(offered))
+	return m.allCalls.CreateStream(ctx, req, sink)
 }

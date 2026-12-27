@@ -49,6 +49,11 @@ versions may break the API.
   well. `HandlerRoundTripper` and a socket carry no context and were not
   affected. A host whose caller is the person's own client says so on the
   context its `RecorderFor` returns.
+- Added: the record an emitter puts beside an event (agenttool's
+  `EventOccurrence.Record`) reaches the recorder, as the member `record` of the
+  event's trigger, which `session` takes off and writes as a record of the
+  emitting call. No frame shows it. It needs the agenttool version that has the
+  field.
 - Fixed: the record in the `Details` of a background task's end goes to
   `Config.ToolRecorder`, beside the call that started the task, before its late
   output is delivered. It was dropped, where the same result of a call that
