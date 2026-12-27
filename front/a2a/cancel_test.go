@@ -433,7 +433,7 @@ func TestCancelRacingAMessage(t *testing.T) {
 		model := &countingModel{inner: callsThenDone{"remote"}}
 		store := &MemoryStore{}
 		exec := New(agentturn.Config{Model: model}, WithConversationStore(store), WithCallerTools(remoteTool))
-		h := a2asrv.NewHandler(exec)
+		h := exec.RequestHandler()
 		res, err := h.OnSendMessage(context.Background(), &a2a.MessageSendParams{Message: userMessage("go")})
 		if err != nil {
 			t.Fatal(err)
@@ -474,7 +474,7 @@ func TestCancelRacingAMessage(t *testing.T) {
 		model := &countingModel{inner: callsThenDone{"remote"}, n: 1, entered: make(chan struct{}), release: make(chan struct{})}
 		store := &MemoryStore{}
 		exec := New(agentturn.Config{Model: model}, WithConversationStore(store), WithCallerTools(remoteTool))
-		h := a2asrv.NewHandler(exec)
+		h := exec.RequestHandler()
 		res, err := h.OnSendMessage(context.Background(), &a2a.MessageSendParams{Message: userMessage("go")})
 		if err != nil {
 			t.Fatal(err)
@@ -661,7 +661,7 @@ func TestCancelLeavesALaterTasksCalls(t *testing.T) {
 	}
 	t.Run("listed again", func(t *testing.T) {
 		store := &MemoryStore{}
-		h := a2asrv.NewHandler(New(agentturn.Config{Model: callsThenDone{"remote"}}, WithConversationStore(store), WithCallerTools(remoteTool)))
+		h := New(agentturn.Config{Model: callsThenDone{"remote"}}, WithConversationStore(store), WithCallerTools(remoteTool)).RequestHandler()
 		first := sendOn(t, h, userMessage("go"))
 		ids := pendingIDs(t, first)
 		again := userMessage("hello?")
@@ -682,7 +682,7 @@ func TestCancelLeavesALaterTasksCalls(t *testing.T) {
 	})
 	t.Run("moved on", func(t *testing.T) {
 		store := &MemoryStore{}
-		h := a2asrv.NewHandler(New(agentturn.Config{Model: alwaysCalls{"remote"}}, WithConversationStore(store), WithCallerTools(remoteTool)))
+		h := New(agentturn.Config{Model: alwaysCalls{"remote"}}, WithConversationStore(store), WithCallerTools(remoteTool)).RequestHandler()
 		first := sendOn(t, h, userMessage("go"))
 		ids := pendingIDs(t, first)
 		answer := a2a.NewMessage(a2a.MessageRoleUser, output(ids[0], "ok"))

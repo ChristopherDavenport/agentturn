@@ -14,7 +14,9 @@ import (
 )
 
 // Cancel aborts the task's run, if one is active, and marks the task
-// canceled.
+// canceled at once. It then waits for the run to let go of the
+// conversation: one that had just stopped for its caller's answer left a
+// question the cancel came too late to stop, which is settled as below.
 //
 // With no run active, a task its last run left input-required has its
 // calls pending in the conversation, and a caller that gives the task up
@@ -43,21 +45,28 @@ func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q 
 	// up still has the calls settled. The settlement calls no model, and
 	// the context keeps the caller's trigger.
 	ctx = context.WithoutCancel(ctx)
+	said := false
 	cancel, release, park, wait := e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
 	for wait != nil {
-		// The task's park is still to be ended, or the conversation's is
-		// ending: the cancel waits, and claims again. The wait is not
-		// bound by the caller's context, since a cancel settles even if
-		// the caller hangs up, so a host's detach that never returns
-		// holds it.
+		if cancel != nil {
+			cancel()
+			if !said {
+				if err := e.sayCanceled(ctx, reqCtx, q); err != nil {
+					return err
+				}
+				said = true
+			}
+		}
+		// The task's run is ending, its park is still to be ended, or the
+		// conversation's is ending: the cancel waits, and claims again. The
+		// wait is not bound by the caller's context, since a cancel settles
+		// even if the caller hangs up, so a host's detach that never returns
+		// holds it, as it holds the run.
 		select {
 		case <-wait.free:
 		case <-wait.ended:
 		}
 		cancel, release, park, wait = e.claimCancel(reqCtx.ContextID, reqCtx.TaskID)
-	}
-	if cancel != nil {
-		cancel()
 	}
 	if release != nil {
 		defer release()
@@ -77,7 +86,21 @@ func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q 
 		}
 		e.markCanceled(reqCtx.ContextID, reqCtx.TaskID, time.Now())
 	}
-	return e.finish(ctx, reqCtx, q, a2a.TaskStateCanceled, nil)
+	if said {
+		return nil
+	}
+	return e.sayCanceled(ctx, reqCtx, q)
+}
+
+// sayCanceled writes that the task is canceled. A queue that is closed is that
+// of a run the A2A server had not let go of, and has now: the server answers
+// the cancel with the run's end, and [Executor.RequestHandler]'s handler asks
+// it again.
+func (e *Executor) sayCanceled(ctx context.Context, reqCtx *a2asrv.RequestContext, q eventqueue.Queue) error {
+	if err := e.finish(ctx, reqCtx, q, a2a.TaskStateCanceled, nil); !errors.Is(err, eventqueue.ErrQueueClosed) {
+		return err
+	}
+	return nil
 }
 
 // canceledMarkAge is how long a cancel's mark outlives it: the mark is
@@ -85,7 +108,7 @@ func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q 
 // cancel the SDK refuses a message on the canceled task itself.
 const canceledMarkAge = time.Minute
 
-// canceledMark is the task a cancel ended with no run active, and when.
+// canceledMark is the task a cancel ended, and when.
 type canceledMark struct {
 	task a2a.TaskID
 	at   time.Time
@@ -113,7 +136,8 @@ func (e *Executor) markCanceled(contextID string, task a2a.TaskID, now time.Time
 // park of the task, when that park has ended.
 type cancelWait struct{ free, ended <-chan struct{} }
 
-// claimCancel returns the cancel of the task's run when one is active.
+// claimCancel returns the cancel of the task's run when one is active, with
+// the wait for that run to let go of the conversation.
 // Otherwise it claims the task's conversation, as a message's task
 // does, and returns the function that frees it, and the task's park,
 // which is then the cancel's to end.
@@ -129,7 +153,7 @@ func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.Cance
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if cancel := e.cancels[task]; cancel != nil {
-		return cancel, nil, nil, nil
+		return cancel, nil, nil, &cancelWait{free: e.busy[contextID].done}
 	}
 	if contextID == "" {
 		return nil, nil, nil, nil
@@ -143,7 +167,7 @@ func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.Cance
 		}
 		return nil, nil, nil, nil
 	}
-	e.take(contextID)
+	e.take(contextID).canceling = task
 	// The agent the task left parked is the cancel's to end, whose tasks
 	// no answer will wait for now.
 	park := e.parks[task]

@@ -1135,7 +1135,8 @@ func (s *hookedStore) SaveWaiting(ctx context.Context, contextID, task string) e
 // TestAParkThatCannotBeKeptEndsWithTheConversationHeld: the run's context
 // ends, or the task is canceled, while a message that answers nothing is
 // being served, so the agent cannot be left parked: its record is let go
-// of before the conversation is free.
+// of before the conversation is free. The cancel then settles the calls the
+// message left asked, under a record of its own.
 func TestAParkThatCannotBeKeptEndsWithTheConversationHeld(t *testing.T) {
 	for _, cancelTask := range []bool{false, true} {
 		name := "the context ends"
@@ -1189,8 +1190,15 @@ func TestAParkThatCannotBeKeptEndsWithTheConversationHeld(t *testing.T) {
 			rig.noParks(t)
 			mu.Lock()
 			defer mu.Unlock()
-			if len(heldAtDetach) != 1 || !heldAtDetach[0] {
-				t.Errorf("the conversation was held when the record was let go of: %v, want once and held", heldAtDetach)
+			want := []bool{true}
+			if cancelTask {
+				want = append(want, true)
+				if tr, _ := store.Load(context.Background(), task.ContextID); len(unanswered(tr)) != 0 {
+					t.Errorf("the cancel left %d calls unanswered", len(unanswered(tr)))
+				}
+			}
+			if !slices.Equal(heldAtDetach, want) {
+				t.Errorf("the conversation was held when a record was let go of: %v, want %v", heldAtDetach, want)
 			}
 		})
 	}

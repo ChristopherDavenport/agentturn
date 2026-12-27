@@ -467,7 +467,8 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	for ending := (*parkEnding)(nil); errors.As(err, &ending); cl, pk, err = e.claim(reqCtx.ContextID, reqCtx.TaskID, cancel) {
 		// The bound is ending the conversation's park: the answer waits
 		// for the record to be let go of, and goes the way an answer
-		// does after a restart.
+		// does after a restart. Or a cancel of the task is settling its
+		// calls, and the claim then finds the task canceled.
 		select {
 		case <-ending.done:
 		case <-ctx.Done():
@@ -962,7 +963,7 @@ func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.Cance
 		e.cancels = map[a2a.TaskID]context.CancelFunc{}
 	}
 	if held := e.busy[contextID]; held != nil {
-		if held.ending {
+		if held.ending || task != "" && held.canceling == task {
 			return nil, nil, &parkEnding{held.done}
 		}
 		return nil, nil, e.busyError(contextID, held.task)

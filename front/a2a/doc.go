@@ -75,7 +75,7 @@
 // executor's own.
 //
 //	exec := a2a.New(cfg)
-//	handler := a2asrv.NewHandler(exec)
+//	handler := exec.RequestHandler()
 //	mux.Handle("/invoke", a2asrv.NewJSONRPCHandler(handler))
 //	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(a2a.AgentCard(ctx, cfg, url, version)))
 //
@@ -245,16 +245,16 @@
 // the task's final status, so a cancel sent as soon as the caller sees
 // input-required finds no run and settles; a cancel that comes before
 // the status reaches the SDK settles too, since the conversation waits
-// on the task by then. The SDK can still answer such a cancel with
-// a2a.ErrTaskNotCancelable: a2a-go v0.3.15 hands a cancel that arrives
-// while it holds the finished execution to that execution, whose result
-// is already input-required (the TODO in its local manager's
-// handleCancelWithConcurrentRun). The conversation is settled then, but
-// the SDK's task store keeps the task input-required: a message on the
-// task within a minute ends canceled, a later one that answers the calls
-// is refused as answering no pending call and one that does not runs as
-// a new turn, and a retried cancel ends the task canceled. The
-// settlement needs nothing the process held, so a cancel after a restart
+// on the task by then. One that comes earlier still, once the run stopped
+// for the caller's answer and before it let go, marks the task canceled,
+// waits for the run and settles what it left. a2a-go v0.3.15 hands a cancel
+// that arrives while it holds the finished execution to that execution, whose
+// result is already input-required (the TODO in its local manager's
+// handleCancelWithConcurrentRun), and answers a2a.ErrTaskNotCancelable for a
+// task that still waits: the handler [Executor.RequestHandler] builds then
+// asks it again, so the task ends canceled. One built with a2asrv.NewHandler
+// does not, and its caller has to send the cancel again; use RequestHandler.
+// The settlement needs nothing the process held, so a cancel after a restart
 // settles the task the old process left, from the task the
 // [ConversationStore] names as waited on ([WaitingStore]) or, under a
 // store that keeps none, from the calls the task's status listed. A
@@ -269,7 +269,8 @@
 // and so listed them again under its own task, leaves them that task's
 // to answer or cancel. A message on the task that was on its way when
 // the cancel came, let through before the task was canceled, does not
-// run: the task stays canceled.
+// run: the task stays canceled. One that comes while the cancel settles the
+// calls waits for it, and ends the same way.
 //
 // # One task per conversation
 //
@@ -401,9 +402,8 @@
 // task left pending, and the executor loads it for every message; the
 // default, [MemoryStore], ends with the process. The SDK's task store
 // holds the tasks themselves, their status and history, and is given
-// with the request handler: RequestHandler(a2asrv.WithTaskStore(s)),
-// or a2asrv.NewHandler(exec, a2asrv.WithTaskStore(s)); without one
-// the SDK keeps them in memory. A durable task store lets a caller
+// with the request handler: RequestHandler(a2asrv.WithTaskStore(s));
+// without one the SDK keeps them in memory. A durable task store lets a caller
 // answer or cancel an input-required task after a restart, as it
 // would before. A2A asks for no durability: Get Task may answer
 // TaskNotFound for a task that is invalid, expired, or completed and

@@ -65,6 +65,20 @@ versions may break the API.
   event's trigger, which `session` takes off and writes as a record of the
   emitting call. No frame shows it. It needs the agenttool version that has the
   field.
+- Fixed (`front/a2a`): a cancel that comes as a run ends is not lost. A task that
+  had just asked its caller for something could answer a `tasks/cancel` with "task
+  cannot be canceled" or "queue is closed" and go on waiting, since a2a-go hands a
+  cancel to a run it has not let go of and answers with that run's end; the
+  handler `Executor.RequestHandler` builds asks again, and the task ends
+  canceled. A host that builds its handler with `a2asrv.NewHandler` does not have
+  this and should use `RequestHandler`.
+- Fixed (`front/a2a`): a cancel that came once a run had stopped for its caller's
+  answer, and before the run was let go of, answered canceled and left the calls
+  unanswered in the conversation, whose next message was then asked for them
+  again. `Executor.Cancel` waits for the run to let go and settles them.
+- Fixed (`front/a2a`): a message on a task whose cancel was settling its calls was
+  refused as on a busy conversation, which failed the task and the cancel with
+  it. It waits, and finds the task canceled.
 - Fixed (`front/a2a`): the release of a call held beside one the caller is asked
   about names who allowed it, as the decision that held it says; it always said
   `policy`, which it still does where that decision names nobody.

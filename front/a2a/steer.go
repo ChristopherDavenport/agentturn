@@ -2,6 +2,7 @@ package a2a
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"maps"
@@ -335,11 +336,29 @@ func steerTrigger(t agentturn.Trigger, messageID string) agentturn.Trigger {
 
 // steering serves [WithDeliverWhileBusy]'s steer inside the interceptors,
 // so the caller is authenticated and its ownership of the task checked
-// before the message reaches a running agent, and passes everything
-// else to the A2A server.
+// before the message reaches a running agent, has a cancel take effect that
+// met a run which was over, and passes everything else to the A2A server.
 type steering struct {
 	a2asrv.RequestHandler
 	e *Executor
+}
+
+// OnCancelTask cancels the task. a2a-go hands a cancel to a run it has not let
+// go of, and answers with that run's end, the question it stopped for among
+// them (a TODO of its local manager says so): the task is refused as not
+// cancelable, and still waits. It has let go of the run by the time it answers,
+// so it is asked again until the task has ended, one way or the other.
+func (h steering) OnCancelTask(ctx context.Context, params *a2a.TaskIDParams) (*a2a.Task, error) {
+	for {
+		task, err := h.RequestHandler.OnCancelTask(ctx, params)
+		if !errors.Is(err, a2a.ErrTaskNotCancelable) || ctx.Err() != nil {
+			return task, err
+		}
+		now, getErr := h.OnGetTask(ctx, &a2a.TaskQueryParams{ID: params.ID, HistoryLength: new(int)})
+		if getErr != nil || now.Status.State.Terminal() && now.Status.State != a2a.TaskStateCanceled {
+			return nil, err
+		}
+	}
 }
 
 func (h steering) OnSendMessage(ctx context.Context, params *a2a.MessageSendParams) (a2a.SendMessageResult, error) {

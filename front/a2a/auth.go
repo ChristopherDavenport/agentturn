@@ -178,7 +178,9 @@ func (e *Executor) Handler(next http.Handler) http.Handler {
 // RequestHandler returns the A2A request handler for the executor, with
 // [Executor.Interceptor] installed after opts' own interceptors, and
 // serving, inside them, a message to a working task under
-// [WithDeliverWhileBusy].
+// [WithDeliverWhileBusy], and a cancel that comes as a run ends, which a
+// handler built with a2asrv.NewHandler can lose (see the package
+// documentation's section on cancel).
 func (e *Executor) RequestHandler(opts ...a2asrv.RequestHandlerOption) a2asrv.RequestHandler {
 	h := a2asrv.NewHandler(e, append(opts, a2asrv.WithCallInterceptor(e.Interceptor()))...)
 	if ih, ok := h.(*a2asrv.InterceptedHandler); ok {
