@@ -52,7 +52,7 @@ func trailOf(t *testing.T, s *agentsession.Session, entry string, resolve func(s
 			continue
 		}
 		said := st.Edge
-		for _, why := range []error{agentsession.ErrChildElsewhere, agentsession.ErrClaimed, agentsession.ErrNotTaken} {
+		for _, why := range []error{agentsession.ErrChildElsewhere, agentsession.ErrClaimed, agentsession.ErrNotTaken, agentsession.ErrNoPoint} {
 			if errors.Is(st.Err, why) {
 				said += ": " + why.Error()
 			}
@@ -71,6 +71,7 @@ func trailOf(t *testing.T, s *agentsession.Session, entry string, resolve func(s
 // agent has no link ends at the record kept beside it.
 func TestAnEventNamesTheLinkOfItsAgent(t *testing.T) {
 	const (
+		noPoint   = "subsession: agentsession: no point named in the session at " + originURL
 		elsewhere = "subsession: agentsession: delegated session held in another system at " + originURL
 		claimed   = "claim: agentsession: claimed, not verified"
 	)
@@ -94,8 +95,8 @@ func TestAnEventNamesTheLinkOfItsAgent(t *testing.T) {
 					[]string{"parents at " + originURL}, 0, true},
 				{"refused", true, func(at agentsession.EntryRef) []string {
 					return []string{originClaim(agentsession.EntryRef{Session: at.Session, Entry: "0123"})}
-				}, "task-1", []string{elsewhere, claimed + " at " + originURL}, 1, true},
-				{"missing", true, nil, "task-1", []string{elsewhere}, 0, true},
+				}, "task-1", []string{noPoint, claimed + " at " + originURL}, 1, true},
+				{"missing", true, nil, "task-1", []string{noPoint}, 0, true},
 				{"an agent elsewhere", false, nil, "task-1", []string{elsewhere}, 0, true},
 				{"no link", false, nil, "task-9", []string{claimed}, 1, false},
 			} {
