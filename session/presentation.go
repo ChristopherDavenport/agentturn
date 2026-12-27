@@ -95,17 +95,24 @@ func (w *writer) recordPresentations(ctx context.Context, resp *openresponses.Re
 		slog.Warn("session: presentations not recorded: the response's member is malformed", "session", w.id, "response", resp.ID, "error", err)
 		return nil
 	}
+	return w.present(ctx, made, resp.ID, w.sentIDs, w.sentItems)
+}
+
+// present writes the presentations made of a request whose input is sent
+// and whose positions stand for the item entries ids, as
+// [writer.recordPresentations] says.
+func (w *writer) present(ctx context.Context, made []openresponses.Presentation, responseID string, ids []string, sent openresponses.Items) error {
 	for _, p := range made {
-		of, ok := w.entriesOf(p)
+		of, ok := entriesOf(p, ids)
 		if !ok {
-			if w.unmappedAreLate(p) {
+			if unmappedAreLate(p, ids, sent) {
 				// A late output a compaction pinned a copy of: no
 				// entry of the path stands at its position, and it is
 				// so on every response that follows.
-				slog.Debug("session: presentation not recorded: it names a late output no entry of the path stands for", "session", w.id, "response", resp.ID, "by", p.By, "of", p.Of)
+				slog.Debug("session: presentation not recorded: it names a late output no entry of the path stands for", "session", w.id, "response", responseID, "by", p.By, "of", p.Of)
 				continue
 			}
-			slog.Warn("session: presentation not recorded: it names a position that is no item entry of the path", "session", w.id, "response", resp.ID, "by", p.By, "of", p.Of)
+			slog.Warn("session: presentation not recorded: it names a position that is no item entry of the path", "session", w.id, "response", responseID, "by", p.By, "of", p.Of)
 			continue
 		}
 		if w.inForce(of, p) {
@@ -129,34 +136,34 @@ func (w *writer) recordPresentations(ctx context.Context, resp *openresponses.Re
 	return nil
 }
 
-// entriesOf is the item entries the positions of p stand for in the
-// request in flight, and false when one stands for none.
-func (w *writer) entriesOf(p openresponses.Presentation) ([]string, bool) {
+// entriesOf is the item entries the positions of p stand for in a request
+// whose positions stand for ids, and false when one stands for none.
+func entriesOf(p openresponses.Presentation, ids []string) ([]string, bool) {
 	if p.By == "" || len(p.Of) == 0 {
 		return nil, false
 	}
 	of := make([]string, 0, len(p.Of))
 	for _, k := range p.Of {
-		if k < 0 || k >= len(w.sentIDs) || w.sentIDs[k] == "" || slices.Contains(of, w.sentIDs[k]) {
+		if k < 0 || k >= len(ids) || ids[k] == "" || slices.Contains(of, ids[k]) {
 			return nil, false
 		}
-		of = append(of, w.sentIDs[k])
+		of = append(of, ids[k])
 	}
 	return of, true
 }
 
 // unmappedAreLate reports whether every position of p that stands for no
 // entry holds a late output, and p names one such position at least.
-func (w *writer) unmappedAreLate(p openresponses.Presentation) bool {
+func unmappedAreLate(p openresponses.Presentation, ids []string, sent openresponses.Items) bool {
 	any := false
 	for _, k := range p.Of {
-		if k < 0 || k >= len(w.sentIDs) || k >= len(w.sentItems) {
+		if k < 0 || k >= len(ids) || k >= len(sent) {
 			return false
 		}
-		if w.sentIDs[k] != "" {
+		if ids[k] != "" {
 			continue
 		}
-		if _, late := agentsession.LateOf(w.sentItems[k]); !late {
+		if _, late := agentsession.LateOf(sent[k]); !late {
 			return false
 		}
 		any = true

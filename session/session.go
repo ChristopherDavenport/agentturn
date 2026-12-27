@@ -267,10 +267,12 @@
 //     cannot name its queued entry; the run's end closes that one.
 //   - a fold reported through [Recorder.Fold]: a compaction entry whose
 //     first_kept is the entry of the first item the transform kept, with
-//     the summary and the settings in force, and a fold member naming
-//     the fold's own model call by response ID, model and request hash;
-//     that hash is of the fold's request, which no path rebuilds, and
-//     is kept so a replay can recognise the call. A fold that pinned
+//     the summary and the settings in force, the request that wrote the
+//     summary, which a reader rebuilds from the path and checks with
+//     Session.Verify (format 0.28; it has no hash when the path cannot
+//     rebuild it, and the log says why), and a fold member naming the
+//     fold's own model call by response ID, model and the hash of the
+//     request as sent, so a replay can recognise the call. A fold that pinned
 //     items, compact.WithPin, writes them to the entry's pinned member,
 //     where the context algorithm places them after the summary as the
 //     request carries them, so the calls after such a fold keep their
@@ -597,9 +599,10 @@ type UnplacedFold struct {
 
 // FoldMember is the member a compaction entry carries, beyond those the
 // format defines, naming the fold's own model call and the budget it
-// was made under. Its value is a [FoldCall]. Readers of the format preserve members they do not
-// define, and Session.Verify never reads it: the request it hashes is
-// the fold's, which no path rebuilds.
+// was made under. Its value is a [FoldCall]. Readers of the format preserve
+// members they do not define, and Session.Verify never reads it: what it
+// checks is the entry's own request, which says how the path rebuilds the
+// one the fold sent.
 const FoldMember = "fold"
 
 // ConfigBaseMember is the member a run start entry carries, beyond
@@ -617,7 +620,8 @@ const ConfigBaseMember = "config_base"
 type FoldCall struct {
 	// RequestHash is the hash, in the format's canonical form, of the
 	// request the fold sent, for the local summary fold; empty for the
-	// compaction endpoint.
+	// compaction endpoint. In a sidecar session it differs from the one
+	// the entry's request carries, which is of the media as recorded.
 	RequestHash string `json:"request_hash,omitempty"`
 	// ResponseID is the ID of the response the call produced.
 	ResponseID string `json:"response_id,omitempty"`
@@ -6276,8 +6280,8 @@ func (r *Recorder) release(runID string, w *writer) {
 //
 // A fold that was applied becomes a compaction
 // entry naming the entry of the first kept item as first_kept, with
-// the summary, the settings in force, the token estimate, the usage
-// and the fold's own call under [FoldMember]; a fold that failed
+// the summary, the request that wrote it, the settings in force, the token
+// estimate, the usage and the fold's own call under [FoldMember]; a fold that failed
 // becomes a custom entry in [FailedFoldNS]. The run ID on the context
 // says which session the fold belongs to, so a child's transform
 // reports into the child's session; without one, the fold is the
@@ -7153,7 +7157,7 @@ type hashResult struct {
 // path once.
 func (w *writer) hashed(req openresponses.Request) (hashResult, error) {
 	omit := w.omitFor(req.Model)
-	expected, ok := w.rebuild(req.Model, omit)
+	expected, ok := w.rebuild(req.Model, omit, len(w.values))
 	if !ok {
 		return hashResult{omit: omit, unhashed: &Unhashed{Reason: "the last fold recorded keeps more items than the recorder holds"}}, nil
 	}
@@ -8754,6 +8758,11 @@ func (w *writer) fold(ctx context.Context, f compact.Fold) error {
 		_, err = w.append(ctx, &agentsession.CustomEntry{NS: UnplacedFoldNS, Data: raw})
 		return err
 	}
+	// Taken while the path and the writer still stand before this fold.
+	request, err := w.summaryRequest(ctx, f, split)
+	if err != nil {
+		return err
+	}
 	recorded := make(openresponses.Items, 0, 1+len(f.Pinned))
 	for _, item := range append(openresponses.Items{f.Summary}, f.Pinned...) {
 		r, err := w.sidecar(ctx, item)
@@ -8778,6 +8787,7 @@ func (w *writer) fold(ctx context.Context, f compact.Fold) error {
 		Config:       w.settings,
 		TokensBefore: f.TokensBefore,
 		Usage:        f.Usage,
+		Request:      request,
 		// A fold a host or a person asked for, with what it asked
 		// the summariser to follow; never one the budget or an
 		// overflow's retry forced (#306, agentsession#277).
@@ -8821,8 +8831,8 @@ func (w *writer) fold(ctx context.Context, f compact.Fold) error {
 
 // foldCall names the model call a fold made: the model it was asked
 // of and the budget it was made under, the hash of its request, when it
-// has one, and its response ID. The request itself is not kept, as it
-// holds the whole folded prefix. When the request cannot be hashed the
+// has one, and its response ID. The hash is of the request as sent, inline
+// media included, which is what a replay is given to compare. When the request cannot be hashed the
 // call is returned without the hash, with the error.
 func foldCall(f compact.Fold) (FoldCall, error) {
 	budget := f.Budget

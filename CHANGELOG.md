@@ -7,6 +7,16 @@ versions may break the API.
 
 ## Unreleased
 
+- Added (`session`): a compaction records the request that wrote its summary
+  (agentsession RFC 0001, format 0.28), so a reader rebuilds it from the path and
+  `Session.Verify` checks it: its settings, the summary prompt, and as `omit` the
+  items left out and the outputs and images sent as a placeholder. What the
+  summariser's adapter sent in place of items is written as `presentation`
+  entries before it. A request the path does not rebuild has no hash, and the log
+  names the first item that differs: a hook added an item or rewrote one, a
+  placeholder replaced part of a pinned item, or a quarantine had the transform
+  fold again what an earlier compaction stands for. It needs the agentsession
+  version with `SummaryRequest`.
 - Added (`compact`): `Fold` says all that its summary's model was asked:
   `Added`, how many items at the end of `Request`'s input the transform added
   (the summary prompt), and `Presented`, what the adapter says it sent in place

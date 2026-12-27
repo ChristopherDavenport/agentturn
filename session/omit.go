@@ -29,7 +29,8 @@ type rebuiltItem struct {
 }
 
 // rebuild is the input the stored path rebuilds for a request to model
-// under omit, as the context algorithm reads it: the summary of the
+// under omit from the writer's items before end, all of them but for a
+// fold's request, as the context algorithm reads it: the summary of the
 // last fold recorded and the items that fold pinned, then the items
 // written as item entries from the fold's first kept one on, less the
 // ones omit leaves out, with the outputs and the image parts it
@@ -37,7 +38,7 @@ type rebuiltItem struct {
 // cannot rebuild it: a fold that keeps more items than the writer
 // holds, or an images member that names an entry the writer does not
 // place.
-func (w *writer) rebuild(model string, omit agentsession.Omit) ([]rebuiltItem, bool) {
+func (w *writer) rebuild(model string, omit agentsession.Omit, end int) ([]rebuiltItem, bool) {
 	from := 0
 	var out []rebuiltItem
 	if w.foldSet {
@@ -48,7 +49,7 @@ func (w *writer) rebuild(model string, omit agentsession.Omit) ([]rebuiltItem, b
 		out = append(out, w.foldHead()...)
 	}
 	listed := idSet(omit.Items)
-	for i := from; i < len(w.values); i++ {
+	for i := from; i < end; i++ {
 		if w.custom[i] || !w.meta[i].folded && listed[w.items[i]] || w.leftOut(i, model, omit) {
 			continue
 		}
@@ -272,14 +273,15 @@ func (w *writer) same(sent *sentInput, k int, r rebuiltItem) bool {
 // under it, so what it returns is one the path rebuilds sent from.
 func (w *writer) describe(sent *sentInput, model string) (agentsession.Omit, []rebuiltItem, bool) {
 	base := w.omitFor(model)
-	if want, got, ok := w.describeOver(sent, model, base); ok {
+	if want, got, ok := w.describeOver(sent, model, base, len(w.values)); ok {
 		return want, got, true
 	}
-	return w.describeOver(sent, model, agentsession.Omit{Reasoning: base.Reasoning})
+	return w.describeOver(sent, model, agentsession.Omit{Reasoning: base.Reasoning}, len(w.values))
 }
 
-// describeOver is describe for a setting that adds to base.
-func (w *writer) describeOver(in *sentInput, model string, base agentsession.Omit) (agentsession.Omit, []rebuiltItem, bool) {
+// describeOver is describe for a setting that adds to base, over the
+// writer's items before end.
+func (w *writer) describeOver(in *sentInput, model string, base agentsession.Omit, end int) (agentsession.Omit, []rebuiltItem, bool) {
 	sent := in.items
 	from, j := 0, 0
 	if w.foldSet {
@@ -319,7 +321,7 @@ func (w *writer) describeOver(in *sentInput, model string, base agentsession.Omi
 	// the text that stood in for those that were.
 	var images []bool
 	placeholder := ""
-	for i := from; i < len(w.values); i++ {
+	for i := from; i < end; i++ {
 		if w.custom[i] {
 			continue
 		}
@@ -396,7 +398,7 @@ func (w *writer) describeOver(in *sentInput, model string, base agentsession.Omi
 	case base.Images != nil:
 		want.Images = base.Images
 	}
-	got, ok := w.rebuild(model, want)
+	got, ok := w.rebuild(model, want, end)
 	if !ok || !w.matches(in, got) {
 		return agentsession.Omit{}, nil, false
 	}
