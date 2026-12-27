@@ -5,6 +5,26 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Changed (breaking, `session`): a record of the agent a call reached becomes a
+  link only for the tools the host names, with the new option
+  `WithCalleeTools`; the default is none, and the record is then a custom
+  entry. A host that uses `tools/a2a` passes the name of each such tool to
+  `Start`, `Resume` and `New`, or its sessions say no longer where delegated
+  work went. Before, a record of the namespace `agentturn:a2a_callee` became a
+  link whoever sent it, and an MCP server sends records of any namespace: any
+  configured server could write a link of its choosing into the session.
+- Added (`session`): a2a-mcp's record of the agent a call reached
+  (`a2a-mcp:reached`) becomes the call's link too, and one with `cancel`
+  `sent` the notice naming that link, for the tools `WithCalleeTools` names.
+  A cancel that is a call of its own, as `agent_cancel` is, names the latest
+  link to the task of any call.
+- Fixed: the record in the `Details` of a background task's end goes to
+  `Config.ToolRecorder`, beside the call that started the task, before its late
+  output is delivered. It was dropped, where the same result of a call that
+  waited had its record kept.
+
 ## v0.0.65 - 2026-12-27
 
 - Added (`front/a2a`): `HandlerRoundTripper`, moved from `tools/a2a`: a

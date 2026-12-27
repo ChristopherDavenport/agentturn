@@ -320,17 +320,21 @@
 //     the asker said, so a run cut while a person was deciding shows
 //     the open question. Details for in-process subscribers alone are
 //     not recorded.
-//   - a record tools/a2a writes for the callee a call reached, in the
-//     agentturn:a2a_callee namespace, through either of those: a link
-//     entry of the call in place of the custom entry, naming the URL,
-//     task and context, the subsession link
+//   - a record of the agent a call reached over A2A, through either of
+//     those, of a tool [WithCalleeTools] names: tools/a2a's, in the
+//     agentturn:a2a_callee namespace, or a2a-mcp's, in a2a-mcp:reached. It
+//     is a link entry of the call in place of the custom entry, naming the
+//     URL, task and context, the subsession link
 //     agentsession.NewCalleeSubsessionLink builds for relation
-//     subsession and the peer link for peer; and one for a cancel the
-//     call sent, agentturn:a2a_cancel: the cancel notice naming the
-//     latest link of the call to the same URL and task on the path. The
-//     recorder reads their JSON and imports neither tools/a2a nor
+//     subsession and the peer link for peer; and one for a cancel that was
+//     sent, agentturn:a2a_cancel or a2a-mcp's with cancel sent, is the
+//     cancel notice naming the
+//     latest link of the call to the same URL and task on the path, or, for
+//     a2a-mcp's, whose agent_cancel is a call of its own, of any call. The
+//     recorder reads their JSON and imports neither their modules nor
 //     a2a-go. A record it cannot write as a link stays the custom entry
-//     it was: one that does not decode, carries a member the link has
+//     it was: one of a tool the host did not name, since any MCP server may
+//     send one; one that does not decode, carries a member the link has
 //     no place for, names another relation or none, or names no URL or
 //     no call the session holds; one a nested call wrote, through
 //     agentturn.Invoke, whose callee is that call's and not the one
@@ -1016,6 +1020,8 @@ type Recorder struct {
 	parts    func(context.Context, openresponses.Request) ([]agentsession.InstructionPart, []agentsession.OmittedPart)
 	reopened func(*agentsession.Session)
 	now      func() time.Time
+	// calleeTools are the tools [WithCalleeTools] names.
+	calleeTools map[string]bool
 	// blobs is the writer [WithMedia] names, nil for the store's; stored
 	// holds the hash of each blob put, so a blob is stored once however
 	// many items name it.
@@ -1620,8 +1626,9 @@ func (h *heldReport) inbox() *inboxItem {
 
 // callRecord is what the path holds for one function call.
 type callRecord struct {
-	// entry is the ID of the item entry holding the call.
-	entry string
+	// entry is the ID of the item entry holding the call, and name the
+	// tool it calls.
+	entry, name string
 	// args are the arguments as the model wrote them, and decided those
 	// the last decision on the path that rewrote them gave it, "" when
 	// none did.
@@ -4477,8 +4484,8 @@ func (r *Recorder) appendBeside(ctx context.Context, ns string, data json.RawMes
 // reaches: each record is written as a custom entry in the record's
 // namespace, at the leaf of the run on the context, with call_id
 // naming the call that wrote it, durably before it returns, as
-// [Recorder.Annotate] writes one; the callee and cancel records of
-// tools/a2a are written as link entries of the call instead, as the
+// [Recorder.Annotate] writes one; the callee and cancel records of a
+// tool [WithCalleeTools] names are written as link entries of the call instead, as the
 // package documentation says. Only RecordFunc reads them so: a
 // recorder that wraps [Recorder.Annotate] writes them as custom
 // entries. Set it as
@@ -4793,14 +4800,14 @@ func appOnlyCalls(path []agentsession.Entry) map[string]bool {
 // for a call no dispatch reached.
 func callRecordOf(c *agentsession.Call, h agentsession.Header, off bool) *callRecord {
 	if c.Output != nil {
-		return &callRecord{entry: c.Entry.Base().ID, args: c.Call.Arguments, dispatched: len(c.Dispatches) > 0, answered: true}
+		return &callRecord{entry: c.Entry.Base().ID, name: c.Call.Name, args: c.Call.Arguments, dispatched: len(c.Dispatches) > 0, answered: true}
 	}
 	decided := c.Args()
 	if sameJSON(json.RawMessage(decided), c.Call.Arguments) {
 		decided = ""
 	}
 	rec := &callRecord{
-		entry: c.Entry.Base().ID, args: c.Call.Arguments, decided: decided,
+		entry: c.Entry.Base().ID, name: c.Call.Name, args: c.Call.Arguments, decided: decided,
 		held: c.Held(), dispatched: len(c.Dispatches) > 0, rejected: c.Rejected(), ended: c.Answered(),
 		unknown: c.State(h) == agentsession.CallUnknown || off,
 	}
@@ -8019,7 +8026,7 @@ func (w *writer) itemFrom(ctx context.Context, item openresponses.Item, response
 			w.appOnly[v.CallID] = true
 			break
 		}
-		w.calls[v.CallID] = &callRecord{entry: id, args: v.Arguments}
+		w.calls[v.CallID] = &callRecord{entry: id, name: v.Name, args: v.Arguments}
 		w.open = append(w.open, v.CallID)
 	case *openresponses.FunctionCallOutput:
 		w.close(v.CallID)

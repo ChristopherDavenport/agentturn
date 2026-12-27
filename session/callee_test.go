@@ -36,6 +36,11 @@ func cancelRecord(url, task string) rawRecord {
 	return rawRecord{a2aCancelNS, string(data)}
 }
 
+func reachedRecord(url, task, context, relation, cancel string) rawRecord {
+	data, _ := json.Marshal(map[string]string{"url": url, "task": task, "context": context, "relation": relation, "cancel": cancel})
+	return rawRecord{a2aReachedNS, string(data)}
+}
+
 // recordsTool returns a tool named remote that writes records through
 // agenttool.WriteRecord, as tools/a2a does while a call runs, and then
 // answers.
@@ -178,6 +183,27 @@ func TestA2ARecordsAreLinks(t *testing.T) {
 			callees: []calleeShape{{agentsession.RelSubsession, "task-1", false, true}},
 		},
 		{
+			name:    "a2a-mcp's record",
+			records: []rawRecord{{a2aReachedNS, `{"url":"` + url + `","task":"task-1","context":"ctx-1","relation":"subsession"}`}},
+			entries: "link:subsession",
+			callees: []calleeShape{{agentsession.RelSubsession, "task-1", false, true}},
+		},
+		{
+			name:    "a2a-mcp's cancel",
+			records: []rawRecord{reachedRecord(url, "task-1", "ctx-1", "subsession", ""), reachedRecord(url, "task-1", "ctx-1", "", "sent")},
+			entries: "link:subsession cancel",
+			callees: []calleeShape{{agentsession.RelSubsession, "task-1", true, false}},
+		},
+		{
+			name: "a2a-mcp's with neither, both or another word stays a custom entry",
+			records: []rawRecord{
+				reachedRecord(url, "task-1", "ctx-1", "", ""),
+				reachedRecord(url, "task-1", "ctx-1", "subsession", "sent"),
+				reachedRecord(url, "task-1", "ctx-1", "", "done"),
+			},
+			entries: strings.Join([]string{a2aReachedNS, a2aReachedNS, a2aReachedNS}, " "),
+		},
+		{
 			name:    "a cancel that does not decode stays a custom entry",
 			records: []rawRecord{calleeRecord(url, "task-1", "ctx-1", "subsession"), {a2aCancelNS, `{"task": 7}`}},
 			entries: "link:subsession " + a2aCancelNS,
@@ -187,7 +213,7 @@ func TestA2ARecordsAreLinks(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			store := agentsession.NewMemoryStore()
-			rec, s, err := Start(ctx, store, agentsession.Header{})
+			rec, s, err := Start(ctx, store, agentsession.Header{}, WithCalleeTools("remote"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -266,7 +292,7 @@ func callRecordBetween(t *testing.T, s *agentsession.Session, from, to string) s
 func TestA2ARecordsOfARecordableResult(t *testing.T) {
 	ctx := context.Background()
 	store := agentsession.NewMemoryStore()
-	rec, s, err := Start(ctx, store, agentsession.Header{})
+	rec, s, err := Start(ctx, store, agentsession.Header{}, WithCalleeTools("remote"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +329,7 @@ func TestA2ACalleeAcrossARestart(t *testing.T) {
 	ctx := context.Background()
 	const url = "https://remote.example/a2a"
 	store := agentsession.NewMemoryStore()
-	rec, s, err := Start(ctx, store, agentsession.Header{})
+	rec, s, err := Start(ctx, store, agentsession.Header{}, WithCalleeTools("remote"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +369,7 @@ func TestA2ACalleeAcrossARestart(t *testing.T) {
 
 	// A restart: the call is dispatched again, reaches task-2, and asks
 	// task-1 to stop.
-	rec, s, err = Resume(ctx, store, s.ID())
+	rec, s, err = Resume(ctx, store, s.ID(), WithCalleeTools("remote"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,7 +417,7 @@ func TestReplayedA2AOutputKeepsItsCallees(t *testing.T) {
 	ctx := context.Background()
 	const url = "https://remote.example/a2a"
 	store := agentsession.NewMemoryStore()
-	rec, s, err := Start(ctx, store, agentsession.Header{})
+	rec, s, err := Start(ctx, store, agentsession.Header{}, WithCalleeTools("remote"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +451,7 @@ func TestReplayedA2AOutputKeepsItsCallees(t *testing.T) {
 		t.Fatalf("call = %+v, callees = %+v", c, shapesOf(left))
 	}
 
-	rec, s, err = Resume(ctx, store, s.ID())
+	rec, s, err = Resume(ctx, store, s.ID(), WithCalleeTools("remote"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -585,7 +611,7 @@ func TestA2ACancelOffThePath(t *testing.T) {
 	ctx := context.Background()
 	const url = "https://remote.example/a2a"
 	store := agentsession.NewMemoryStore()
-	rec, s, err := Start(ctx, store, agentsession.Header{})
+	rec, s, err := Start(ctx, store, agentsession.Header{}, WithCalleeTools("remote"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -625,7 +651,7 @@ func TestA2ANestedCallRecordStaysCustom(t *testing.T) {
 	ctx := context.Background()
 	const url = "https://remote.example/a2a"
 	store := agentsession.NewMemoryStore()
-	rec, s, err := Start(ctx, store, agentsession.Header{})
+	rec, s, err := Start(ctx, store, agentsession.Header{}, WithCalleeTools("outer", "remote"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -671,7 +697,7 @@ func TestA2AJobCancelInAChild(t *testing.T) {
 	ctx := context.Background()
 	const url = "https://remote.example/a2a"
 	store := agentsession.NewMemoryStore()
-	rec, s, err := Start(ctx, store, agentsession.Header{})
+	rec, s, err := Start(ctx, store, agentsession.Header{}, WithCalleeTools("remote"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -777,7 +803,7 @@ func TestReplayedA2ACopyIsFinished(t *testing.T) {
 			ctx := context.Background()
 			armed := false
 			store := failingNotice{agentsession.NewMemoryStore(), &armed}
-			rec, s, err := Start(ctx, store, agentsession.Header{})
+			rec, s, err := Start(ctx, store, agentsession.Header{}, WithCalleeTools("remote"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -814,7 +840,7 @@ func TestReplayedA2ACopyIsFinished(t *testing.T) {
 			// The failed run gave the call up; the next attempt seeds
 			// an agent from the record again.
 			if restart {
-				rec, s, err = Resume(ctx, store, s.ID())
+				rec, s, err = Resume(ctx, store, s.ID(), WithCalleeTools("remote"))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -922,7 +948,7 @@ func TestForkCopiesNoCallees(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rec, fork, err := Start(ctx, store, agentsession.Header{Base: base, ParentSession: origin.ID()})
+	rec, fork, err := Start(ctx, store, agentsession.Header{Base: base, ParentSession: origin.ID()}, WithCalleeTools("remote"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -977,7 +1003,7 @@ func TestStaleReplayAnswerCopiesNothing(t *testing.T) {
 	ctx := context.Background()
 	const url = "https://remote.example/a2a"
 	store := agentsession.NewMemoryStore()
-	rec, s, err := Start(ctx, store, agentsession.Header{})
+	rec, s, err := Start(ctx, store, agentsession.Header{}, WithCalleeTools("remote"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1055,6 +1081,86 @@ func TestStaleReplayAnswerCopiesNothing(t *testing.T) {
 	// same task, was not, and must not be taken for its copy.
 	if len(callees) != 1 || callees[0].Dispatch != call.Dispatches[0].ID || callees[0].Cancelled {
 		t.Errorf("callees = %+v, want the new dispatch's own link alone, not cancelled", shapesOf(callees))
+	}
+	verifyAll(t, s)
+}
+
+// TestOnlyANamedToolWritesLinks: a namespace is no proof of who wrote a
+// record, so one of a tool the host did not name is a custom entry,
+// written while the call runs or beside its result, whatever tools it
+// did name.
+func TestOnlyANamedToolWritesLinks(t *testing.T) {
+	const url = "https://remote.example/a2a"
+	records := []rawRecord{calleeRecord(url, "task-1", "ctx-1", "subsession"), cancelRecord(url, "task-1")}
+	for name, opts := range map[string][]Option{"none named": nil, "another named": {WithCalleeTools("agent_send", "remot")}} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			rec, s, err := Start(ctx, agentsession.NewMemoryStore(), agentsession.Header{}, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tool := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+				for _, r := range records {
+					if err := agenttool.WriteRecord(ctx, r); err != nil {
+						return agenttool.Result{}, err
+					}
+				}
+				res := agenttool.Text("done")
+				res.Details = reachedRecord(url, "task-1", "ctx-1", "subsession", "")
+				return res, nil
+			})
+			a := agentturn.New(agentturn.Config{Model: allCalls{}, Tools: []agenttool.Tool{tool}, ToolRecorder: rec.RecordFunc()})
+			defer rec.Attach(a)()
+			if _, err := a.Prompt(ctx, openresponses.UserText("go")); err != nil {
+				t.Fatal(err)
+			}
+			call := callsOf(t, s)["remote"]
+			want := strings.Join([]string{a2aCalleeNS, a2aCancelNS, a2aReachedNS}, " ")
+			if got := callRecordBetween(t, s, call.Dispatch.ID, call.Output.ID); got != want {
+				t.Errorf("between dispatch and output = %q, want %q", got, want)
+			}
+			if n := len(links(s)); n != 0 {
+				t.Errorf("%d links", n)
+			}
+			verifyAll(t, s)
+		})
+	}
+}
+
+// TestACancelOfACallOfItsOwn: a2a-mcp's agent_cancel is a call, and the
+// link its notice names is the call's that sent the work.
+func TestACancelOfACallOfItsOwn(t *testing.T) {
+	ctx := context.Background()
+	const url = "https://remote.example/a2a"
+	rec, s, err := Start(ctx, agentsession.NewMemoryStore(), agentsession.Header{}, WithCalleeTools("remote", "agent_cancel"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := agentturn.Config{Model: allCalls{}, ToolRecorder: rec.RecordFunc()}
+	cfg.Tools = []agenttool.Tool{recordsTool(reachedRecord(url, "task-1", "ctx-1", "subsession", ""))}
+	a := agentturn.New(cfg)
+	defer rec.Attach(a)()
+	if _, err := a.Prompt(ctx, openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	cancel := agenttool.NewFunc("agent_cancel", "", json.RawMessage(`{"type":"object"}`), func(context.Context, agenttool.Call) (agenttool.Result, error) {
+		res := agenttool.Text("cancelled")
+		res.Details = reachedRecord(url, "task-1", "ctx-1", "", "sent")
+		return res, nil
+	})
+	cfg.Tools = []agenttool.Tool{cancel}
+	if err := a.SetConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Prompt(ctx, openresponses.UserText("stop it")); err != nil {
+		t.Fatal(err)
+	}
+	callees, err := s.Callees(s.Leaf())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(callees) != 1 || !callees[0].Cancelled || callees[0].CallID != callsOf(t, s)["remote"].ID() {
+		t.Errorf("callees = %+v", callees)
 	}
 	verifyAll(t, s)
 }

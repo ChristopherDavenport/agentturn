@@ -47,7 +47,7 @@ func TestALateResultNamesThePeerLink(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			store := agentsession.NewMemoryStore()
-			rec, s, err := Start(ctx, store, agentsession.Header{})
+			rec, s, err := Start(ctx, store, agentsession.Header{}, WithCalleeTools("remote"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -83,7 +83,7 @@ func TestALateResultNamesThePeerLink(t *testing.T) {
 					t.Fatal(err)
 				}
 				unsub()
-				if rec, s, err = Resume(ctx, store, s.ID()); err != nil {
+				if rec, s, err = Resume(ctx, store, s.ID(), WithCalleeTools("remote")); err != nil {
 					t.Fatal(err)
 				}
 				opts, err := AgentOptions(s)

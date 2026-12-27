@@ -435,6 +435,13 @@ func (ts *agentTasks) end(lt *liveTask) {
 	if why != "" && st.Status == agenttool.TaskCancelled {
 		st.Message = why
 	}
+	if st.Result != nil {
+		// What the task returned beside its output, which no late output
+		// holds: recorded as an inline result's is, by the call it is of.
+		if r, ok := st.Result.Details.(agenttool.Recordable); ok {
+			_ = agenttool.WriteRecord(lt.rec, r)
+		}
+	}
 	if lt.foreign {
 		// LocalTasks writes the ended record of its own tasks.
 		_ = agenttool.BackgroundEnd(lt.rec, agenttool.BackgroundKindTask, lt.task.ID(), endReason(st))
