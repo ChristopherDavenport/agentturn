@@ -38,6 +38,9 @@ versions may break the API.
   its message, with the A2A task, as `session`, `call` and `task`. Without the
   option none is sent and a caller's is dropped. It says nothing of who may
   decide an approval, which stays `WithChosenBy`.
+- Added (`session`): `Recorder.Judged` writes that another session judged this
+  one, or an entry of it, as the `judged_by` link, where `Annotate` writes its
+  entries.
 - Fixed: the record in the `Details` of a background task's end goes to
   `Config.ToolRecorder`, beside the call that started the task, before its late
   output is delivered. It was dropped, where the same result of a call that

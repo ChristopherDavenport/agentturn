@@ -4158,6 +4158,28 @@ func (r *Recorder) Annotate(ctx context.Context, ns string, data any) (string, e
 	return r.annotate(ctx, ns, data, "")
 }
 
+// Judged writes that the session judge judged this one: a link with rel
+// judged_by at the leaf of the session [Recorder.SessionOf] names for the
+// context, as [Recorder.Annotate] writes there, from beside the run or
+// inside it. target is the entry the judgement is about, the call a model
+// was asked whether to allow or the last entry of what it read, and "" for
+// none: the entry the judge's own outcome names. The judge's session names
+// this one as its parent_session, which is its host's to write. It returns
+// the link's ID. The link is no part of the context, and its work none of
+// this session's cost.
+func (r *Recorder) Judged(ctx context.Context, judge, target string) (string, error) {
+	if judge == "" {
+		return "", errors.New("session: a judge has no session to name")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w, err := r.spawnWriter(ctx)
+	if err != nil {
+		return "", err
+	}
+	return w.append(context.WithoutCancel(ctx), agentsession.NewJudgedByLink(judge, target))
+}
+
 // annotate is [Recorder.Annotate] with a call to file the entry under
 // when the context carries none the session holds: the call a question
 // is about, for [Recorder.Elicitor], which a front asking about a
