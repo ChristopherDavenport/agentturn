@@ -2,13 +2,21 @@ package a2a
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/agentturn"
+	"github.com/ChristopherDavenport/openresponses"
 	"github.com/a2aproject/a2a-go/a2a"
 	"github.com/a2aproject/a2a-go/a2asrv"
+	"github.com/a2aproject/a2a-go/a2asrv/eventqueue"
 )
 
 // heldAtTheEnd is a task store that keeps the A2A server at the last event of
@@ -182,5 +190,262 @@ func TestAMessageThatMeetsItsTasksCancel(t *testing.T) {
 		if len(c.events) != 1 || c.events[0].(*a2a.TaskStatusUpdateEvent).Status.State != a2a.TaskStateCanceled {
 			t.Errorf("%s wrote %+v, want the task canceled", what, c.events)
 		}
+	}
+}
+
+// TestACancelThatNamesAnotherContext: a cancel finds the task's run by the
+// task, and waits for it, whatever context it names.
+func TestACancelThatNamesAnotherContext(t *testing.T) {
+	for _, contextID := range []string{"", "another"} {
+		t.Run("context "+contextID, func(t *testing.T) {
+			entered := make(chan struct{})
+			var over atomic.Bool
+			wait := agenttool.NewFunc("wait", "", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+				close(entered)
+				<-ctx.Done()
+				over.Store(true)
+				return agenttool.Result{}, ctx.Err()
+			})
+			exec := New(agentturn.Config{Model: callsThenDone{"wait"}, Tools: []agenttool.Tool{wait}})
+			ran := make(chan error, 1)
+			go func() {
+				ran <- exec.Execute(context.Background(), &a2asrv.RequestContext{Message: userMessage("go"), TaskID: "t1", ContextID: "c1"}, &capture{})
+			}()
+			<-entered
+			q := &capture{}
+			if err := exec.Cancel(context.Background(), &a2asrv.RequestContext{TaskID: "t1", ContextID: contextID}, q); err != nil {
+				t.Fatal(err)
+			}
+			if !over.Load() || len(q.events) != 1 || q.events[0].(*a2a.TaskStatusUpdateEvent).Status.State != a2a.TaskStateCanceled {
+				t.Errorf("run over %v, events %+v, want the run stopped and the task canceled once", over.Load(), q.events)
+			}
+			if err := <-ran; err != nil {
+				t.Errorf("the run = %v", err)
+			}
+		})
+	}
+}
+
+// cancelsWith is an A2A server that answers each cancel with err, and has the
+// task in state.
+type cancelsWith struct {
+	a2asrv.RequestHandler
+	err   error
+	state a2a.TaskState
+	asked int
+}
+
+func (h *cancelsWith) OnCancelTask(context.Context, *a2a.TaskIDParams) (*a2a.Task, error) {
+	h.asked++
+	return nil, fmt.Errorf("failed to cancel: %w", h.err)
+}
+
+func (h *cancelsWith) OnGetTask(_ context.Context, q *a2a.TaskQueryParams) (*a2a.Task, error) {
+	return &a2a.Task{ID: q.ID, Status: a2a.TaskStatus{State: h.state}}, nil
+}
+
+// TestACancelIsPutToTheServerAFewTimes: a cancel is asked for again only while
+// the task goes on, and no more than a few times; the caller is then told that
+// the task is not canceled.
+func TestACancelIsPutToTheServerAFewTimes(t *testing.T) {
+	refused := errors.New("may not")
+	for _, tc := range []struct {
+		name     string
+		err      error
+		state    a2a.TaskState
+		asked    int
+		canceled bool
+		is       error
+		says     string
+	}{
+		{"always a run that is ending", a2a.ErrTaskNotCancelable, a2a.TaskStateInputRequired, maxCancelTries, false, a2a.ErrTaskNotCancelable, "the task is not canceled"},
+		{"a task that completed", a2a.ErrTaskNotCancelable, a2a.TaskStateCompleted, 1, false, a2a.ErrTaskNotCancelable, "failed to cancel"},
+		{"a run that found the task canceled", eventqueue.ErrQueueClosed, a2a.TaskStateCanceled, 1, true, nil, ""},
+		{"another error", refused, a2a.TaskStateInputRequired, 1, false, refused, "may not"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := &cancelsWith{err: tc.err, state: tc.state}
+			task, err := steering{RequestHandler: server}.OnCancelTask(context.Background(), &a2a.TaskIDParams{ID: "t1"})
+			if server.asked != tc.asked || (task != nil) != tc.canceled || !errors.Is(err, tc.is) || err != nil && !strings.Contains(err.Error(), tc.says) {
+				t.Errorf("asked %d times, %+v, %v", server.asked, task, err)
+			}
+		})
+	}
+}
+
+// canceledOnce cancels the task, and checks that it is, once, on the stream of
+// its events, and that nothing is left of it. It returns the conversation.
+func canceledOnce(t *testing.T, exec *Executor, h a2asrv.RequestHandler, store *MemoryStore, id a2a.TaskID, events <-chan a2a.Event) agentturn.Transcript {
+	t.Helper()
+	task, err := h.OnCancelTask(as("a-token"), &a2a.TaskIDParams{ID: id})
+	if err != nil || task.Status.State != a2a.TaskStateCanceled {
+		t.Fatalf("cancel = %+v, %v, want the task canceled", task, err)
+	}
+	canceled := 0
+	for ev := range events {
+		if st, ok := ev.(*a2a.TaskStatusUpdateEvent); ok && st.Status.State == a2a.TaskStateCanceled {
+			canceled++
+		}
+	}
+	if canceled != 1 {
+		t.Errorf("the stream said %d times that the task is canceled, want once", canceled)
+	}
+	tr, _ := store.Load(context.Background(), task.ContextID)
+	if n := len(unanswered(tr)); n != 0 {
+		t.Errorf("the conversation holds %d unanswered call(s)", n)
+	}
+	exec.mu.Lock()
+	defer exec.mu.Unlock()
+	if len(exec.busy) != 0 || len(exec.parks) != 0 || len(exec.cancels) != 0 {
+		t.Errorf("the executor still holds %d conversations, %d parks and %d runs", len(exec.busy), len(exec.parks), len(exec.cancels))
+	}
+	return tr
+}
+
+// events streams msg to h, and gives its events until it ends.
+func events(t *testing.T, h a2asrv.RequestHandler, msg *a2a.Message) <-chan a2a.Event {
+	out := make(chan a2a.Event, 64)
+	go func() {
+		defer close(out)
+		for ev, err := range h.OnSendMessageStream(as("a-token"), &a2a.MessageSendParams{Message: msg}) {
+			if err != nil {
+				t.Errorf("the stream: %v", err)
+				return
+			}
+			out <- ev
+		}
+	}()
+	return out
+}
+
+var aliceAsks = WithAuthenticator(tokenAuth(map[string]string{"a-token": "alice"}))
+
+// TestACancelAsTheTaskIsHandedOn: a cancel between the sender's run and the
+// receiver's stops the task, and the receiver's model is not asked; one while
+// the receiver works stops the receiver.
+func TestACancelAsTheTaskIsHandedOn(t *testing.T) {
+	transfer := agenttool.NewFunc("transfer", "", nil, func(context.Context, agenttool.Call) (agenttool.Result, error) {
+		return agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "transferred"}, Terminate: true}, nil
+	})
+	for _, working := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the receiver works %v", working), func(t *testing.T) {
+			at := make(chan struct{})
+			wait := agenttool.NewFunc("wait", "", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+				close(at)
+				<-ctx.Done()
+				return agenttool.Result{}, ctx.Err()
+			})
+			model := &countingModel{inner: callsEveryTool{}}
+			receiver := agentturn.Config{Name: "receiver", Model: model, Tools: []agenttool.Tool{wait}, BeforeTurn: func(context.Context, agentturn.TurnStartInfo) (openresponses.Items, error) {
+				return openresponses.Items{openresponses.DeveloperText("You are the receiver.")}, nil
+			}}
+			store := &MemoryStore{}
+			exec := New(agentturn.Config{Model: callsThenDone{"transfer"}, Tools: []agenttool.Tool{transfer}}, aliceAsks, WithConversationStore(store),
+				WithHandoff(func(ctx context.Context, _ *agentturn.RunEnd, _ []*agentturn.ToolEnd) (agentturn.Config, bool) {
+					if !working {
+						close(at)
+						<-ctx.Done()
+					}
+					return receiver, true
+				}))
+			h := exec.RequestHandler()
+			stream := events(t, h, userMessage("go"))
+			id := (<-stream).TaskInfo().TaskID
+			<-at
+			canceledOnce(t, exec, h, store, id, stream)
+			if asked := model.count() > 0; asked != working {
+				t.Errorf("the receiver's model was asked %v", asked)
+			}
+		})
+	}
+}
+
+// TestACancelOfAHeldTaskIsSaidOnce: a cancel of a task held for its agent's
+// background work has ended that work by the time it is answered, and says once
+// that the task is canceled.
+func TestACancelOfAHeldTaskIsSaidOnce(t *testing.T) {
+	model, stopped, store := &worksOnce{}, make(chan struct{}), &MemoryStore{}
+	exec := New(agentturn.Config{Model: model, Tools: []agenttool.Tool{backgroundWork(nil, stopped)}, Tasks: true}, aliceAsks, WithConversationStore(store))
+	h := exec.RequestHandler()
+	stream := events(t, h, userMessage("go"))
+	var id a2a.TaskID
+	for ev := range stream {
+		id = ev.TaskInfo().TaskID
+		if st, ok := ev.(*a2a.TaskStatusUpdateEvent); ok && st.Status.Message != nil && st.Status.Message.Metadata[MetaHeld] != nil {
+			break
+		}
+	}
+	canceledOnce(t, exec, h, store, id, stream)
+	select {
+	case <-stopped:
+	default:
+		t.Error("the agent's work goes on after the cancel was answered")
+	}
+	if got := len(model.seen()); got != 2 {
+		t.Errorf("the model was asked %d times, want 2: no run follows the work's end", got)
+	}
+}
+
+// heldBack is a task store that keeps the next save back until free is closed,
+// once armed: a message the A2A server let through, and has not handed on.
+type heldBack struct {
+	taskStore
+	armed       atomic.Bool
+	holds, free chan struct{}
+}
+
+func (s *heldBack) Save(ctx context.Context, task *a2a.Task, ev a2a.Event, prev *a2a.Task, v a2a.TaskVersion) (a2a.TaskVersion, error) {
+	if s.armed.CompareAndSwap(true, false) {
+		close(s.holds)
+		<-s.free
+	}
+	return s.taskStore.Save(ctx, task, ev, prev, v)
+}
+
+// TestAnApprovalAndACancel: an approval the cancel overtakes runs nothing; one
+// whose call runs already has that stopped. The task is canceled either way.
+func TestAnApprovalAndACancel(t *testing.T) {
+	for _, running := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the call runs %v", running), func(t *testing.T) {
+			var ran atomic.Int32
+			entered := make(chan struct{})
+			deploy := agenttool.NewFunc("deploy", "", json.RawMessage(`{"type":"object"}`), func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+				ran.Add(1)
+				close(entered)
+				<-ctx.Done()
+				return agenttool.Result{}, ctx.Err()
+			})
+			ask := func(context.Context, agentturn.ToolCallInfo) (*agentturn.ToolDecision, error) {
+				return &agentturn.ToolDecision{Action: agentturn.Defer, Reason: "deploys are asked"}, nil
+			}
+			tasks := &heldBack{holds: make(chan struct{}), free: make(chan struct{})}
+			store, attached := &MemoryStore{}, 0
+			exec := New(agentturn.Config{Model: callsThenDone{"deploy"}, Tools: []agenttool.Tool{deploy}, BeforeToolCall: ask}, aliceAsks, WithEscalation(), WithConversationStore(store),
+				WithRecorderFor(func(ctx context.Context, _ string, _ *agentturn.Agent) (context.Context, func(), error) {
+					if attached++; attached == 2 && !running { // the cancel's settlement
+						close(tasks.free)
+					}
+					return ctx, nil, nil
+				}))
+			h := exec.RequestHandler(a2asrv.WithTaskStore(tasks))
+			res, err := h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: userMessage("go")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			task := res.(*a2a.Task)
+			tasks.armed.Store(true)
+			stream := events(t, h, approval(task, waitingOn(t, task), true))
+			<-tasks.holds
+			want := int32(0)
+			if running {
+				close(tasks.free)
+				<-entered
+				want = 1
+			}
+			canceledOnce(t, exec, h, store, task.ID, stream)
+			if got := ran.Load(); got != want {
+				t.Errorf("the call ran %d times, want %d", got, want)
+			}
+		})
 	}
 }

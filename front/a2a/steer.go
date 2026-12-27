@@ -12,6 +12,7 @@ import (
 	"github.com/ChristopherDavenport/openresponses"
 	"github.com/a2aproject/a2a-go/a2a"
 	"github.com/a2aproject/a2a-go/a2asrv"
+	"github.com/a2aproject/a2a-go/a2asrv/eventqueue"
 )
 
 // WithDeliverWhileBusy accepts a message that names a task still
@@ -347,19 +348,32 @@ type steering struct {
 // go of, and answers with that run's end, the question it stopped for among
 // them (a TODO of its local manager says so): the task is refused as not
 // cancelable, and still waits. It has let go of the run by the time it answers,
-// so it is asked again until the task has ended, one way or the other.
+// so it is asked again until the task has ended, one way or the other. Each
+// time a message must have begun another run, so a few are enough: past them
+// the caller is told that the task still waits. A task that such a run found
+// canceled is canceled, though a2a-go fails to say so on the run's closed queue.
 func (h steering) OnCancelTask(ctx context.Context, params *a2a.TaskIDParams) (*a2a.Task, error) {
-	for {
+	for tries := 1; ; tries++ {
 		task, err := h.RequestHandler.OnCancelTask(ctx, params)
-		if !errors.Is(err, a2a.ErrTaskNotCancelable) || ctx.Err() != nil {
+		if !errors.Is(err, a2a.ErrTaskNotCancelable) && !errors.Is(err, eventqueue.ErrQueueClosed) || ctx.Err() != nil {
 			return task, err
 		}
-		now, getErr := h.OnGetTask(ctx, &a2a.TaskQueryParams{ID: params.ID, HistoryLength: new(int)})
-		if getErr != nil || now.Status.State.Terminal() && now.Status.State != a2a.TaskStateCanceled {
+		now, getErr := h.OnGetTask(ctx, &a2a.TaskQueryParams{ID: params.ID})
+		switch {
+		case getErr != nil:
 			return nil, err
+		case now.Status.State == a2a.TaskStateCanceled:
+			return now, nil
+		case now.Status.State.Terminal():
+			return nil, err
+		case tries == maxCancelTries:
+			return nil, a2a.NewError(fmt.Errorf("%w: %w", a2a.ErrTaskNotCancelable, err), "the task is not canceled: each time, a run of it was ending; send the cancel again")
 		}
 	}
 }
+
+// maxCancelTries is how often a cancel is put to the A2A server.
+const maxCancelTries = 5
 
 func (h steering) OnSendMessage(ctx context.Context, params *a2a.MessageSendParams) (a2a.SendMessageResult, error) {
 	if params == nil {

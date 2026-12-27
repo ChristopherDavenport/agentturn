@@ -69,8 +69,8 @@ versions may break the API.
   had just asked its caller for something could answer a `tasks/cancel` with "task
   cannot be canceled" or "queue is closed" and go on waiting, since a2a-go hands a
   cancel to a run it has not let go of and answers with that run's end; the
-  handler `Executor.RequestHandler` builds asks again, and the task ends
-  canceled. A host that builds its handler with `a2asrv.NewHandler` does not have
+  handler `Executor.RequestHandler` builds asks again, a few times at most, and
+  the task ends canceled; an error says that it did not. A host that builds its handler with `a2asrv.NewHandler` does not have
   this and should use `RequestHandler`.
 - Fixed (`front/a2a`): a cancel that came once a run had stopped for its caller's
   answer, and before the run was let go of, answered canceled and left the calls

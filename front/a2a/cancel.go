@@ -153,7 +153,13 @@ func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.Cance
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if cancel := e.cancels[task]; cancel != nil {
-		return cancel, nil, nil, &cancelWait{free: e.busy[contextID].done}
+		// The run's own claim, which it has for as long as its cancel is
+		// registered: a cancel may name another context, or none.
+		for _, held := range e.busy {
+			if held.task == task {
+				return cancel, nil, nil, &cancelWait{free: held.done}
+			}
+		}
 	}
 	if contextID == "" {
 		return nil, nil, nil, nil
