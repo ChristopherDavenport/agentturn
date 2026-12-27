@@ -54,6 +54,9 @@ versions may break the API.
   event's trigger, which `session` takes off and writes as a record of the
   emitting call. No frame shows it. It needs the agenttool version that has the
   field.
+- Fixed (`front/a2a`): the release of a call held beside one the caller is asked
+  about names who allowed it, as the decision that held it says; it always said
+  `policy`, which it still does where that decision names nobody.
 - Fixed: the record in the `Details` of a background task's end goes to
   `Config.ToolRecorder`, beside the call that started the task, before its late
   output is delivered. It was dropped, where the same result of a call that
