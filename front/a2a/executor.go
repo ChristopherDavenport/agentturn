@@ -64,9 +64,10 @@ type Executor struct {
 	// quarantined, one copy of each item, which the next task's agent
 	// builds under (#281).
 	quarantines map[string]*agentturn.QuarantineSet
-	// heard holds, by context ID, what the conversation's callers said, each
-	// message by its hash ([wordsOf]).
-	heard map[string]map[[sha256.Size]byte]bool
+	// heard holds, by context ID, what the conversation's callers said: how
+	// often each message, by its hash ([wordsOf]). Nothing drops it, so it
+	// grows with the conversations served, by a hash a message.
+	heard map[string]map[[sha256.Size]byte]int
 	// holdWatches is [WithHoldForWatches].
 	holdWatches bool
 	// parks holds, by task, the agents of tasks that stopped for their
@@ -358,7 +359,11 @@ func WithTransfers(route Route) Option {
 //
 // A host whose agent has agents of its own names the tool that sends to them.
 // Without that a cancel stops the first agent alone, and those it gave work to
-// go on asking their models and calling tools for nobody.
+// go on asking their models and calling tools for nobody. A cancel that their
+// server refuses leaves them running too. The caller of a canceled task does not
+// learn that, which A2A has no form for and which is not known yet when the
+// task's status says canceled; the agent's record does
+// (agentturn.BackgroundCancelRefused).
 func WithEndedTasks(ends func(agentturn.KeptTask) bool) Option {
 	return func(e *Executor) { e.ended = ends }
 }
@@ -899,33 +904,50 @@ func (e *Executor) keepQuarantine(contextID string, task *agentturn.QuarantineSe
 // heardIn returns the messages of t, the transcript a task loaded, that the
 // conversation's earlier agents knew as the caller's own
 // (agentturn.PersonMessages), so the next one's folds keep them as theirs did.
-// They are known by what they say: a store may decode the transcript afresh.
+// They are known by what they say: a store may decode the transcript afresh. One
+// that t holds more often than the caller said it, as when a host's note has the
+// same words, is nobody's: which copy is whose cannot be told.
 func (e *Executor) heardIn(contextID string, t agentturn.Transcript) agentturn.PersonMessages {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	heard := e.heard[contextID]
 	out := agentturn.PersonMessages{}
+	if len(e.heard[contextID]) == 0 {
+		return out
+	}
+	saying := map[[sha256.Size]byte][]*openresponses.Message{}
 	for _, item := range t {
-		if m, ok := item.(*openresponses.Message); ok && m.Role == openresponses.RoleUser && len(heard) > 0 && heard[wordsOf(m)] {
-			out[m] = true
+		if m, ok := item.(*openresponses.Message); ok && m.Role == openresponses.RoleUser {
+			words := wordsOf(m)
+			saying[words] = append(saying[words], m)
+		}
+	}
+	for words, times := range e.heard[contextID] {
+		if len(saying[words]) <= times {
+			for _, m := range saying[words] {
+				out[m] = true
+			}
 		}
 	}
 	return out
 }
 
-// keepHeard adds m, what a task's agent knows of its caller's messages, to the
-// conversation's.
+// keepHeard adds m, what a task's agent knows of its caller's messages, those of
+// the tasks before it among them, to the conversation's.
 func (e *Executor) keepHeard(contextID string, m agentturn.PersonMessages) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.heard == nil {
-		e.heard = map[string]map[[sha256.Size]byte]bool{}
+		e.heard = map[string]map[[sha256.Size]byte]int{}
 	}
 	if e.heard[contextID] == nil && len(m) > 0 {
-		e.heard[contextID] = map[[sha256.Size]byte]bool{}
+		e.heard[contextID] = map[[sha256.Size]byte]int{}
 	}
+	said := map[[sha256.Size]byte]int{}
 	for msg := range m {
-		e.heard[contextID][wordsOf(msg)] = true
+		said[wordsOf(msg)]++
+	}
+	for words, times := range said {
+		e.heard[contextID][words] = max(times, e.heard[contextID][words])
 	}
 }
 

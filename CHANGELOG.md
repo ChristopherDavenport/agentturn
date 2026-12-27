@@ -123,7 +123,8 @@ versions may break the API.
   them, those that came under a trigger of the new kind `TriggerA2A`, which
   `front/a2a` puts on what it makes of a caller's message, a steer's too; not a
   late result, an event, a note, or what a host or a hook adds. The set goes on
-  to the conversation's next task and through a hand-off. After a restart
+  to the conversation's next task and through a hand-off, but for a message the
+  host said too in the same words, which is nobody's. After a restart
   `TranscriptMarks` and `AgentOptions` name them, and `Recorder.Attach` does to an
   agent seeded from a store beside the record. What the record says of such a
   message is as it was: no person's words.
@@ -134,7 +135,10 @@ versions may break the API.
   each was cancelled: a host whose agent sends work to agents of its own names
   that tool, or a cancel stops the first agent alone and the others work on.
 - Added (experimental): `Agent.CloseTasksFunc`, `CloseTasks` that cancels the
-  tasks of another owner the host says end.
+  tasks of another owner the host says end. One whose
+  owner refuses the cancel is returned with those left running, and a record of
+  the new phase `BackgroundCancelRefused` says so once: the task is open still to
+  whoever reads the background records.
 - Fixed (`front/a2a`): a message on a task whose cancel was settling its calls was
   refused as on a busy conversation, which failed the task and the cancel with
   it. It waits, and finds the task canceled.

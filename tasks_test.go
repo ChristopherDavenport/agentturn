@@ -949,8 +949,25 @@ func TestCloseTasksFuncDoesNotWaitOnARefusedCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := a.CloseTasksFunc(ctx, func(KeptTask) bool { return true }); err != nil {
+	all := func(KeptTask) bool { return true }
+	kept, err := a.CloseTasksFunc(ctx, all)
+	if err != nil {
 		t.Errorf("the close waited: %v", err)
+	}
+	if len(kept) != 1 || kept[0].TaskID != "stubborn" || kept[0].Tool != "remote" || kept[0].CallID == "" {
+		t.Errorf("kept %+v, want the task that goes on", kept)
+	}
+	if again, _ := a.CloseTasksFunc(ctx, all); len(again) != 0 {
+		t.Errorf("a second close returned it again: %+v", again)
+	}
+	refused := 0
+	for _, r := range log.list() {
+		if strings.Contains(r, " "+BackgroundCancelRefused+" task stubborn not taken") {
+			refused++
+		}
+	}
+	if refused != 1 {
+		t.Errorf("records = %q, want one that the cancel was refused", log.list())
 	}
 	if log.has(" ended task stubborn") || len(a.Tasks()) != 0 {
 		t.Errorf("records = %q, tasks %v, want its started record open", log.list(), a.Tasks())

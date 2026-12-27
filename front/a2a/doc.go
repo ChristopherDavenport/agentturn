@@ -403,7 +403,8 @@
 // they talk to: a fold keeps it word for word, under compact's bound and
 // total for a person's (agentturn.PersonMessages), over the tasks of the
 // conversation and through a hand-off. The executor marks the messages itself
-// and remembers them by hash while it lives. After a restart the record says
+// and remembers them by hash while it lives, so what it holds grows with the
+// conversations it serves. After a restart the record says
 // which they were: agentturn/session's Recorder.Attach names them to the agent,
 // and a [RecorderFor] that records another way gives the agent what
 // session.TranscriptMarks reads (Agent.SetPersonMessages).

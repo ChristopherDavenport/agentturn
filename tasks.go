@@ -126,8 +126,10 @@ type agentTasks struct {
 	mu         sync.Mutex
 	live       map[string]*liveTask
 	isClosed   bool
-	// ends is [Agent.CloseTasksFunc]'s.
+	// ends is [Agent.CloseTasksFunc]'s, and refused are the tasks it had
+	// cancelled whose owner did not take that, for it to return.
 	ends     func(KeptTask) bool
+	refused  []KeptTask
 	watchers sync.WaitGroup
 	// moving counts the tasks watched whose end the agent has not yet
 	// done with: one still running, and one ended whose late result is
@@ -368,7 +370,9 @@ func (ts *agentTasks) watch(lt *liveTask) {
 		// A task of another owner stays running, its started record
 		// open, as CloseTasks leaves one; the agent's own ends with it.
 		if !leave {
-			if err := lt.cancel(CancelReasonSessionClosed, true); err == nil && lt.foreign {
+			if err := lt.cancel(CancelReasonSessionClosed, true); err != nil && lt.foreign {
+				ts.refuse(lt, err)
+			} else if lt.foreign {
 				_ = agenttool.BackgroundEnd(lt.rec, agenttool.BackgroundKindTask, lt.task.ID(), string(agenttool.TaskCancelled)+": "+CancelReasonSessionClosed)
 			}
 		}
@@ -408,8 +412,7 @@ func (ts *agentTasks) watch(lt *liveTask) {
 				return
 			}
 			if err := lt.cancel(CancelReasonSessionClosed, true); err != nil && lt.foreign {
-				// Its owner did not take the cancel, so it may never end: it is
-				// left as it is, with its started record open.
+				ts.refuse(lt, err)
 				ts.forget(lt)
 				return
 			}
@@ -419,6 +422,23 @@ func (ts *agentTasks) watch(lt *liveTask) {
 		lt.endAsking()
 		ts.end(lt)
 	}()
+}
+
+// BackgroundCancelRefused is the Phase of the [agenttool.Background] record
+// that says a task's owner did not take the cancel of [Agent.CloseTasksFunc],
+// with its words as the Reason. It ends nothing: the task may still run, and its
+// started record stays open to whoever reads those that no ended one follows.
+//
+// Experimental: agenttool RFC 0002.
+const BackgroundCancelRefused = "cancel refused"
+
+// refuse notes that lt's owner did not take the cancel the close asked for. The
+// task may never end, so it is waited for no longer.
+func (ts *agentTasks) refuse(lt *liveTask, err error) {
+	_ = agenttool.WriteRecord(lt.rec, agenttool.Background{Phase: BackgroundCancelRefused, Kind: agenttool.BackgroundKindTask, ID: lt.task.ID(), At: time.Now().UTC(), Reason: err.Error()})
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.refused = append(ts.refused, lt.asKept())
 }
 
 // settled is told the agent is done with one watched task: it ended and
@@ -964,8 +984,12 @@ func (a *Agent) CloseTasks(ctx context.Context) ([]KeptTask, error) {
 // running, one handed back after the close too: for a host whose agent goes
 // with the work it was made for, such as work that agent gave one of its own,
 // whose answer nobody will read. It is waited for as they are, unless its owner
-// refuses the cancel, which leaves it as CloseTasks does. ends is called
-// from more than one goroutine; nil ends none.
+// refuses the cancel: it may then still run, is returned with those left
+// running, and has a record that says so ([BackgroundCancelRefused]). One whose
+// owner has not answered when ctx is done is not returned. ends is called
+// from more than one goroutine; nil ends none. The first close decides: after
+// a CloseTasks the agent has let go of the tasks it left running, and no later
+// CloseTasksFunc cancels them.
 //
 // Experimental: agenttool RFC 0002.
 func (a *Agent) CloseTasksFunc(ctx context.Context, ends func(KeptTask) bool) ([]KeptTask, error) {
@@ -991,10 +1015,14 @@ func (a *Agent) CloseTasksFunc(ctx context.Context, ends func(KeptTask) bool) ([
 	go func() { ts.watchers.Wait(); close(done) }()
 	select {
 	case <-done:
-		return kept, eerr
 	case <-ctx.Done():
-		return kept, ctx.Err()
+		eerr = ctx.Err()
 	}
+	// The cancels are answered by now, or waited for no longer.
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	kept, ts.refused = append(kept, ts.refused...), nil
+	return kept, eerr
 }
 
 // ResumeTask finds again, on resuming a session, the task the call

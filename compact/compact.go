@@ -271,7 +271,8 @@ func WithPersonBound(bytes int) Option { return func(t *Transform) { t.personBou
 // and every call would fold again. Under no budget ([WithBudget] 0),
 // the default is the one under [DefaultBudget], a quarter of it and at
 // most half of what the settings leave of it, and a total given here
-// stands as given. Zero or less keeps none of them. [WithPin]'s items
+// stands as given. Zero or less keeps none of them. There is one total: a
+// person and a caller who both write to an agent share it. [WithPin]'s items
 // are the host's choice and do not count against it.
 func WithPersonTotal(tokens int) Option {
 	return func(t *Transform) { t.personTotal, t.personTotalSet = tokens, true }

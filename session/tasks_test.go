@@ -239,11 +239,13 @@ func TestOpenTasksEndedOnAnotherBranch(t *testing.T) {
 	started := agenttool.Background{Phase: agenttool.BackgroundStarted, Kind: agenttool.BackgroundKindTask, ID: "t1"}
 	ended := agenttool.Background{Phase: agenttool.BackgroundEnded, Kind: agenttool.BackgroundKindTask, ID: "t1", Reason: "done"}
 	other := agenttool.Background{Phase: agenttool.BackgroundStarted, Kind: agenttool.BackgroundKindTask, ID: "t2"}
+	// A cancel its owner refused ended nothing: the task is open still.
+	refused := agenttool.Background{Phase: agentturn.BackgroundCancelRefused, Kind: agenttool.BackgroundKindTask, ID: "t2", Reason: "not taken"}
 	call := &agentsession.ItemEntry{Item: &openresponses.FunctionCall{CallID: "c1", Name: "slow", Arguments: "{}"}}
 	call2 := &agentsession.ItemEntry{Item: &openresponses.FunctionCall{CallID: "c2", Name: "slow", Arguments: "{}"}}
 	s := branchedRecords(t,
 		[]agentsession.Entry{bgEntry(t, "c1", ended)},
-		[]agentsession.Entry{call, bgEntry(t, "c1", started), call2, bgEntry(t, "c2", other)},
+		[]agentsession.Entry{call, bgEntry(t, "c1", started), call2, bgEntry(t, "c2", other), bgEntry(t, "c2", refused)},
 	)
 	open, err := OpenTasks(s)
 	if err != nil {
@@ -265,6 +267,7 @@ func TestOpenOffPath(t *testing.T) {
 		[]agentsession.Entry{
 			call,
 			bgEntry(t, "c1", bg(agenttool.BackgroundStarted, agenttool.BackgroundKindTask, "t1")),
+			bgEntry(t, "c1", bg(agentturn.BackgroundCancelRefused, agenttool.BackgroundKindTask, "t1")),
 			bgEntry(t, "c1", bg(agenttool.BackgroundStarted, "process", "p1")),
 			bgEntry(t, "c1", bg(agenttool.BackgroundStarted, "process", "p2")),
 			bgEntry(t, "c1", bg(agenttool.BackgroundEnded, "process", "p2")),

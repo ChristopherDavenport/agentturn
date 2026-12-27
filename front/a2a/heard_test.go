@@ -293,6 +293,43 @@ func TestWhatIsNotTheCallersIsNotKept(t *testing.T) {
 	})
 }
 
+// TestAHostsCopyOfACallersWordsIsNobodys: once the conversation holds the
+// caller's words a second time, from the host, the next task cannot tell which
+// copy is whose, and keeps neither. What the caller itself said twice is kept.
+func TestAHostsCopyOfACallersWordsIsNobodys(t *testing.T) {
+	for name, store := range map[string]ConversationStore{"in memory": &MemoryStore{}, "decoded afresh": &decodes{}} {
+		t.Run(name, func(t *testing.T) {
+			fold := newFolding()
+			noted := false
+			h := New(agentturn.Config{Model: &echo.Adapter{}, Transform: fold.transform,
+				BeforeTurn: func(context.Context, agentturn.TurnStartInfo) (openresponses.Items, error) {
+					if noted {
+						return nil, nil
+					}
+					noted = true
+					return openresponses.Items{openresponses.UserText(brief)}, nil
+				}}, aliceAsks, WithConversationStore(store)).RequestHandler()
+			for _, tc := range []struct {
+				says string
+				kept []string
+			}{
+				{brief, []string{brief}}, // the caller's own, by identity
+				{"go on", []string{"go on"}},
+				{"go on", []string{"go on", "go on"}},
+				{"and stop", []string{"go on", "go on", "and stop"}},
+			} {
+				msg := userMessage(tc.says)
+				msg.ContextID = "c1"
+				for range events(t, h, msg) {
+				}
+				if _, told := fold.heard(); !slices.Equal(told, tc.kept) {
+					t.Errorf("after %q the folds were told to keep %q, want %q", tc.says, told, tc.kept)
+				}
+			}
+		})
+	}
+}
+
 // saysThenEnds is a source of one event, once say is closed, and no more.
 type saysThenEnds struct{ say chan struct{} }
 
