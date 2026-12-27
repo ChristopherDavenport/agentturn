@@ -76,6 +76,10 @@ versions may break the API.
   answer, and before the run was let go of, answered canceled and left the calls
   unanswered in the conversation, whose next message was then asked for them
   again. `Executor.Cancel` waits for the run to let go and settles them.
+- Fixed (`front/a2a`): the agent of a task that was canceled, or ended, runs no
+  more. Background work of its that ended in that moment had its late result
+  start a run nobody followed or stopped, which asked the model and could call
+  tools after the cancel was answered.
 - Fixed (`front/a2a`): a message on a task whose cancel was settling its calls was
   refused as on a busy conversation, which failed the task and the cancel with
   it. It waits, and finds the task canceled.

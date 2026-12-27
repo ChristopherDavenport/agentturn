@@ -1091,7 +1091,22 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		rt.wake = ends.wake
 		rt.mu.Unlock()
 	}
+	// over is set once the outcome is given: a run a late result or an event
+	// starts after that is none of the task's, and is ended with the agent.
+	var mu sync.Mutex
+	over := false
+	done := func() outcome {
+		mu.Lock()
+		defer mu.Unlock()
+		over = true
+		return out
+	}
 	unsubscribe := agent.Subscribe(func(ectx context.Context, ev agentturn.Event) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if over {
+			return nil
+		}
 		switch ev := ev.(type) {
 		case *agentturn.RunEnd:
 			// The canceler of an aborted run may have settled the task.
@@ -1175,7 +1190,7 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		out.items = append(out.items, end.Items...)
 		if out.writeErr != nil {
 			e.outstanding(rt, nil)
-			return out
+			return done()
 		}
 		var next agentturn.Config
 		ok := false
@@ -1185,7 +1200,7 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		if !ok {
 			var more bool
 			if end, err, more = e.settleTask(runCtx, agent, rt, ends, end, &out, held); !more {
-				return out
+				return done()
 			}
 			continue
 		}
@@ -1203,7 +1218,7 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 				}
 			}
 			e.outstanding(rt, nil)
-			return out
+			return done()
 		}
 		handoffs++
 		prev := agent.Config()
@@ -1386,8 +1401,10 @@ func (e *Executor) hold(runCtx context.Context, agent *agentturn.Agent, rt *runn
 		stop()
 		if runCtx.Err() != nil {
 			// A late result's run is on the run's values without its
-			// cancellation, so only an abort stops it.
+			// cancellation, so only an abort stops it. The tasks go too, so
+			// none that ends now starts another.
 			agent.AbortCause(context.Cause(runCtx))
+			closeTasks(runCtx, agent)
 			_ = agent.WaitForIdle(context.WithoutCancel(runCtx))
 			return ends.take(), true
 		}
@@ -1458,17 +1475,21 @@ func watchEndedText(agent *agentturn.Agent) string {
 	return "The agent no longer watches " + strings.Join(ended, "; ") + "."
 }
 
-// closeTasksWait is how long a task's end waits for its agent's tasks to
-// let go.
+// closeTasksWait is how long a task's end waits for its agent's tasks, and a
+// run of it, to let go.
 const closeTasksWait = 5 * time.Second
 
 // closeTasks ends what the task's agent still has in motion when the
 // task ends, before the record lets go of the session: the agent goes
-// with the task, and no run of it would take a late result.
+// with the task, and no run of it would take a late result. One that came
+// before the tasks were closed may have started a run nobody follows, which
+// only an abort stops: the agent would work on for a caller that stopped it.
 func closeTasks(ctx context.Context, agent *agentturn.Agent) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTasksWait)
 	defer cancel()
 	_, _ = agent.CloseTasks(ctx)
+	agent.Abort()
+	_ = agent.WaitForIdle(ctx)
 }
 
 // messageText returns the text and refusal parts of m in order, what

@@ -449,3 +449,36 @@ func TestAnApprovalAndACancel(t *testing.T) {
 		})
 	}
 }
+
+// TestAnEndedTasksAgentRunsNoMore: background work that ends once the agent was
+// stopped, and before its tasks are closed, has its late result start one more
+// run. The agent goes with the task, and that run with it.
+func TestAnEndedTasksAgentRunsNoMore(t *testing.T) {
+	release, again, ended := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	model := &countingModel{inner: &worksOnce{}}
+	agent := agentturn.New(agentturn.Config{Model: model, Tools: []agenttool.Tool{backgroundWork(release, make(chan struct{}))}, Tasks: true,
+		BeforeTurn: func(ctx context.Context, _ agentturn.TurnStartInfo) (openresponses.Items, error) {
+			if model.count() == 2 { // the late result's run
+				close(again)
+				<-ctx.Done()
+				close(ended)
+				return nil, ctx.Err()
+			}
+			return nil, nil
+		}})
+	if _, err := agent.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	agent.Abort()
+	close(release)
+	<-again
+	closeTasks(context.Background(), agent)
+	select {
+	case <-ended:
+	default:
+		t.Error("the agent's run goes on after its task ended")
+	}
+	if agent.State().Running || model.count() != 2 {
+		t.Errorf("running %v, the model asked %d times, want 2", agent.State().Running, model.count())
+	}
+}
