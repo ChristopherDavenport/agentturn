@@ -66,6 +66,8 @@ func (w *writer) summaryRequest(ctx context.Context, f compact.Fold, split int) 
 	if err != nil {
 		return nil, err
 	}
+	// The store holds the session being written, so this reads no file, as
+	// [Recorder.peek] would.
 	s, err := w.rec.store.Open(ctx, w.id)
 	if err != nil {
 		return nil, fmt.Errorf("session: open for fold: %w", err)
