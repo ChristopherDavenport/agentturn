@@ -15,7 +15,9 @@ versions may break the API.
   entries before it. A request the path does not rebuild has no hash, and the log
   names the first item that differs: a hook added an item or rewrote one, a
   placeholder replaced part of a pinned item, or a quarantine had the transform
-  fold again what an earlier compaction stands for. It needs the agentsession
+  fold again what an earlier compaction stands for. Nor has a server's
+  compaction of an event no presentation in force says the form of, since its
+  answer does not say what was sent. It needs the agentsession
   version with `SummaryRequest`.
 - Added (`compact`): `Fold` says all that its summary's model was asked:
   `Added`, how many items at the end of `Request`'s input the transform added
@@ -24,11 +26,15 @@ versions may break the API.
   `WithCompactRequest` edits what it sends, as `WithRequest` does for `NewLocal`.
 - Changed (`compact`): a fold's request holds the event items themselves and
   offers their frames, as the loop's requests do, where the frames stood in
-  their place before. The model reads the same, but the request's hash differs,
-  so a strict replay of an earlier recording that folded an event diverges.
+  their place before. The model reads the same, but `session.FoldCall`'s
+  `RequestHash` is now of the event items. So in a recording made before, a fold
+  whose range holds an event has a hash no replay of it matches: agenteval's
+  strict replay reports such a fold as diverged. Every other fold's hash is what
+  it was.
 - Changed (breaking, experimental): `EventOffers` is in the place of
   `FrameEvents`: it returns the offers of the frames, by position, and leaves
-  the items as they are.
+  the items as they are. It takes the host's frame itself, so `FrameOption` and
+  `FrameWith` are gone.
 - Changed (breaking, `session`): a record of the agent a call reached becomes a
   link only for the tools the host names, with the new option
   `WithCalleeTools`; the default is none, and the record is then a custom

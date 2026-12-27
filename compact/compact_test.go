@@ -1697,6 +1697,7 @@ func TestTheSummaryIsSentTheFrameOfAnEventNotTheEventItem(t *testing.T) {
 	// where the items stand after it.
 	first := WithRequest(func(req *openresponses.Request) {
 		req.Input = append(openresponses.Items{openresponses.UserText("first")}, req.Input...)
+		*req = openresponses.WithOffers(*req, []openresponses.Presentation{{Of: []int{0}, Items: openresponses.Items{}}})
 	})
 	tr := NewLocal(s, WithBudget(5), WithKeepLast(1), WithEstimator(count), WithModel("small"), first, WithOnFold(func(_ context.Context, f Fold) error {
 		fold = f
@@ -1728,9 +1729,6 @@ func TestTheSummaryIsSentTheFrameOfAnEventNotTheEventItem(t *testing.T) {
 	}
 	if ps := fold.Presented; len(ps) != 2 || ps[0].Of[0] != 7 || ps[1].Of[0] != 8 || ps[0].By != "test" {
 		t.Errorf("presented = %+v, want the event and the gap", ps)
-	}
-	if fold.Request.Extra != nil {
-		t.Errorf("the request reported carries %v", fold.Request.Extra)
 	}
 }
 

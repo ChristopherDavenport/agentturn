@@ -304,9 +304,9 @@ func WithSummaryPrompt(prompt string) Option { return func(t *Transform) { t.pro
 // clear it. fn runs once per attempt on a
 // fresh request; the edited request is the one reported as
 // [Fold.Request]. A fn that adds or drops input items MUST leave the
-// summary prompt last, since [Fold.Added] counts it there. The offers of
-// the frames of event items are put on the request after fn, in place of
-// any it set. [New] ignores it: see [WithCompactRequest].
+// summary prompt last, since [Fold.Added] counts it there. The request's
+// offers are the transform's own, the frames of its event items, set after
+// fn: any fn sets are dropped. [New] ignores it: see [WithCompactRequest].
 func WithRequest(fn func(*openresponses.Request)) Option {
 	return func(t *Transform) { t.request = fn }
 }
@@ -791,13 +791,9 @@ func (t *Transform) summarize(ctx context.Context, model openresponses.Streamer,
 // offerEvents returns req offering, for each event item of its input, the
 // frame its model is sent in its place: an event the agent delivered is
 // an item no provider knows. The input keeps the item, which is what the
-// record holds.
+// record holds. Offers req carries already are replaced.
 func (t *Transform) offerEvents(ctx context.Context, req openresponses.Request) openresponses.Request {
-	offers := agentturn.EventOffers(ctx, req.Input, agentturn.FrameWith(t.eventFrame))
-	if len(offers) == 0 {
-		return req
-	}
-	return openresponses.WithOffers(req, offers)
+	return openresponses.WithOffers(req, agentturn.EventOffers(ctx, req.Input, t.eventFrame))
 }
 
 // withoutReasoning returns a copy of items without its reasoning

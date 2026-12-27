@@ -489,20 +489,6 @@ func (o *itemOrigins) originOfItem(item openresponses.Item) (EventOrigin, bool) 
 
 type eventFramerKey struct{}
 
-// FrameOption configures [EventOffers].
-//
-// Experimental: agenttool RFC 0002.
-type FrameOption func(*Config)
-
-// FrameWith gives [EventOffers] the host's frame, a [Config.FrameEvent],
-// for a call outside the loop's transform, where it has no configuration
-// to read it from.
-//
-// Experimental: agenttool RFC 0002.
-func FrameWith(hook func(DeliveredEvent) (openresponses.Item, error)) FrameOption {
-	return func(c *Config) { c.FrameEvent = hook }
-}
-
 // EventOffers returns the offer of each event and event gap item of
 // items, by its position there: the frame the model is sent in its place
 // ([openresponses.WithOffers]). It is for a transform that sends items to
@@ -512,18 +498,16 @@ func FrameWith(hook func(DeliveredEvent) (openresponses.Item, error)) FrameOptio
 //
 // On the context of the loop's call to the transform the frame is the
 // loop's own, [Config.FrameEvent] included, naming where the agent knows
-// each item came from. On any other context it is the default frame
-// ([EventItem]), or the one [FrameWith] gives, of an origin that is not
-// known, and not the configuration's FrameEvent.
+// each item came from. On any other context, a host's own call of the
+// transform, there is no configuration to read it from: it is what frame
+// gives, or the default ([EventItem]) for nil, of an origin that is not
+// known.
 //
 // Experimental: agenttool RFC 0002.
-func EventOffers(ctx context.Context, items openresponses.Items, opts ...FrameOption) []openresponses.Presentation {
+func EventOffers(ctx context.Context, items openresponses.Items, frame func(DeliveredEvent) (openresponses.Item, error)) []openresponses.Presentation {
 	r, _ := ctx.Value(eventFramerKey{}).(*runner)
 	if r == nil {
-		r = &runner{}
-		for _, opt := range opts {
-			opt(&r.cfg)
-		}
+		r = &runner{cfg: Config{FrameEvent: frame}}
 	}
 	var offers []openresponses.Presentation
 	for i, item := range items {
