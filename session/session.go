@@ -367,7 +367,10 @@
 //     origin stays in a custom entry of the call, in the a2a-mcp:reached
 //     namespace with no relation: a claim nobody verified. So does one that is
 //     true of an agent the host sent to with no such trigger, and of a task
-//     that a fork's origin began.
+//     that a fork's origin began. An event of a watched source names no call,
+//     and its record is taken as one of the call linked to the record's URL
+//     and task: a host that watches a source takes a record from it only where
+//     it would name its tools (mcpclient's WithRecords).
 //   - a peer's late result: an input that arrived under
 //     agentturn.CalleeTrigger, a detached tools/a2a call's answer the
 //     host delivered, is written with format 0.14's from_link naming

@@ -377,6 +377,99 @@ func TestAnEventNamesWhereItsWordsWereWritten(t *testing.T) {
 	}
 }
 
+// TestAWatchedSourcesEventNamesWhereItsWordsWereWritten: an event of a source
+// the harness watches, as mcpclient's EventSource is, names no call. Its
+// record is of the call linked to the agent it tells of, and says nothing else
+// for one.
+func TestAWatchedSourcesEventNamesWhereItsWordsWereWritten(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		said reached
+		// taken says the item names the origin, and called that what is kept
+		// of the record is kept with the call.
+		taken, called bool
+	}{
+		{"its words", reached{URL: originURL, Task: "task-1"}, true, false},
+		{"another task", reached{URL: originURL, Task: "task-2"}, false, false},
+		{"an agent elsewhere", reached{URL: "https://elsewhere.example/a2a", Task: "task-1"}, false, false},
+		{"no task", reached{URL: originURL}, false, false},
+		{"a callee", reached{URL: originURL, Task: "task-1", Relation: "subsession"}, false, false},
+		{"a cancel", reached{URL: originURL, Task: "task-1", Cancel: "sent"}, false, false},
+		{"an entry the agent's session does not hold", reached{URL: originURL, Task: "task-1"}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			r := newLateRig(t, agentsession.NewMemoryStore(), claims("subsession"))
+			callID := callsOf(t, r.s)["remote"].ID()
+			at := spawned(t, ctx, r.rec, "made", askedBy(r.s.ID(), callID))
+			claim := at
+			if tc.called {
+				claim.Entry = "0123"
+			}
+			tc.said.Origins = []json.RawMessage{json.RawMessage(originClaim(claim))}
+			data, err := json.Marshal(tc.said)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ended := make(chan struct{}, 1)
+			r.a.Subscribe(func(_ context.Context, ev agentturn.Event) error {
+				if _, ok := ev.(*agentturn.RunEnd); ok {
+					ended <- struct{}{}
+				}
+				return nil
+			})
+			cfg := r.a.Config()
+			cfg.Tools, cfg.Events = nil, true
+			if err := r.a.SetConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			src := saysOnce{&agenttool.Record{NS: a2aReachedNS, Data: data}}
+			if err := r.a.Watch(ctx, agentturn.WatchedSource{ID: "agents", Source: "mcp:agents", Consent: agenttool.ConsentConfig, Src: src}); err != nil {
+				t.Fatal(err)
+			}
+			<-ended // the run the event starts
+			if err := r.a.CloseEvents(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var want []agentsession.EntryRef
+			if tc.taken {
+				want = append(want, at)
+			}
+			found := 0
+			for _, e := range r.s.Path(r.s.Leaf()) {
+				switch v := e.(type) {
+				case *agentsession.QueuedEntry:
+					parentsAre(t, "queued", v, want...)
+				case *agentsession.ItemEntry:
+					if v.Item.ItemType() == agenttool.EventItemType {
+						found++
+						parentsAre(t, "event", v, want...)
+					}
+				}
+			}
+			if found != 1 || len(links(r.s)) != 2 {
+				t.Errorf("%d event items, %d links in %s", found, len(links(r.s)), entryTypes(r.s))
+			}
+			kept := customs(r.s, a2aReachedNS)
+			if tc.taken != (len(kept) == 0) || !tc.taken && (len(kept) != 1 || (kept[0].CallID == callID) != tc.called) {
+				t.Errorf("kept %+v", kept)
+			}
+			verifyAll(t, r.s)
+		})
+	}
+}
+
+// saysOnce is a source of one event with a record, that then waits.
+type saysOnce struct{ record *agenttool.Record }
+
+func (s saysOnce) Watch(ctx context.Context, _ string, sink agenttool.EventSink) error {
+	if err := sink.Emit(ctx, agenttool.EventOccurrence{ID: "e1", Name: "a2a.message", Data: json.RawMessage(`{"text":"half way"}`), Record: s.record}); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 // TestAnAgentMadeByAnAgent: an agent the host made that makes one of its own
 // has the link on its own session's path, so its session names the origin
 // there, and the one that made it names its own.

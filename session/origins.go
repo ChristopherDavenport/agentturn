@@ -142,7 +142,8 @@ func (w *writer) converged(item openresponses.Item) []agentsession.EntryRef {
 // arrived sets in.parents, for an input about to be written as queued:
 // what a late output's call was told of its origin, or, for an event, what
 // the emitter's record says, which is written as a record of the emitting
-// call and taken off the trigger.
+// call, or for a watched source's of the call it tells of, and taken off the
+// trigger.
 func (w *writer) arrived(ctx context.Context, in *inboxItem) error {
 	in.parents = append(in.parents, w.converged(in.item)...)
 	if in.trigger == nil {
@@ -161,11 +162,28 @@ func (w *writer) arrived(ctx context.Context, in *inboxItem) error {
 	if json.Unmarshal(raw, &rec) != nil || rec.NS == "" {
 		return nil
 	}
-	callID := ""
+	callID, own := w.toldOf(rec.NS, rec.Data), true
 	if in.trigger.Kind == agentturn.TriggerToolEvent {
 		callID = w.heldCall(in.trigger.Ref)
+		own = callID == in.trigger.Ref
 	}
-	_, refs, err := w.record(ctx, rec.NS, rec.Data, callID, callID == in.trigger.Ref)
+	_, refs, err := w.record(ctx, rec.NS, rec.Data, callID, own)
 	in.parents = append(in.parents, refs...)
 	return err
+}
+
+// toldOf is the call a watched source's record is of, "" for none: a source
+// names no call, so it is the latest with a link on the path to the URL and the
+// task the record names. A source says only whose words an event gives: a
+// record of a callee or a cancel is of no call.
+func (w *writer) toldOf(ns string, raw json.RawMessage) string {
+	said, ok := readReached(ns, raw)
+	if !ok || said.Relation != "" || said.Cancel != "" {
+		return ""
+	}
+	l := w.calleeAt(said.URL, said.Task, "")
+	if l == nil {
+		return ""
+	}
+	return w.heldCall(l.CallID)
 }

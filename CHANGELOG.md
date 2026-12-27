@@ -27,6 +27,8 @@ versions may break the API.
   session sent, as `front/a2a`'s `WithOrigins` writes on its trigger, by the very
   call or by one linked to the same URL and task. So an agent elsewhere that
   learned the IDs cannot have its words read as those of an agent the host made.
+  An event of a watched source, which names no call, is of the call linked to the
+  URL and task its record names.
   An origin it cannot
   verify is kept in a custom entry of the call, `a2a-mcp:reached` with `origins`
   and no `relation`. Do not release this before the agentsession version whose
