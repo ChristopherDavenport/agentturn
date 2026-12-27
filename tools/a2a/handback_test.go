@@ -163,13 +163,22 @@ func questionThenReply(t *testing.T, streaming bool) {
 	release := make(chan struct{})
 	client, card := serve(t, asksPlainly{release}, &a2a.AgentCard{Name: "Remote", Capabilities: a2a.AgentCapabilities{Streaming: streaming}})
 	tool := New(client, card, WithHandBack(), WithPollInterval(MinPollInterval))
-	first := handed(t, tool)
+	var local agenttool.LocalTasks
+	begun, err := tool.Execute(agenttool.ContextWithTasks(context.Background(), &local), agenttool.Call{ID: "c1", Args: json.RawMessage(`{"input":"paint"}`)})
+	if err != nil || begun.Task == nil {
+		t.Fatalf("result = %+v, %v, want a task", begun, err)
+	}
+	first := begun.Task
 	close(release)
 	st := ended(t, first)
-	if st.Status != agenttool.TaskCompleted || st.Result == nil || strings.Count(st.Result.Output.Text, "some say red") != 1 || !strings.HasSuffix(st.Result.Output.Text, "\n  | which colour?") {
+	if st.Status != agenttool.TaskCompleted || st.Result == nil || !strings.HasSuffix(st.Result.Output.Text, "\n  | which colour?") {
 		t.Fatalf("task = %+v, result %+v, want completed on the question", st, st.Result)
 	}
-	var local agenttool.LocalTasks
+	// What the agent made before the send was answered comes with that answer,
+	// and what it made after with the end: once, in one or the other.
+	if said := begun.Output.Text + st.Result.Output.Text; strings.Count(said, "some say red") != 1 {
+		t.Fatalf("the call gave %q, want the artifact once", said)
+	}
 	res, err := tool.Execute(agenttool.ContextWithTasks(context.Background(), &local), agenttool.Call{ID: "c2", Args: json.RawMessage(`{"input":"blue"}`)})
 	if err != nil {
 		t.Fatal(err)
