@@ -20,6 +20,24 @@ versions may break the API.
   `sent` the notice naming that link, for the tools `WithCalleeTools` names.
   A cancel that is a call of its own, as `agent_cancel` is, names the latest
   link to the task of any call.
+- Added (`session`): the entry that carries an agent's words names in `parents`
+  where the agent wrote them: the output, the late output or the event, from the
+  origins a2a-mcp's record gives. Only the recorder decides: the session must be
+  one a spawn link on the path names, and hold the entry. An origin it cannot
+  verify is kept in a custom entry of the call, `a2a-mcp:reached` with `origins`
+  and no `relation`. Do not release this before the agentsession version whose
+  `DelegatedWork` counts a child the host started over every entry `parents`
+  names and its resume leaf: before it, such a child is counted to the first
+  entry named, and its cost falls.
+- Added (`front/a2a`): `WithOrigins`: over the connections the host says so of,
+  the two sides tell each other where their words were written, as `MetaOrigin`
+  (`agentturn.origin`) on a message or an artifact. The agent's artifacts, what
+  it `Tell`s and its status carry the session and entry, found through the
+  `Entries` that `ContextWithEntries` puts on `RecorderFor`'s context, which
+  `session.Recorder` is. A caller's session and call are kept on the trigger of
+  its message, with the A2A task, as `session`, `call` and `task`. Without the
+  option none is sent and a caller's is dropped. It says nothing of who may
+  decide an approval, which stays `WithChosenBy`.
 - Fixed: the record in the `Details` of a background task's end goes to
   `Config.ToolRecorder`, beside the call that started the task, before its late
   output is delivered. It was dropped, where the same result of a call that

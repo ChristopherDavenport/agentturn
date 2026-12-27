@@ -30,11 +30,14 @@ const (
 // reached is the JSON of a record in one of those namespaces. An
 // [a2aCancelNS] one names no relation and no cancel: it is a cancel.
 type reached struct {
-	URL      string `json:"url"`
-	Task     string `json:"task"`
-	Context  string `json:"context"`
-	Relation string `json:"relation"`
-	Cancel   string `json:"cancel"`
+	URL      string `json:"url,omitempty"`
+	Task     string `json:"task,omitempty"`
+	Context  string `json:"context,omitempty"`
+	Relation string `json:"relation,omitempty"`
+	Cancel   string `json:"cancel,omitempty"`
+	// Origins say where the agent wrote the words the call, or its event,
+	// gives of it, by the agent's word ([writer.verified]).
+	Origins []json.RawMessage `json:"origins,omitempty"`
 }
 
 // readReached reads a record that says which agent a call reached, false
@@ -92,33 +95,55 @@ func WithCalleeTools(names ...string) Option {
 // no URL or no call, or was a nested call's, and a cancel whose
 // callee's link is not on the path, is the custom entry it was before
 // the recorder knew these namespaces.
-func (w *writer) record(ctx context.Context, ns string, raw json.RawMessage, callID string, own bool) (string, error) {
-	var l *agentsession.LinkEntry
+//
+// refs are the entries the record's origins name, for the parents of the
+// entry that carries the agent's words. An origin that is not verified
+// ([writer.verified]) stays in a custom entry of the call, of a2a-mcp's
+// namespace and shape with no relation and no cancel.
+func (w *writer) record(ctx context.Context, ns string, raw json.RawMessage, callID string, own bool) (id string, refs []agentsession.EntryRef, err error) {
+	said, ok := reached{}, false
 	if c := w.calls[callID]; own && c != nil && w.rec.calleeTools[c.name] {
-		l = w.calleeLink(ns, raw, callID)
+		said, ok = readReached(ns, raw)
+	}
+	bare := ok && len(said.Origins) > 0 && said.Relation == "" && said.Cancel == ""
+	l := w.calleeLink(ns, said, callID)
+	if !ok || l == nil && !bare {
+		id, err = w.append(ctx, &agentsession.CustomEntry{NS: ns, Data: raw, CallID: callID})
+		return id, nil, err
 	}
 	if l != nil {
-		id, err := w.append(ctx, l)
-		if err == nil {
-			w.noteCallee(l, id)
-			return id, nil
-		}
+		id, err = w.append(ctx, l)
 		// The store holds a link to the rules a writer is held to,
 		// which calleeLink checks first; one it refuses all the same
 		// is written as the record it came from.
-		if !errors.Is(err, agentsession.ErrCalleeLink) {
-			return "", err
+		if errors.Is(err, agentsession.ErrCalleeLink) {
+			id, err = w.append(ctx, &agentsession.CustomEntry{NS: ns, Data: raw, CallID: callID})
+			return id, nil, err
 		}
+		if err != nil {
+			return "", nil, err
+		}
+		w.noteCallee(l, id)
 	}
-	return w.append(ctx, &agentsession.CustomEntry{NS: ns, Data: raw, CallID: callID})
+	refs, refused := w.verified(ctx, said.Origins)
+	if len(refused) == 0 {
+		return id, refs, nil
+	}
+	left, err := json.Marshal(reached{URL: said.URL, Task: said.Task, Context: said.Context, Origins: refused})
+	if err != nil {
+		return id, refs, err
+	}
+	at, err := w.append(ctx, &agentsession.CustomEntry{NS: a2aReachedNS, Data: left, CallID: callID})
+	if id == "" {
+		id = at
+	}
+	return id, refs, err
 }
 
-// calleeLink is the link entry a callee or cancel record of the call
-// callID is written as, or nil for a record that stays a custom entry.
-func (w *writer) calleeLink(ns string, raw json.RawMessage, callID string) *agentsession.LinkEntry {
-	c, ok := readReached(ns, raw)
+// calleeLink is the link entry a callee or cancel record c, of ns, of the
+// call callID is written as, or nil for a record that stays a custom entry.
+func (w *writer) calleeLink(ns string, c reached, callID string) *agentsession.LinkEntry {
 	switch {
-	case !ok:
 	case c.Cancel == agentsession.CancelSent && c.Relation == "" && c.Task != "":
 		// The latest link of the call to the task, a call dispatched
 		// again after a restart reaching the same task included. A cancel

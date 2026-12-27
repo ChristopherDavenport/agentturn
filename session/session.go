@@ -352,6 +352,15 @@
 //     the output is the harness's answer, and the answer's reason ties
 //     it to the branch left. A fork copies none, as it copies no
 //     child's link: the fork started none of that work.
+//   - where an agent the host made wrote the words a call returned, or its
+//     event brought: the origins of a2a-mcp's record, or of the "record"
+//     member of an event's trigger, are written as the parents of the output,
+//     the late output or the event's item, and of its queued entry. Only for
+//     a tool [WithCalleeTools] names, only a session a spawn link on the path
+//     names, by the link's own word since a fork's prefix holds its origin's,
+//     and only an entry that session holds. Any other origin stays in a custom
+//     entry of the call, in the a2a-mcp:reached namespace with no relation: a
+//     claim nobody verified.
 //   - a peer's late result: an input that arrived under
 //     agentturn.CalleeTrigger, a detached tools/a2a call's answer the
 //     host delivered, is written with format 0.14's from_link naming
@@ -1022,6 +1031,9 @@ type Recorder struct {
 	now      func() time.Time
 	// calleeTools are the tools [WithCalleeTools] names.
 	calleeTools map[string]bool
+	// converging holds, by session and call, the entries of an agent's own
+	// session the call's next output converges ([writer.converge]).
+	converging map[[2]string][]agentsession.EntryRef
 	// blobs is the writer [WithMedia] names, nil for the store's; stored
 	// holds the hash of each blob put, so a blob is stored once however
 	// many items name it.
@@ -1217,6 +1229,8 @@ type writer struct {
 	// a cancel notice on the path names.
 	callees   []*agentsession.LinkEntry
 	cancelled map[string]bool
+	// spawns holds the sessions the spawn links on the path name.
+	spawns map[string]bool
 	// copied holds the IDs of the copied calls on the path: calls
 	// another session made, which this one holds as context alone and
 	// writes no decision, dispatch or result for (format 0.15).
@@ -1341,6 +1355,9 @@ type inboxItem struct {
 	item    openresponses.Item
 	mode    string
 	trigger *agentsession.Trigger
+	// parents are the entries of another session the input's words were
+	// written in, which its queued entry and the item that drains it name.
+	parents []agentsession.EntryRef
 	// deliver says the input arrived as a delivery, which its queued
 	// entry carries as deliver, so one owed after a restart is handed
 	// back as one.
@@ -1611,17 +1628,16 @@ type heldReport struct {
 	q       *agentturn.Queued
 	session string
 	entry   string
+	// written is the input as the entry holds it.
+	written *inboxItem
 }
 
 // inbox is the input the report's entry holds, for the run that takes
 // it up.
 func (h *heldReport) inbox() *inboxItem {
-	mode := agentsession.ModeFollowUp
-	if h.q.Mode == agentturn.QueueSteer {
-		mode = agentsession.ModeSteer
-	}
-	trigger, _ := queuedTrigger(h.q)
-	return &inboxItem{item: h.q.Item, mode: mode, trigger: trigger, deliver: h.q.Input == agentturn.InputDeliver, entry: h.entry, held: true, hidden: h.q.Hidden, prov: h.q.Provenance, copied: h.q.Copied}
+	in := *h.written
+	in.item, in.held, in.awaiting = h.q.Item, true, false
+	return &in
 }
 
 // callRecord is what the path holds for one function call.
@@ -1670,7 +1686,9 @@ type callRecord struct {
 	// child's work, and the link comes with it. calleesOff are the
 	// links that branch holds naming the callees in another system the
 	// dispatch reached, which come with it the same way.
-	ranEntry   string
+	ranEntry string
+	// ranParents are the parents of ranEntry, when it is this session's.
+	ranParents []agentsession.EntryRef
 	childOff   string
 	calleesOff []agentsession.CalleeLink
 	// ranSession is the session holding ranEntry when it is not this
@@ -2183,7 +2201,7 @@ type hashMemo struct {
 }
 
 func newWriter(r *Recorder, id string) *writer {
-	return &writer{rec: r, id: id, calls: map[string]*callRecord{}, linked: map[string]bool{}, cancelled: map[string]bool{}, parents: map[string]string{}, appOnly: map[string]bool{}, copied: map[string]bool{}}
+	return &writer{rec: r, id: id, calls: map[string]*callRecord{}, linked: map[string]bool{}, cancelled: map[string]bool{}, spawns: map[string]bool{}, parents: map[string]string{}, appOnly: map[string]bool{}, copied: map[string]bool{}}
 }
 
 // Start creates a session from h and returns a recorder for it. When
@@ -3453,6 +3471,7 @@ func (w *writer) closeOpenRun(ctx context.Context, s *agentsession.Session, reas
 		// are written in format 0.21's ([VisibleMember]).
 		again := q.Requeue()
 		upgradeQueuedMarks(again)
+		again.Parents = q.Parents
 		if _, err := w.append(ctx, again); err != nil {
 			return err
 		}
@@ -3667,7 +3686,11 @@ func (w *writer) requeue(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if err := w.arrived(ctx, in); err != nil {
+			return err
+		}
 		q := agentsession.NewQueued(item, in.mode)
+		q.Parents = slices.Clone(in.parents)
 		q.Deliver = in.deliver && in.mode == agentsession.ModeSteer
 		q.Trigger = in.trigger.Clone()
 		setQueuedMarks(q, in.hidden, in.prov)
@@ -4171,7 +4194,9 @@ func (r *Recorder) write(ctx context.Context, ns string, data any, about string,
 		// A link names the call that wrote the record, not one whose
 		// tool made it through agentturn.Invoke.
 		call, ok := agenttool.CallFrom(ctx)
-		return w.record(context.WithoutCancel(ctx), ns, raw, callID, ok && call.ID == callID)
+		id, refs, err := w.record(context.WithoutCancel(ctx), ns, raw, callID, ok && call.ID == callID)
+		w.converge(callID, refs)
+		return id, err
 	}
 	return w.append(context.WithoutCancel(ctx), &agentsession.CustomEntry{NS: ns, Data: raw, CallID: callID})
 }
@@ -4400,6 +4425,7 @@ func (r *Recorder) reopenID(ctx context.Context, id string) (*writer, error) {
 	}
 	w.appOnly = appOnlyCalls(s.Path(s.Leaf()))
 	w.callees, w.cancelled = calleesOf(s.Path(s.Leaf()))
+	w.spawns = spawnsOf(s.Path(s.Leaf()))
 	for _, e := range s.Path(s.Leaf()) {
 		if env, ok := e.(*agentsession.EnvEntry); ok {
 			w.env = env
@@ -4614,7 +4640,7 @@ func (w *writer) reset() {
 	// The links written are on the branch left: a call whose child is
 	// linked there and answered here gets the link again.
 	w.linked = map[string]bool{}
-	w.callees, w.cancelled = nil, map[string]bool{}
+	w.callees, w.cancelled, w.spawns = nil, map[string]bool{}, map[string]bool{}
 	w.env = nil
 	w.base = ""
 	w.attempt, w.attemptInput, w.attemptModel, w.retries = nil, nil, "", 0
@@ -4647,6 +4673,7 @@ func (w *writer) seed(ctx context.Context, s *agentsession.Session, owed bool) e
 	w.base = lastConfigBase(s.Path(s.Leaf()))
 	w.seededNotes, w.heldNotes = lastHeldNotes(s.Path(s.Leaf())), nil
 	w.callees, w.cancelled = calleesOf(s.Path(s.Leaf()))
+	w.spawns = spawnsOf(s.Path(s.Leaf()))
 	// The env in force is the last on the path, one a compaction left
 	// out of the context included: an env entry contributes nothing to
 	// it, and still says where the calls after it ran. So is the cause
@@ -4684,7 +4711,7 @@ func (w *writer) seed(ctx context.Context, s *agentsession.Session, owed bool) e
 			if err != nil {
 				return fmt.Errorf("session: queued input %s: %w", q.ID, err)
 			}
-			in := &inboxItem{item: item, mode: q.Mode, trigger: q.Trigger, entry: q.ID, deliver: q.Deliver}
+			in := &inboxItem{item: item, mode: q.Mode, trigger: q.Trigger, entry: q.ID, deliver: q.Deliver, parents: q.Parents}
 			in.hidden, in.prov = queuedMarks(q)
 			w.inbox = append(w.inbox, in)
 		}
@@ -4726,6 +4753,7 @@ func (w *writer) seedCalls(ctx context.Context, s *agentsession.Session, calls [
 		var ranItem openresponses.Item
 		ranEntry, childOff := "", ""
 		var calleesOff []agentsession.CalleeLink
+		var ranParents []agentsession.EntryRef
 		if c.Output == nil && len(c.Dispatches) == 0 {
 			at, d, err := o.dispatchOff(s, c.Entry.ID)
 			if err != nil {
@@ -4756,11 +4784,14 @@ func (w *writer) seedCalls(ctx context.Context, s *agentsession.Session, calls [
 					// of those cancels, and its fork_of reaches the
 					// origin, which holds them.
 					calleesOff = calleesAt(at, ranEntry, d.ID, c.ID())
+					if e, ok := at.Entry(ranEntry); ok {
+						ranParents = e.Base().Parents
+					}
 				}
 			}
 		}
 		rec := callRecordOf(c, s.Header(), off)
-		rec.ranEntry, rec.childOff, rec.calleesOff = ranEntry, childOff, calleesOff
+		rec.ranEntry, rec.childOff, rec.calleesOff, rec.ranParents = ranEntry, childOff, calleesOff, ranParents
 		rec.ranSession, rec.ranTrust, rec.ranPathTrust, rec.ranItem = ranSession, ranTrust, ranPathTrust, ranItem
 		rec.dispatchEntry = lastDispatch(c)
 		rec.lastWithdrawn = withdrawn[rec.dispatchEntry]
@@ -5089,7 +5120,7 @@ func handBack(cs *agentsession.Session, opts []ReadOption) ([]agent.QueuedInput,
 		if err != nil {
 			return nil, nil, fmt.Errorf("session: queued input %s: %w", q.ID, err)
 		}
-		in := &inboxItem{item: item, mode: q.Mode, trigger: q.Trigger, entry: q.ID, deliver: q.Deliver, held: true, awaiting: true}
+		in := &inboxItem{item: item, mode: q.Mode, trigger: q.Trigger, entry: q.ID, deliver: q.Deliver, parents: q.Parents, held: true, awaiting: true}
 		in.hidden, in.prov = queuedMarks(q)
 		held = append(held, in)
 		mode := agentturn.QueueFollowUp
@@ -6103,12 +6134,13 @@ func (r *Recorder) Observe(ctx context.Context, ev agentturn.Event) {
 		if in := r.takeHandedBack(id, e.Item); in != nil {
 			// An input ChildRecord handed back: the child's session
 			// owes it under its entry, which the run takes it from.
-			h.session, h.entry = id, in.entry
+			h.session, h.entry, h.written = id, in.entry, in
 		} else if id != "" && r.childIDs[id] {
 			// The child's session continues at its leaf: the input is
 			// owed there from now, after the run that ended.
 			if w, err := r.reopenID(ctx, id); err == nil && w != nil && w.queued(ctx, e) == nil && len(w.inbox) > 0 {
-				h.session, h.entry = id, w.inbox[len(w.inbox)-1].entry
+				h.written = w.inbox[len(w.inbox)-1]
+				h.session, h.entry = id, h.written.entry
 			}
 		}
 		r.heldQueued[key] = append(r.heldQueued[key], h)
@@ -6646,7 +6678,9 @@ func (w *writer) toolEnd(ctx context.Context, e *agentturn.ToolEnd) error {
 	if e.Parent != "" {
 		owner = e.Parent
 	}
-	_, err = w.record(ctx, rec.NS, rec.Data, w.heldCall(owner), e.Parent == "")
+	callID := w.heldCall(owner)
+	_, refs, err := w.record(ctx, rec.NS, rec.Data, callID, e.Parent == "")
+	w.converge(callID, refs)
 	return err
 }
 
@@ -7854,6 +7888,7 @@ func (w *writer) itemFrom(ctx context.Context, item openresponses.Item, response
 				if err := w.copyCallees(ctx, out.CallID, c.calleesOff); err != nil {
 					return err
 				}
+				w.converge(out.CallID, c.ranParents)
 			}
 			if origin := agentturn.OriginFromContext(ctx, out.CallID); origin != "" && origin == c.ranEntry && c.ranSession != "" && from == nil {
 				// The output repeats the one the fork's origin
@@ -7984,12 +8019,16 @@ func (w *writer) itemFrom(ctx context.Context, item openresponses.Item, response
 			e := entry.(*agentsession.ItemEntry)
 			e.QueuedFrom = in.entry
 			e.Source = in.trigger.Clone()
+			e.Parents = slices.Clone(in.parents)
 		} else if e, ok := entry.(*agentsession.ItemEntry); ok && in == nil && source != nil {
 			e.Source = source
 		}
 		if e, ok := entry.(*agentsession.ItemEntry); ok {
 			e.FromLink = w.fromLink(e.Source)
 		}
+	}
+	if b := entry.Base(); len(b.Parents) == 0 {
+		b.Parents = w.converged(item)
 	}
 	id, err := w.append(ctx, entry)
 	if err != nil {
@@ -8957,6 +8996,7 @@ func (w *writer) append(ctx context.Context, e agentsession.Entry) (string, erro
 	}
 	id := res.ID
 	w.appends++
+	noteSpawn(w.spawns, e)
 	if res.Reopen {
 		// The append happened; a failed reopen is the next entry's.
 		w.reopenOwed = true

@@ -262,7 +262,7 @@ func (e *Executor) deliver(ctx context.Context, msg *a2a.Message) (bool, error) 
 	if rt == nil {
 		return false, late
 	}
-	ctx, _, err := e.authenticated(ctx)
+	ctx, principal, err := e.authenticated(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -294,6 +294,7 @@ func (e *Executor) deliver(ctx context.Context, msg *a2a.Message) (bool, error) 
 	}
 	// The trigger names the message, so two steers alike are two to
 	// a recorder that takes a steer it already owes only once.
+	ctx = e.fromCaller(ctx, principal, msg, msg.TaskID)
 	trigger := steerTrigger(agentturn.TriggerFromContext(ctx), msg.ID)
 	ctx = agentturn.ContextWithTrigger(ctx, trigger)
 	rt.mu.Lock()
