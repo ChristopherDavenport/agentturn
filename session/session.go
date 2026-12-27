@@ -356,11 +356,18 @@
 //     event brought: the origins of a2a-mcp's record, or of the "record"
 //     member of an event's trigger, are written as the parents of the output,
 //     the late output or the event's item, and of its queued entry. Only for
-//     a tool [WithCalleeTools] names, only a session a spawn link on the path
-//     names, by the link's own word since a fork's prefix holds its origin's,
-//     and only an entry that session holds. Any other origin stays in a custom
-//     entry of the call, in the a2a-mcp:reached namespace with no relation: a
-//     claim nobody verified.
+//     a tool [WithCalleeTools] names, and only an entry of a session a spawn
+//     link on the path names, by the link's own word since a fork's prefix
+//     holds its origin's. That session must also hold an input whose trigger,
+//     of kind a2a, says this session sent it ("session") and by which call
+//     ("call"), as front/a2a writes for a connection its host made (its
+//     WithOrigins): the call the record is of, or one with a link on the path
+//     to the record's URL and task, both named. So an agent elsewhere that
+//     learned the IDs has not its words read as a made agent's. Any other
+//     origin stays in a custom entry of the call, in the a2a-mcp:reached
+//     namespace with no relation: a claim nobody verified. So does one that is
+//     true of an agent the host sent to with no such trigger, and of a task
+//     that a fork's origin began.
 //   - a peer's late result: an input that arrived under
 //     agentturn.CalleeTrigger, a detached tools/a2a call's answer the
 //     host delivered, is written with format 0.14's from_link naming

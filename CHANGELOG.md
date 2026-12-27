@@ -23,7 +23,11 @@ versions may break the API.
 - Added (`session`): the entry that carries an agent's words names in `parents`
   where the agent wrote them: the output, the late output or the event, from the
   origins a2a-mcp's record gives. Only the recorder decides: the session must be
-  one a spawn link on the path names, and hold the entry. An origin it cannot
+  one a spawn link on the path names, hold the entry, and hold an input this
+  session sent, as `front/a2a`'s `WithOrigins` writes on its trigger, by the very
+  call or by one linked to the same URL and task. So an agent elsewhere that
+  learned the IDs cannot have its words read as those of an agent the host made.
+  An origin it cannot
   verify is kept in a custom entry of the call, `a2a-mcp:reached` with `origins`
   and no `relation`. Do not release this before the agentsession version whose
   `DelegatedWork` counts a child the host started over every entry `parents`

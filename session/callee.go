@@ -125,7 +125,7 @@ func (w *writer) record(ctx context.Context, ns string, raw json.RawMessage, cal
 		}
 		w.noteCallee(l, id)
 	}
-	refs, refused := w.verified(ctx, said.Origins)
+	refs, refused := w.verified(ctx, said, callID)
 	if len(refused) == 0 {
 		return id, refs, nil
 	}
@@ -149,20 +149,12 @@ func (w *writer) calleeLink(ns string, c reached, callID string) *agentsession.L
 		// again after a restart reaching the same task included. A cancel
 		// may be a call of its own, as a2a-mcp's agent_cancel is: it then
 		// names the latest link of any call to the task.
-		var latest *agentsession.LinkEntry
-		for _, l := range slices.Backward(w.callees) {
-			if l.Task != c.Task || l.URL != c.URL {
-				continue
-			}
-			if l.CallID == callID {
-				return agentsession.NewCancelSentLink(l)
-			}
-			if latest == nil && ns == a2aReachedNS {
-				latest = l
-			}
+		l := w.calleeAt(c.URL, c.Task, callID)
+		if l == nil && ns == a2aReachedNS {
+			l = w.calleeAt(c.URL, c.Task, "")
 		}
-		if latest != nil {
-			return agentsession.NewCancelSentLink(latest)
+		if l != nil {
+			return agentsession.NewCancelSentLink(l)
 		}
 	case c.Cancel == "" && c.URL != "":
 		// A callee with no URL is one the tool could not say where it
@@ -173,6 +165,20 @@ func (w *writer) calleeLink(ns string, c reached, callID string) *agentsession.L
 			return agentsession.NewCalleeSubsessionLink(callID, callee)
 		case "peer":
 			return agentsession.NewPeerLink(callID, callee)
+		}
+	}
+	return nil
+}
+
+// calleeAt is the latest link on the path to the task at url, of the call
+// callID, "" for any call's, and nil for none.
+func (w *writer) calleeAt(url, task, callID string) *agentsession.LinkEntry {
+	if url == "" || task == "" {
+		return nil
+	}
+	for _, l := range slices.Backward(w.callees) {
+		if l.URL == url && l.Task == task && (callID == "" || l.CallID == callID) {
+			return l
 		}
 	}
 	return nil

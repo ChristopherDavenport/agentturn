@@ -33,22 +33,27 @@ func noteSpawn(spawns map[string]bool, e agentsession.Entry) {
 	}
 }
 
-// verified returns the entries that claims name, each an origin
-// ({"session", "entry"}) an agent gave for its words, as references for
-// parents: only one in a session a spawn link on the path names, holding
-// that entry. An agent's word alone names nothing, since one elsewhere
-// could say our own words are what it wrote. The rest are returned as
-// they came.
-func (w *writer) verified(ctx context.Context, claims []json.RawMessage) (refs []agentsession.EntryRef, refused []json.RawMessage) {
-	for _, raw := range claims {
+// verified returns the entries that the origins of said, the record of the
+// call callID, name ({"session", "entry"}), as references for parents. An
+// origin is an agent's word, and one elsewhere that learned the IDs could give
+// the words of an agent the host made as its own. So it is taken only for an
+// entry of a session [writer.asked] finds, and the rest are returned as they
+// came.
+func (w *writer) verified(ctx context.Context, said reached, callID string) (refs []agentsession.EntryRef, refused []json.RawMessage) {
+	asked := map[string]*agentsession.Session{}
+	for _, raw := range said.Origins {
 		var o struct {
 			Session string `json:"session"`
 			Entry   string `json:"entry"`
 		}
-		ok := decodeStrict(raw, &o) == nil && o.Entry != "" && w.spawns[o.Session]
+		ok := decodeStrict(raw, &o) == nil && o.Entry != ""
 		if ok {
-			child, err := w.rec.peek(context.WithoutCancel(ctx), o.Session)
-			ok = err == nil && child != nil
+			child, read := asked[o.Session]
+			if !read {
+				child = w.asked(ctx, o.Session, said, callID)
+				asked[o.Session] = child
+			}
+			ok = child != nil
 			if ok {
 				_, ok = child.Entry(o.Entry)
 			}
@@ -62,6 +67,42 @@ func (w *writer) verified(ctx context.Context, claims []json.RawMessage) (refs [
 		}
 	}
 	return refs, refused
+}
+
+// triggerA2A is the kind of the trigger front/a2a puts on a caller's message,
+// whose members "session" and "call" it keeps only of a connection the host
+// made itself (its WithOrigins).
+const triggerA2A = "a2a"
+
+// asked returns the session id when it is the one that answered said, the
+// record of the call callID, and nil otherwise: a spawn link on the path names
+// it, and it holds an input that says this session sent it, by that very call
+// or by one whose link on the path is to the URL and the task of said. The URL
+// is the harness's own word; the task is the agent's, and proves nothing alone.
+func (w *writer) asked(ctx context.Context, id string, said reached, callID string) *agentsession.Session {
+	if !w.spawns[id] {
+		return nil
+	}
+	child, err := w.rec.peek(context.WithoutCancel(ctx), id)
+	if err != nil || child == nil {
+		return nil
+	}
+	for _, e := range child.Entries() {
+		in, ok := e.(*agentsession.ItemEntry)
+		if !ok || in.Source == nil || in.Source.Kind != triggerA2A || triggerMember(in.Source, "session") != w.id {
+			continue
+		}
+		if call := triggerMember(in.Source, "call"); call != "" && (call == callID || w.calleeAt(said.URL, said.Task, call) != nil) {
+			return child
+		}
+	}
+	return nil
+}
+
+// triggerMember is a member of a trigger that is a string, "" for none.
+func triggerMember(t *agentsession.Trigger, name string) (s string) {
+	_ = json.Unmarshal(t.Unknown[name], &s)
+	return s
 }
 
 // converge keeps refs for the output of the call callID that comes next:

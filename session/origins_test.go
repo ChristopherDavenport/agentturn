@@ -33,9 +33,16 @@ func claims(relation string, origins ...string) rawRecord {
 	return rawRecord{a2aReachedNS, string(data)}
 }
 
-// spawned runs a child the host starts under ctx, as an agent it made and
-// serves is run, and returns the entry of its answer.
-func spawned(t *testing.T, ctx context.Context, rec *Recorder, spawnID string) agentsession.EntryRef {
+// madeAgent is an agent the host made and serves, whose session is a child it
+// started.
+type madeAgent struct {
+	t   *testing.T
+	ctx context.Context
+	rec *Recorder
+	a   *agentturn.Agent
+}
+
+func makeAgent(t *testing.T, ctx context.Context, rec *Recorder, spawnID string) *madeAgent {
 	t.Helper()
 	cctx, err := rec.StartChild(ctx, spawnID)
 	if err != nil {
@@ -43,10 +50,29 @@ func spawned(t *testing.T, ctx context.Context, rec *Recorder, spawnID string) a
 	}
 	child := agentturn.New(agentturn.Config{Model: &echo.Adapter{}, Name: spawnID})
 	child.Subscribe(func(ctx context.Context, ev agentturn.Event) error { rec.Observe(ctx, ev); return nil })
-	if _, err := child.Prompt(cctx, openresponses.UserText("work")); err != nil {
-		t.Fatal(err)
+	return &madeAgent{t: t, ctx: cctx, rec: rec, a: child}
+}
+
+// askedBy is the trigger front/a2a puts on a message the call of the session
+// sent.
+func askedBy(session, call string) agentturn.Trigger {
+	return agentturn.Trigger{Kind: "a2a", Ref: "main", Extra: map[string]any{"session": session, "call": call, "task": "task-1"}}
+}
+
+// answers runs the agent on a message under by, and returns the entry of its
+// answer.
+func (m *madeAgent) answers(by agentturn.Trigger) agentsession.EntryRef {
+	m.t.Helper()
+	if _, err := m.a.Prompt(agentturn.ContextWithTrigger(m.ctx, by), openresponses.UserText("work")); err != nil {
+		m.t.Fatal(err)
 	}
-	return answerOf(t, rec, SessionIDFromContext(cctx))
+	return answerOf(m.t, m.rec, SessionIDFromContext(m.ctx))
+}
+
+// spawned makes an agent under ctx and has it answer by.
+func spawned(t *testing.T, ctx context.Context, rec *Recorder, spawnID string, by agentturn.Trigger) agentsession.EntryRef {
+	t.Helper()
+	return makeAgent(t, ctx, rec, spawnID).answers(by)
 }
 
 // answerOf is the entry of the last item the session's model wrote.
@@ -102,17 +128,19 @@ func TestAnOutputNamesWhereItsWordsWereWritten(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			at := spawned(t, ctx, rec, "made")
 			own := agentsession.EntryRef{Session: s.ID(), Entry: s.Leaf()}
-			bad := []string{
-				originClaim(agentsession.EntryRef{Session: at.Session, Entry: "0123"}),
-				originClaim(own),
-				originClaim(agentsession.EntryRef{Session: "elsewhere", Entry: at.Entry}),
-				fmt.Sprintf(`{"session":%q}`, at.Session),
-				fmt.Sprintf(`{"session":%q,"entry":%q,"more":1}`, at.Session, at.Entry),
-				`"text"`,
-			}
-			tool := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(context.Context, agenttool.Call) (agenttool.Result, error) {
+			var at agentsession.EntryRef
+			var bad []string
+			tool := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(_ context.Context, call agenttool.Call) (agenttool.Result, error) {
+				at = spawned(t, ctx, rec, "made", askedBy(s.ID(), call.ID))
+				bad = []string{
+					originClaim(agentsession.EntryRef{Session: at.Session, Entry: "0123"}),
+					originClaim(own),
+					originClaim(agentsession.EntryRef{Session: "elsewhere", Entry: at.Entry}),
+					fmt.Sprintf(`{"session":%q}`, at.Session),
+					fmt.Sprintf(`{"session":%q,"entry":%q,"more":1}`, at.Session, at.Entry),
+					`"text"`,
+				}
 				res := agenttool.Text("done")
 				res.Details = claims(relation, append([]string{originClaim(at), originClaim(at)}, bad...)...)
 				return res, nil
@@ -140,12 +168,109 @@ func TestAnOutputNamesWhereItsWordsWereWritten(t *testing.T) {
 	}
 }
 
+// TestAnOriginIsTakenOnlyOfTheAgentTheCallReached: an agent elsewhere that
+// learned the IDs of a made agent's session cannot have its own words recorded
+// as that agent's, whatever task it says it works on. A first call sends to
+// the made agent, and a second one's record, of any call or agent, claims the
+// answer.
+func TestAnOriginIsTakenOnlyOfTheAgentTheCallReached(t *testing.T) {
+	const elsewhere = "https://elsewhere.example/a2a"
+	was := func(session, first, _ string) agentturn.Trigger { return askedBy(session, first) }
+	for _, tc := range []struct {
+		name string
+		// by is what the made agent's session says sent it, once the first
+		// call was made and the second under way.
+		by func(session, first, second string) agentturn.Trigger
+		// task is the first call's, and of the second call's record.
+		task   string
+		record reached
+		taken  bool
+	}{
+		{"a read of the task another call began", was, "task-1", reached{URL: originURL, Task: "task-1"}, true},
+		{"a cancel of it", was, "task-1", reached{URL: originURL, Task: "task-1", Cancel: "sent"}, true},
+		{"a message to it while it is open", func(session, _, second string) agentturn.Trigger { return askedBy(session, second) },
+			"task-1", reached{URL: originURL, Task: "task-1", Relation: "subsession"}, true},
+		{"more work in the conversation", func(session, _, second string) agentturn.Trigger { return askedBy(session, second) },
+			"task-1", reached{URL: originURL, Task: "task-2", Relation: "subsession"}, true},
+		{"an answer that is a message alone", func(session, _, second string) agentturn.Trigger { return askedBy(session, second) },
+			"", reached{URL: originURL, Relation: "subsession"}, true},
+
+		{"an agent elsewhere", was, "task-1", reached{URL: elsewhere, Task: "t", Relation: "subsession"}, false},
+		{"an agent elsewhere that gives the made one's task", was, "task-1", reached{URL: elsewhere, Task: "task-1", Relation: "subsession"}, false},
+		{"a read of an agent elsewhere", was, "task-1", reached{URL: elsewhere, Task: "task-1"}, false},
+		{"a read of an agent at no known URL", was, "task-1", reached{Task: "task-1"}, false},
+		{"another task there", was, "task-1", reached{URL: originURL, Task: "task-2"}, false},
+		{"no task, as the first answer had none", was, "", reached{URL: originURL}, false},
+		{"an agent asked by another session", func(_, first, _ string) agentturn.Trigger { return askedBy("another", first) },
+			"task-1", reached{URL: originURL, Task: "task-1"}, false},
+		{"an agent asked by no call", func(session, _, _ string) agentturn.Trigger { return askedBy(session, "") },
+			"task-1", reached{URL: originURL, Task: "task-1"}, false},
+		{"an agent asked by no agent", func(session, first, _ string) agentturn.Trigger {
+			by := askedBy(session, first)
+			by.Kind = agentturn.TriggerSourceEvent
+			return by
+		}, "task-1", reached{URL: originURL, Task: "task-1"}, false},
+		{"an agent nobody asked", func(string, string, string) agentturn.Trigger { return agentturn.Trigger{} },
+			"task-1", reached{URL: originURL, Task: "task-1"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			rec, s, err := Start(ctx, agentsession.NewMemoryStore(), agentsession.Header{}, WithCalleeTools("remote"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			made := makeAgent(t, ctx, rec, "made")
+			var first, second string
+			var at agentsession.EntryRef
+			tool := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(_ context.Context, call agenttool.Call) (agenttool.Result, error) {
+				res := agenttool.Text("done")
+				said := reached{URL: originURL, Task: tc.task, Relation: "subsession"}
+				if first == "" {
+					first = call.ID
+				} else {
+					second = call.ID
+					at = made.answers(tc.by(s.ID(), first, second))
+					said = tc.record
+					said.Origins = []json.RawMessage{json.RawMessage(originClaim(at))}
+				}
+				data, err := json.Marshal(said)
+				res.Details = rawRecord{a2aReachedNS, string(data)}
+				return res, err
+			})
+			a := agentturn.New(agentturn.Config{Model: allCalls{}, Tools: []agenttool.Tool{tool}})
+			defer rec.Attach(a)()
+			for range 2 {
+				if _, err := a.Prompt(ctx, openresponses.UserText("go")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, e := range s.Path(s.Leaf()) {
+				if ie, ok := e.(*agentsession.ItemEntry); ok {
+					if out, ok := ie.Item.(*openresponses.FunctionCallOutput); ok && out.CallID == second && tc.taken {
+						parentsAre(t, "output", ie, at)
+						continue
+					}
+				}
+				parentsAre(t, e.EntryType(), e)
+			}
+			kept := ""
+			for _, c := range customs(s, a2aReachedNS) {
+				kept += c.CallID + string(c.Data)
+			}
+			if tc.taken != (kept == "") || !tc.taken && (!strings.HasPrefix(kept, second) || !strings.Contains(kept, at.Entry)) {
+				t.Errorf("claims kept = %q, taken %v", kept, tc.taken)
+			}
+			verifyAll(t, s)
+		})
+	}
+}
+
 // TestALateOutputNamesWhereItsWordsWereWritten: the record beside a
 // task's end names the origin of the late output, and not of the interim
 // one.
 func TestALateOutputNamesWhereItsWordsWereWritten(t *testing.T) {
 	r := newLateRig(t, agentsession.NewMemoryStore(), claims("subsession"))
-	at := spawned(t, context.Background(), r.rec, "made")
+	at := spawned(t, context.Background(), r.rec, "made", askedBy(r.s.ID(), callsOf(t, r.s)["remote"].ID()))
 	r.work.finish(agenttool.TaskCompleted, "42", claims("", originClaim(at)))
 	r.settle()
 	var seen []string
@@ -190,8 +315,8 @@ func TestAnEventNamesWhereItsWordsWereWritten(t *testing.T) {
 			store := agentsession.NewMemoryStore()
 			r := newLateRig(t, store, claims("subsession"))
 			s, a := r.s, r.a
-			at := spawned(t, ctx, r.rec, "made")
 			callID := callsOf(t, s)["remote"].ID()
+			at := spawned(t, ctx, r.rec, "made", askedBy(s.ID(), callID))
 			elsewhere := originClaim(agentsession.EntryRef{Session: "elsewhere", Entry: "0123"})
 			item := agenttool.EventItem(agenttool.EventOccurrence{ID: "e1", Name: "a2a.message", Data: json.RawMessage(`{"text":"half way"}`)})
 			if err := r.rec.Queue(agentturn.ContextWithTrigger(ctx, eventTrigger(callID, claims("", originClaim(at), elsewhere))), a, agentturn.QueueFollowUp, item); err != nil {
@@ -267,26 +392,24 @@ func TestAnAgentMadeByAnAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	var inner agentsession.EntryRef
-	send := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
-		inner = spawned(t, ctx, rec, "made")
+	send := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(ctx context.Context, call agenttool.Call) (agenttool.Result, error) {
+		inner = spawned(t, ctx, rec, "made", askedBy(SessionIDFromContext(cctx), call.ID))
 		res := agenttool.Text("from the inner one")
 		res.Details = claims("subsession", originClaim(inner))
 		return res, nil
 	})
 	maker := agentturn.New(agentturn.Config{Model: allCalls{}, Name: "maker", Tools: []agenttool.Tool{send}, ToolRecorder: rec.RecordFunc()})
 	maker.Subscribe(func(ctx context.Context, ev agentturn.Event) error { rec.Observe(ctx, ev); return nil })
-	if _, err := maker.Prompt(cctx, openresponses.UserText("make one")); err != nil {
-		t.Fatal(err)
+	work := func(call string) {
+		if _, err := maker.Prompt(agentturn.ContextWithTrigger(cctx, askedBy(s.ID(), call)), openresponses.UserText("make one")); err != nil {
+			t.Error(err)
+		}
 	}
-	makers, err := store.Open(ctx, SessionIDFromContext(cctx))
-	if err != nil {
-		t.Fatal(err)
-	}
-	parentsAre(t, "the maker's output", callsOf(t, makers)["remote"].Output, inner)
-
-	// The main session made the maker alone.
-	outer := answerOf(t, rec, makers.ID())
-	tool := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(context.Context, agenttool.Call) (agenttool.Result, error) {
+	var outer agentsession.EntryRef
+	tool := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(_ context.Context, call agenttool.Call) (agenttool.Result, error) {
+		work(call.ID)
+		// The main session made the maker alone.
+		outer = answerOf(t, rec, SessionIDFromContext(cctx))
 		res := agenttool.Text("done")
 		res.Details = claims("subsession", originClaim(outer), originClaim(inner))
 		return res, nil
@@ -296,6 +419,11 @@ func TestAnAgentMadeByAnAgent(t *testing.T) {
 	if _, err := a.Prompt(ctx, openresponses.UserText("go")); err != nil {
 		t.Fatal(err)
 	}
+	makers, err := store.Open(ctx, SessionIDFromContext(cctx))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentsAre(t, "the maker's output", callsOf(t, makers)["remote"].Output, inner)
 	parentsAre(t, "the main output", callsOf(t, s)["remote"].Output, outer)
 	if refused, _ := refusedOrigins(t, s); !slices.Equal(refused, []string{originClaim(inner)}) {
 		t.Errorf("claims kept = %q", refused)
@@ -315,12 +443,13 @@ func TestAnAgentHandedToAnotherLoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shared := spawned(t, ctx, rec, "shared")
 	cctx, err := rec.StartChild(ctx, "other")
 	if err != nil {
 		t.Fatal(err)
 	}
-	send := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(context.Context, agenttool.Call) (agenttool.Result, error) {
+	var shared agentsession.EntryRef
+	send := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(_ context.Context, call agenttool.Call) (agenttool.Result, error) {
+		shared = spawned(t, ctx, rec, "shared", askedBy(SessionIDFromContext(cctx), call.ID))
 		res := agenttool.Text("shared words")
 		res.Details = claims("subsession", originClaim(shared))
 		return res, nil
@@ -356,7 +485,8 @@ func TestAForkNamesItsOriginsAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	unsub()
-	at := spawned(t, ctx, rec, "made")
+	made := makeAgent(t, ctx, rec, "made")
+	made.answers(agentturn.Trigger{})
 	frec, fork, err := Start(ctx, store, agentsession.Header{Base: origin.Leaf(), ParentSession: origin.ID()}, WithCalleeTools("remote"))
 	if err != nil {
 		t.Fatal(err)
@@ -365,7 +495,9 @@ func TestAForkNamesItsOriginsAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tool := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(context.Context, agenttool.Call) (agenttool.Result, error) {
+	var at agentsession.EntryRef
+	tool := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(_ context.Context, call agenttool.Call) (agenttool.Result, error) {
+		at = made.answers(askedBy(fork.ID(), call.ID))
 		res := agenttool.Text("done")
 		res.Details = claims("subsession", originClaim(at))
 		return res, nil
@@ -388,17 +520,18 @@ func TestAnEmittersRecordReachesTheRecorder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	at := spawned(t, ctx, rec, "made")
-	said := claims("", originClaim(at))
+	var at agentsession.EntryRef
 	emitted := false
-	tool := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
-		sink, ok := agenttool.EventsFrom(ctx)
+	tool := agenttool.NewFunc("remote", "", json.RawMessage(`{"type":"object"}`), func(tctx context.Context, call agenttool.Call) (agenttool.Result, error) {
+		sink, ok := agenttool.EventsFrom(tctx)
 		if !ok || emitted {
 			// The model answers an event with one more call.
 			return agenttool.Text("done"), nil
 		}
 		emitted = true
-		return agenttool.Text("done"), sink.Emit(ctx, agenttool.EventOccurrence{ID: "e1", Name: "a2a.message", Data: json.RawMessage(`{"text":"half way"}`),
+		at = spawned(t, ctx, rec, "made", askedBy(s.ID(), call.ID))
+		said := claims("", originClaim(at))
+		return agenttool.Text("done"), sink.Emit(tctx, agenttool.EventOccurrence{ID: "e1", Name: "a2a.message", Data: json.RawMessage(`{"text":"half way"}`),
 			Record: &agenttool.Record{NS: said.ns, Data: json.RawMessage(said.data)}})
 	})
 	model := &requestLog{}
