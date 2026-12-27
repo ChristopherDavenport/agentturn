@@ -272,7 +272,8 @@
 // A context ID runs one task at a time, so a conversation's store and
 // its record never see two runs at once. A message on a context ID
 // with a task in flight is refused at once with [ErrConversationBusy],
-// wrapped with a2a.ErrInvalidRequest, rather than queued: the caller
+// wrapped with a2a.ErrInvalidRequest and naming the task
+// ([DetailBusyTask]), rather than queued: the caller
 // sends again once the task has ended, the answers to an
 // input-required task among them, and a served agent whose tool sends
 // to its own conversation gets the error rather than waiting on

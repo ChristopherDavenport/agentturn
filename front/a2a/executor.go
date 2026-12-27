@@ -76,8 +76,18 @@ type Executor struct {
 
 // ErrConversationBusy is the cause of the error a message gets when its
 // context ID already has a task in flight. It is wrapped with
-// a2a.ErrInvalidRequest, which is what a caller across the wire sees.
+// a2a.ErrInvalidRequest, which is what a caller across the wire sees, with
+// the task under [DetailBusyTask].
 var ErrConversationBusy = errors.New("conversation has a task in flight")
+
+// DetailBusyTask is the key, in the details of the error that refuses a
+// message to a busy context (a2a.Error's Details, the data of the JSON-RPC
+// error), of the ID of the task in flight, a string, which the message also
+// says: a caller may read, follow or cancel that task, or, under
+// [WithDeliverWhileBusy], send to it. It is absent while a cancel holds the
+// context. Under [WithAuthenticator] only the principal whose context it is
+// gets this far; any other is told the context's task is not found.
+const DetailBusyTask = "agentturn.busy_task"
 
 // RefusedText is the status message of a task a guard refused. It is
 // fixed, so a guard's reason never reaches the caller.
@@ -952,8 +962,7 @@ func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.Cance
 		if held.ending {
 			return nil, nil, &parkEnding{held.done}
 		}
-		return nil, nil, a2a.NewError(fmt.Errorf("%w: %w", a2a.ErrInvalidRequest, ErrConversationBusy),
-			fmt.Sprintf("context %q has a task in flight; send again once it has ended", contextID))
+		return nil, nil, e.busyError(contextID, held.task)
 	}
 	if mark, ok := e.canceled[contextID]; ok {
 		// The mark serves one message that was on its way, or the
@@ -971,9 +980,26 @@ func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.Cance
 		taken.unwatch()
 		cancel = taken.cancel
 	}
-	e.take(contextID)
+	e.take(contextID).task = task
 	e.cancels[task] = cancel
 	return &claimed{e: e, contextID: contextID, task: task}, taken, nil
+}
+
+// busyError refuses a message to a conversation that open holds, and names
+// it. Execute has made the conversation the sender's before it claims it
+// (takeOwnership), as it did for the open task, so both are one principal's.
+func (e *Executor) busyError(contextID string, open a2a.TaskID) error {
+	cause := fmt.Errorf("%w: %w", a2a.ErrInvalidRequest, ErrConversationBusy)
+	if open == "" {
+		// A cancel holds it, and the task it ends takes no message.
+		return a2a.NewError(cause, fmt.Sprintf("context %q has a task in flight; send again once it has ended", contextID))
+	}
+	instead := "send again once it has ended"
+	if e.deliverBusy {
+		instead = "send to that task, with its ID as the message's task, or send again once it has ended"
+	}
+	return a2a.NewError(cause, fmt.Sprintf("context %q has a task in flight, %q; %s", contextID, open, instead)).
+		WithDetails(map[string]any{DetailBusyTask: string(open)})
 }
 
 // outcome is what relay reports about a run.

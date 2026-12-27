@@ -10,8 +10,8 @@ import (
 
 // ExtensionURI names what this package adds to A2A, which [AgentCard]
 // declares as an extension the agent does not require: metadata on a
-// task's status messages a client may read and need not, and on a message
-// it may set.
+// task's status messages and a detail of an error a client may read and need
+// not, and metadata on a message it may set.
 const ExtensionURI = "https://github.com/ChristopherDavenport/agentturn/front/a2a"
 
 const extensionDescription = "Metadata on a task's status messages: " +
@@ -19,7 +19,8 @@ const extensionDescription = "Metadata on a task's status messages: " +
 	MetaMessage + " (working, said to the caller while it goes on), " +
 	MetaPendingCalls + " and " + MetaEscalatedCalls + " (input-required), " +
 	MetaIncomplete + ", " + MetaStopped + " and " + MetaWatchEnded + " (completed). " +
-	"On a caller's message: " + MetaSteer + " (for the work a task is doing, and no answer to its question)."
+	"On a caller's message: " + MetaSteer + " (for the work a task is doing, and no answer to its question). " +
+	"In the details of the error that refuses a message to a busy context: " + DetailBusyTask + " (the task in flight)."
 
 // AgentCard derives the A2A agent card from the config: Name and
 // Description describe the agent, and the skills are one default skill
