@@ -218,7 +218,9 @@ type liveTask struct {
 	notes []openresponses.Item
 }
 
-func (lt *liveTask) cancel(why string, quiet bool) {
+// cancel cancels lt's task for why. An error is its owner's, who did not take
+// the cancel.
+func (lt *liveTask) cancel(why string, quiet bool) error {
 	lt.mu.Lock()
 	if lt.why == "" {
 		lt.why = why
@@ -226,7 +228,7 @@ func (lt *liveTask) cancel(why string, quiet bool) {
 	lt.quiet = lt.quiet || quiet
 	lt.mu.Unlock()
 	lt.endAsking()
-	_ = lt.task.Cancel(agenttool.ContextWithCancelReason(context.Background(), why))
+	return lt.task.Cancel(agenttool.ContextWithCancelReason(context.Background(), why))
 }
 
 func (lt *liveTask) asKept() KeptTask {
@@ -351,7 +353,7 @@ func (ts *agentTasks) runEnded(runID string, aborted, keep bool) {
 	}
 	ts.mu.Unlock()
 	for _, lt := range cut {
-		lt.cancel(CancelReasonAborted, true)
+		_ = lt.cancel(CancelReasonAborted, true)
 	}
 }
 
@@ -366,8 +368,7 @@ func (ts *agentTasks) watch(lt *liveTask) {
 		// A task of another owner stays running, its started record
 		// open, as CloseTasks leaves one; the agent's own ends with it.
 		if !leave {
-			lt.cancel(CancelReasonSessionClosed, true)
-			if lt.foreign {
+			if err := lt.cancel(CancelReasonSessionClosed, true); err == nil && lt.foreign {
 				_ = agenttool.BackgroundEnd(lt.rec, agenttool.BackgroundKindTask, lt.task.ID(), string(agenttool.TaskCancelled)+": "+CancelReasonSessionClosed)
 			}
 		}
@@ -406,7 +407,12 @@ func (ts *agentTasks) watch(lt *liveTask) {
 				ts.forget(lt)
 				return
 			}
-			lt.cancel(CancelReasonSessionClosed, true)
+			if err := lt.cancel(CancelReasonSessionClosed, true); err != nil && lt.foreign {
+				// Its owner did not take the cancel, so it may never end: it is
+				// left as it is, with its started record open.
+				ts.forget(lt)
+				return
+			}
 			<-lt.task.Done()
 		}
 		// Before the end is delivered, which may wait on a run.
@@ -957,7 +963,8 @@ func (a *Agent) CloseTasks(ctx context.Context) ([]KeptTask, error) {
 // ends reports true for is cancelled as the agent's own are and not left
 // running, one handed back after the close too: for a host whose agent goes
 // with the work it was made for, such as work that agent gave one of its own,
-// whose answer nobody will read. It is waited for as they are. ends is called
+// whose answer nobody will read. It is waited for as they are, unless its owner
+// refuses the cancel, which leaves it as CloseTasks does. ends is called
 // from more than one goroutine; nil ends none.
 //
 // Experimental: agenttool RFC 0002.

@@ -927,6 +927,36 @@ func TestCloseTasksFunc(t *testing.T) {
 	}
 }
 
+// refusesCancel is a task of another owner that takes no cancel, and never ends.
+type refusesCancel struct{ agenttool.Task }
+
+func (refusesCancel) ID() string                   { return "stubborn" }
+func (refusesCancel) Done() <-chan struct{}        { return nil }
+func (refusesCancel) Cancel(context.Context) error { return errors.New("not taken") }
+
+// TestCloseTasksFuncDoesNotWaitOnARefusedCancel: a task whose owner does not
+// take the cancel may never end, and holds up no close.
+func TestCloseTasksFuncDoesNotWaitOnARefusedCancel(t *testing.T) {
+	remote := agenttool.NewFunc("remote", "", nil, func(context.Context, agenttool.Call) (agenttool.Result, error) {
+		r := taskText("under way")
+		r.Task = refusesCancel{}
+		return r, nil
+	})
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{calls: []string{"remote"}}, Tools: []agenttool.Tool{remote}, Tasks: true, ToolRecorder: log.record})
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := a.CloseTasksFunc(ctx, func(KeptTask) bool { return true }); err != nil {
+		t.Errorf("the close waited: %v", err)
+	}
+	if log.has(" ended task stubborn") || len(a.Tasks()) != 0 {
+		t.Errorf("records = %q, tasks %v, want its started record open", log.list(), a.Tasks())
+	}
+}
+
 func TestTaskResume(t *testing.T) {
 	release := make(chan struct{})
 	server := &agenttool.LocalTasks{}
