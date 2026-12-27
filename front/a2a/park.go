@@ -103,10 +103,12 @@ type parked struct {
 
 // lease is one claim of a conversation: done is closed when it is let go
 // of, and ending says its holder is ending the conversation's parked
-// agent, which a message waits out rather than being refused.
+// agent, which a message waits out rather than being refused. task is the
+// task whose run holds it, "" for a cancel's claim or one that ends a park.
 type lease struct {
 	done   chan struct{}
 	ending bool
+	task   a2a.TaskID
 }
 
 // take claims the conversation, which is free. e.mu is held.

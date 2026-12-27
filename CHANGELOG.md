@@ -5,6 +5,18 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (`front/a2a`): `HandlerRoundTripper`, moved from `tools/a2a`: a
+  program calls an agent it serves itself, with any A2A client that takes an
+  `http.Client`, with no listener and no socket. `tools/a2a`'s function of
+  that name calls it.
+- Added (`front/a2a`): the error a message to a busy context gets names the
+  task in flight, in its text and in its details under `DetailBusyTask`
+  (`agentturn.busy_task`), so a client can follow that task, or send to it
+  where the server takes that (`WithDeliverWhileBusy`). Under
+  `WithAuthenticator` it is told only to the principal whose context it is.
+
 ## v0.0.64 - 2026-12-26
 
 - Fixed (`front/a2a`, `tools/a2a`): a message sent with `Steer` just as its
