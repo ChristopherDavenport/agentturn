@@ -100,3 +100,59 @@ func TestATasksEndSaysItsCancelWasSent(t *testing.T) {
 	}
 	verifyAll(t, r.s)
 }
+
+// TestATasksEndAtTheCloseReachesTheResumedModel: a task that ends as the session
+// closes is ended on the record as it was, and the resumed session's first run is
+// given its result.
+func TestATasksEndAtTheCloseReachesTheResumedModel(t *testing.T) {
+	ctx := context.Background()
+	store := agentsession.NewMemoryStore()
+	r := newLateRig(t, store, reachedRecord("https://remote.example/a2a", "task-1", "ctx-1", "subsession", ""))
+	cfg := r.a.Config()
+	cfg.RedeliverLate = r.rec.Redeliver
+	if err := r.a.SetConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Held, the agent cannot take the result before the close.
+	err := r.a.WhileIdle(func() error {
+		r.work.finish(agenttool.TaskCompleted, "the answer is 42", reachedRecord("https://remote.example/a2a", "task-1", "ctx-1", "", ""))
+		kept, err := r.a.CloseTasks(ctx)
+		if len(kept) != 0 {
+			t.Errorf("kept %+v, want none", kept)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec, s, err := Resume(ctx, store, r.s.ID(), WithCalleeTools("remote"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if open, err := OpenTasks(s); err != nil || len(open) != 0 {
+		t.Errorf("open tasks = %+v, %v, want none", open, err)
+	}
+	opts, err := AgentOptions(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := agentturn.New(agentturn.Config{Model: allCalls{}, Tasks: true, ToolRecorder: rec.RecordFunc(), RedeliverLate: rec.Redeliver}, opts...)
+	defer rec.Attach(b)()
+	if n, _ := rec.Requeue(ctx, b); n != 1 {
+		t.Fatalf("the record owes %d inputs, want the task's result", n)
+	}
+	end, err := b.Continue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	given := false
+	for _, it := range end.Items {
+		if out, ok := it.(*openresponses.FunctionCallOutput); ok && out.Output.Text == "the answer is 42" {
+			given = true
+		}
+	}
+	if !given {
+		t.Errorf("the resumed run's items = %+v, want the task's result", end.Items)
+	}
+}

@@ -5,6 +5,20 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed: a task that ended as `Agent.CloseTasks` closed the session could be let
+  go of as one still running, so its end was not on the record and a resumed
+  session looked for it and called it lost. Its end is recorded as it was, and
+  its late result is queued without starting a run (`Config.RedeliverLate`),
+  where it was dropped: the resumed session's first run is given it. So is a
+  result that was waiting for `Agent.WhileIdle` to return. The tasks the close
+  itself cancels still tell nobody.
+- Changed: `Agent.CloseTasks` waits, until its context is done, for the end of a
+  task of another owner that the agent had cancelled before, an aborted run's.
+  Before, it left the task's started record open. One whose owner refused the
+  cancel is left running and returned, as is one that has not ended in time.
+
 ## v0.0.66 - 2026-12-28
 
 - Added (`session`): an event's item names in `from_link` the link of the agent
