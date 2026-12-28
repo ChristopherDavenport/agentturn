@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.66 - 2026-12-28
 
 - Added (`session`): an event's item names in `from_link` the link of the agent
   whose words it gives, by the URL and task of a2a-mcp's record, and so does the
