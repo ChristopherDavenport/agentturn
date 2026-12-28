@@ -13,8 +13,7 @@ versions may break the API.
   whether or not the record has origins, so an agent elsewhere, which gives
   none, is traced to its link too. A record that says no more than that is no
   longer kept as a custom entry. The trigger of such an event names the URL and
-  the task as its member `callee`. It needs the agentsession version whose
-  `from_link` names a `subsession` link (format 0.28).
+  the task as its member `callee`.
 - Added (`session`): a compaction records the request that wrote its summary
   (agentsession RFC 0001, format 0.28), so a reader rebuilds it from the path and
   `Session.Verify` checks it: its settings, the summary prompt, and as `omit` the
@@ -25,8 +24,7 @@ versions may break the API.
   placeholder replaced part of a pinned item, or a quarantine had the transform
   fold again what an earlier compaction stands for. Nor has a server's
   compaction of an event no presentation in force says the form of, since its
-  answer does not say what was sent. It needs the agentsession
-  version with `SummaryRequest`.
+  answer does not say what was sent.
 - Added (`compact`): `Fold` says all that its summary's model was asked:
   `Added`, how many items at the end of `Request`'s input the transform added
   (the summary prompt), and `Presented`, what the adapter says it sent in place
@@ -67,10 +65,9 @@ versions may break the API.
   URL and task its record names.
   An origin it cannot
   verify is kept in a custom entry of the call, `a2a-mcp:reached` with `origins`
-  and no `relation`. Do not release this before the agentsession version whose
-  `DelegatedWork` counts a child the host started over every entry `parents`
-  names and its resume leaf: before it, such a child is counted to the first
-  entry named, and its cost falls.
+  and no `relation`. A reader of the cost of such a child needs agentsession
+  v0.0.49, whose `DelegatedWork` counts it over every entry `parents` names and
+  its resume leaf; an earlier one counts it to the first entry named.
 - Added (`front/a2a`): `WithOrigins`: over the connections the host says so of,
   the two sides tell each other where their words were written, as `MetaOrigin`
   (`agentturn.origin`) on a message or an artifact. The agent's artifacts, what
@@ -99,8 +96,7 @@ versions may break the API.
 - Added: the record an emitter puts beside an event (agenttool's
   `EventOccurrence.Record`) reaches the recorder, as the member `record` of the
   event's trigger, which `session` takes off and writes as a record of the
-  emitting call. No frame shows it. It needs the agenttool version that has the
-  field.
+  emitting call. No frame shows it.
 - Fixed (`front/a2a`): a cancel that comes as a run ends is not lost. A task that
   had just asked its caller for something could answer a `tasks/cancel` with "task
   cannot be canceled" or "queue is closed" and go on waiting, since a2a-go hands a
@@ -149,6 +145,9 @@ versions may break the API.
   `Config.ToolRecorder`, beside the call that started the task, before its late
   output is delivered. It was dropped, where the same result of a call that
   waited had its record kept.
+- Dependencies: every module requires agenttool v0.0.51, up from v0.0.43, and
+  `session` agentsession v0.0.49, up from v0.0.48: it writes format 0.28, which
+  an earlier agentsession refuses to read.
 
 ## v0.0.65 - 2026-12-27
 
