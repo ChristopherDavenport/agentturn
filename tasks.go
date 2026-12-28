@@ -123,13 +123,19 @@ type agentTasks struct {
 	// closed is done by CloseTasks, which stops every watcher.
 	closed     context.Context
 	closeTasks context.CancelFunc
-	mu         sync.Mutex
-	live       map[string]*liveTask
-	isClosed   bool
-	// ends is [Agent.CloseTasksFunc]'s, and refused are the tasks it had
-	// cancelled whose owner did not take that, for it to return.
+	// waited is done when the close has waited as long as its context lets
+	// it, which stops the watchers of the tasks another owner was asked to
+	// cancel before the close.
+	waited   context.Context
+	stopWait context.CancelFunc
+	mu       sync.Mutex
+	live     map[string]*liveTask
+	isClosed bool
+	// ends is [Agent.CloseTasksFunc]'s, and left are the tasks the close left
+	// running, for it to return: those of another owner, and those it had
+	// cancelled whose owner did not take that.
 	ends     func(KeptTask) bool
-	refused  []KeptTask
+	left     []KeptTask
 	watchers sync.WaitGroup
 	// moving counts the tasks watched whose end the agent has not yet
 	// done with: one still running, and one ended whose late result is
@@ -211,8 +217,15 @@ type liveTask struct {
 	// late result of the answers given.
 	mu sync.Mutex
 	// why is the reason the agent cancelled the task with, empty when it
-	// did not.
-	why string
+	// did not. refused is closed when the task's owner did not take a cancel.
+	why     string
+	refused chan struct{}
+	// left says that the close left the task running, and told its caller.
+	left bool
+	// decided is closed, by decide, once the watcher has told the close whether
+	// it leaves the task running.
+	decided chan struct{}
+	once    sync.Once
 	// quiet queues the late result for the next run and starts none: a
 	// task an abort cancelled, whose end starting a run would undo the
 	// abort, and a task a resume found lost.
@@ -230,7 +243,45 @@ func (lt *liveTask) cancel(why string, quiet bool) error {
 	lt.quiet = lt.quiet || quiet
 	lt.mu.Unlock()
 	lt.endAsking()
-	return lt.task.Cancel(agenttool.ContextWithCancelReason(context.Background(), why))
+	err := lt.task.Cancel(agenttool.ContextWithCancelReason(context.Background(), why))
+	if err != nil {
+		lt.mu.Lock()
+		defer lt.mu.Unlock()
+		if refused := lt.refusal(); !isClosed(refused) {
+			close(refused)
+		}
+	}
+	return err
+}
+
+// refusal is lt.refused, made on first use. The caller holds lt.mu.
+func (lt *liveTask) refusal() chan struct{} {
+	if lt.refused == nil {
+		lt.refused = make(chan struct{})
+	}
+	return lt.refused
+}
+
+// cancelling reports whether the agent cancelled lt's task and its owner has not
+// refused, so that its end is on its way, and returns what is closed when it does.
+func (lt *liveTask) cancelling() (refused <-chan struct{}, ok bool) {
+	lt.mu.Lock()
+	defer lt.mu.Unlock()
+	c := lt.refusal()
+	return c, lt.why != "" && !isClosed(c)
+}
+
+func (lt *liveTask) decide() { lt.once.Do(func() { close(lt.decided) }) }
+
+func (lt *liveTask) ended() bool { return isClosed(lt.task.Done()) }
+
+func isClosed(c <-chan struct{}) bool {
+	select {
+	case <-c:
+		return true
+	default:
+		return false
+	}
 }
 
 func (lt *liveTask) asKept() KeptTask {
@@ -256,7 +307,8 @@ func (lt *liveTask) endAsking() {
 func (a *Agent) taskState() *agentTasks {
 	a.tasksOnce.Do(func() {
 		closed, closeTasks := context.WithCancel(context.Background())
-		a.tasks = &agentTasks{a: a, closed: closed, closeTasks: closeTasks, live: map[string]*liveTask{}}
+		waited, stopWait := context.WithCancel(context.Background())
+		a.tasks = &agentTasks{a: a, closed: closed, closeTasks: closeTasks, waited: waited, stopWait: stopWait, live: map[string]*liveTask{}}
 		a.tasks.local.KeepOutput = taskOutputKeep
 	})
 	return a.tasks
@@ -364,6 +416,10 @@ func (ts *agentTasks) watch(lt *liveTask) {
 	ts.mu.Lock()
 	if ts.isClosed {
 		ts.mu.Unlock()
+		if lt.ended() {
+			ts.end(lt)
+			return
+		}
 		leave := ts.leaves(lt)
 		// The inbox of a task nobody waits on takes no more events.
 		ts.a.endProducer(lt.inbox)
@@ -384,6 +440,7 @@ func (ts *agentTasks) watch(lt *liveTask) {
 		// context, which nothing cancels but stopAsking.
 		askCtx, lt.stopAsking = context.WithCancel(withoutBatchValues(lt.rec, ts.a))
 	}
+	lt.decided = make(chan struct{})
 	ts.live[lt.task.ID()] = lt
 	ts.watchers.Add(1)
 	if ts.moving == 0 {
@@ -403,25 +460,68 @@ func (ts *agentTasks) watch(lt *liveTask) {
 	go func() {
 		defer ts.watchers.Done()
 		defer ts.settled()
+		defer lt.decide()
 		select {
 		case <-lt.task.Done():
 		case <-ts.closed.Done():
-			if ts.leaves(lt) {
+			if !ts.endsAtClose(lt) {
 				lt.endAsking()
 				ts.forget(lt)
 				return
 			}
-			if err := lt.cancel(CancelReasonSessionClosed, true); err != nil && lt.foreign {
-				ts.refuse(lt, err)
-				ts.forget(lt)
-				return
-			}
-			<-lt.task.Done()
 		}
+		lt.decide()
 		// Before the end is delivered, which may wait on a run.
 		lt.endAsking()
 		ts.end(lt)
 	}()
+}
+
+// endsAtClose waits for the end of lt's task as the tasks close, and reports false for
+// one left running. A task that has ended, or that its owner was asked to cancel
+// before the close, has an end to record: let go of, its started record would stay
+// open, and a resumed session would look for work that is over.
+func (ts *agentTasks) endsAtClose(lt *liveTask) bool {
+	if lt.ended() {
+		return true
+	}
+	if lt.foreign {
+		if refused, ok := lt.cancelling(); ok {
+			select {
+			case <-lt.task.Done():
+				return true
+			case <-refused:
+			case <-ts.waited.Done():
+			}
+			// It may have ended as the wait did.
+			if lt.ended() {
+				return true
+			}
+		}
+	}
+	if ts.leaves(lt) {
+		ts.leave(lt)
+		return false
+	}
+	// Its owner may take long to answer: the close waits for that no longer than
+	// its context says.
+	lt.decide()
+	if err := lt.cancel(CancelReasonSessionClosed, true); err != nil && lt.foreign && !lt.ended() {
+		ts.refuse(lt, err)
+		return false
+	}
+	<-lt.task.Done()
+	return true
+}
+
+// leave notes, once, that the close left lt's task running.
+func (ts *agentTasks) leave(lt *liveTask) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if !lt.left {
+		lt.left = true
+		ts.left = append(ts.left, lt.asKept())
+	}
 }
 
 // BackgroundCancelRefused is the Phase of the [agenttool.Background] record
@@ -436,9 +536,7 @@ const BackgroundCancelRefused = "cancel refused"
 // task may never end, so it is waited for no longer.
 func (ts *agentTasks) refuse(lt *liveTask, err error) {
 	_ = agenttool.WriteRecord(lt.rec, agenttool.Background{Phase: BackgroundCancelRefused, Kind: agenttool.BackgroundKindTask, ID: lt.task.ID(), At: time.Now().UTC(), Reason: err.Error()})
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	ts.refused = append(ts.refused, lt.asKept())
+	ts.leave(lt)
 }
 
 // settled is told the agent is done with one watched task: it ended and
@@ -495,8 +593,8 @@ func (ts *agentTasks) end(lt *liveTask) {
 	ts.mu.Lock()
 	closed := ts.isClosed
 	ts.mu.Unlock()
-	if closed {
-		// No run will take it (step 6).
+	if closed && why == CancelReasonSessionClosed && st.Status != agenttool.TaskCompleted {
+		// The close ended it, and tells nobody (step 6).
 		return
 	}
 	late := LateResult{CallID: lt.callID, Tool: lt.tool, State: st, Trigger: lateTrigger(lt.callID, lt.tool, st.ID, lateStatus(st)), Trust: lt.trust.clone()}
@@ -505,22 +603,17 @@ func (ts *agentTasks) end(lt *liveTask) {
 	// The item delivered is the true result, marked late; the frame the
 	// model reads is an offer made when a request carries it.
 	late.Item = lateItem(late)
-	ts.keepTaskNotes(lt)
 	ctx := ContextWithTrigger(ts.a.hostContext(), trig)
+	if closed {
+		// The close did not end it. Queued, it starts no run, and is on a
+		// recording host's record for the resumed session.
+		ts.report(late, nil, ts.queue(ctx, late))
+		return
+	}
+	ts.keepTaskNotes(lt)
 	if quiet {
 		// Queued for the next run, starting none.
-		ts.a.mu.Lock()
-		redeliver := ts.a.cfg.RedeliverLate
-		ts.a.mu.Unlock()
-		if redeliver != nil {
-			err = redeliver(ctx, ts.a, late.Item)
-		} else {
-			err = ts.a.Redeliver(ctx, late.Item)
-		}
-		if err != nil {
-			ts.takeNotes(late.CallID, late.State.ID)
-		}
-		ts.report(late, nil, err)
+		ts.report(late, nil, ts.queue(ctx, late))
 		return
 	}
 	for {
@@ -531,6 +624,8 @@ func (ts *agentTasks) end(lt *liveTask) {
 			case <-time.After(heldRetry):
 				continue
 			case <-ts.closed.Done():
+				ts.report(late, nil, ts.queue(ctx, late))
+				return
 			}
 		}
 		if d == nil {
@@ -549,6 +644,24 @@ func (ts *agentTasks) end(lt *liveTask) {
 		}
 		return
 	}
+}
+
+// queue queues late for the next run and starts none, by [Config.RedeliverLate]
+// when it is set.
+func (ts *agentTasks) queue(ctx context.Context, late LateResult) error {
+	ts.a.mu.Lock()
+	redeliver := ts.a.cfg.RedeliverLate
+	ts.a.mu.Unlock()
+	var err error
+	if redeliver != nil {
+		err = redeliver(ctx, ts.a, late.Item)
+	} else {
+		err = ts.a.Redeliver(ctx, late.Item)
+	}
+	if err != nil {
+		ts.takeNotes(late.CallID, late.State.ID)
+	}
+	return err
 }
 
 func (ts *agentTasks) report(late LateResult, d *Delivery, err error) {
@@ -970,6 +1083,15 @@ func (a *Agent) WaitForWatches(ctx context.Context) error {
 // the agent to have let go of every task, or for ctx; a task started or
 // resumed after it is refused with [ErrTasksClosed].
 //
+// A task that ended by itself as the session closed, or that the agent had
+// cancelled before, an abort's, is neither: its end is recorded as it was, and
+// its late result is queued without starting a run ([Config.RedeliverLate]), so
+// a host that records has it for the resumed session. CloseTasks waits for the
+// end of one already cancelled, of another owner too, unless the owner refused
+// the cancel; one that has not ended when ctx is done is left running and
+// returned. An owner may take a cancel and never end the task, so ctx should
+// have a deadline.
+//
 // Closing the session closes its events too: CloseTasks first does what
 // [Agent.CloseEvents] does, so every watched source ends with the
 // reason "session closed" and no inbox takes another event.
@@ -1002,14 +1124,7 @@ func (a *Agent) CloseTasksFunc(ctx context.Context, ends func(KeptTask) bool) ([
 	ts.isClosed = true
 	// No late output will be appended for a note still held.
 	ts.notes = nil
-	live := slices.Collect(maps.Values(ts.live))
 	ts.mu.Unlock()
-	var kept []KeptTask
-	for _, lt := range live {
-		if ts.leaves(lt) {
-			kept = append(kept, lt.asKept())
-		}
-	}
 	ts.closeTasks()
 	done := make(chan struct{})
 	go func() { ts.watchers.Wait(); close(done) }()
@@ -1017,11 +1132,18 @@ func (a *Agent) CloseTasksFunc(ctx context.Context, ends func(KeptTask) bool) ([
 	case <-done:
 	case <-ctx.Done():
 		eerr = ctx.Err()
+		ts.stopWait()
+		ts.mu.Lock()
+		live := slices.Collect(maps.Values(ts.live))
+		ts.mu.Unlock()
+		for _, lt := range live {
+			<-lt.decided
+		}
 	}
-	// The cancels are answered by now, or waited for no longer.
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	kept, ts.refused = append(kept, ts.refused...), nil
+	kept := ts.left
+	ts.left = nil
 	return kept, eerr
 }
 
