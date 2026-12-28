@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.67 - 2026-12-27
 
 - Fixed: a task that ended as `Agent.CloseTasks` closed the session could be let
   go of as one still running, so its end was not on the record and a resumed
