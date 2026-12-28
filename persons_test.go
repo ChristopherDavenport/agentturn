@@ -25,8 +25,15 @@ func personTexts(ctx context.Context, t Transcript) []string {
 // TestTheTransformKnowsThePersonsMessages is the loop's half of #298:
 // the transform's context names the user messages that came in under
 // the person's trigger, and none the host composed, copied or hid, nor
-// one that came in under no trigger.
+// one that came in under no trigger. A caller's trigger names a served agent's
+// messages in the same way.
 func TestTheTransformKnowsThePersonsMessages(t *testing.T) {
+	for _, kind := range []string{TriggerHuman, TriggerA2A} {
+		t.Run(kind, func(t *testing.T) { transformKnows(t, kind) })
+	}
+}
+
+func transformKnows(t *testing.T, kind string) {
 	must := func(item openresponses.Item, err error) openresponses.Item {
 		t.Helper()
 		if err != nil {
@@ -39,14 +46,14 @@ func TestTheTransformKnowsThePersonsMessages(t *testing.T) {
 		seen = personTexts(ctx, t)
 		return t, nil
 	}})
-	person := ContextWithTrigger(context.Background(), Trigger{Kind: TriggerHuman})
+	person := ContextWithTrigger(context.Background(), Trigger{Kind: kind})
 	_, err := a.Prompt(person,
 		openresponses.UserText("typed"),
 		Hidden(openresponses.UserText("hidden")),
 		Copied(openresponses.UserText("copied")),
 		must(WithProvenance(openresponses.UserText("layered"), Provenance{Layers: []Layer{{Source: "dax.prompts", ID: "review"}}})),
 		must(WithProvenance(openresponses.UserText("reminder"), Provenance{Source: Trigger{Kind: "reminder"}})),
-		must(WithProvenance(openresponses.UserText("claimed"), Provenance{Source: Trigger{Kind: TriggerHuman}})),
+		must(WithProvenance(openresponses.UserText("claimed"), Provenance{Source: Trigger{Kind: kind}})),
 		openresponses.DeveloperText("developer"),
 	)
 	if err != nil {
@@ -65,6 +72,9 @@ func TestTheTransformKnowsThePersonsMessages(t *testing.T) {
 	}
 	if want := []string{"typed", "claimed", "followed"}; !slices.Equal(seen, want) {
 		t.Errorf("after a second run the transform was told the person wrote %q, want %q", seen, want)
+	}
+	if got := a.PersonMessages(); len(got) != 3 {
+		t.Errorf("the agent knows %d of them, want 3", len(got))
 	}
 }
 

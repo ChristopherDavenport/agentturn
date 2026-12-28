@@ -7,34 +7,77 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"slices"
 
 	"github.com/ChristopherDavenport/agentsession"
 	"github.com/ChristopherDavenport/agentturn"
 )
 
-// The namespaces of the records tools/a2a writes through
-// agenttool.WriteRecord while a call runs: the callee the call reached,
-// and the cancel the call sent it. The recorder writes each as a link
-// entry of the call rather than as a custom entry, reading the JSON
-// those records are documented to carry, so this module imports
-// neither tools/a2a nor a2a-go.
+// The namespaces of the records that say which agent a call reached over
+// A2A, which the recorder writes as link entries of the call rather than
+// as custom entries, for the tools [WithCalleeTools] names. The recorder
+// reads the JSON the records are documented to carry, so this module
+// imports none of their writers, nor an A2A library: tools/a2a writes
+// the first two through agenttool.WriteRecord while a call runs, the
+// callee it reached and the cancel it sent it, and a2a-mcp puts the
+// third beside a tool's result, or the end of its task.
 const (
-	a2aCalleeNS = "agentturn:a2a_callee"
-	a2aCancelNS = "agentturn:a2a_cancel"
+	a2aCalleeNS  = "agentturn:a2a_callee"
+	a2aCancelNS  = "agentturn:a2a_cancel"
+	a2aReachedNS = "a2a-mcp:reached"
 )
 
-// a2aCallee is the JSON of an [a2aCalleeNS] record.
-type a2aCallee struct {
-	URL      string `json:"url"`
-	Task     string `json:"task"`
-	Context  string `json:"context"`
-	Relation string `json:"relation"`
+// reached is the JSON of a record in one of those namespaces. An
+// [a2aCancelNS] one names no relation and no cancel: it is a cancel.
+type reached struct {
+	URL      string `json:"url,omitempty"`
+	Task     string `json:"task,omitempty"`
+	Context  string `json:"context,omitempty"`
+	Relation string `json:"relation,omitempty"`
+	Cancel   string `json:"cancel,omitempty"`
+	// Origins say where the agent wrote the words the call, or its event,
+	// gives of it, by the agent's word ([writer.verified]).
+	Origins []json.RawMessage `json:"origins,omitempty"`
 }
 
-// a2aCancel is the JSON of an [a2aCancelNS] record.
-type a2aCancel struct {
-	URL  string `json:"url"`
-	Task string `json:"task"`
+// readReached reads a record that says which agent a call reached, false
+// for one of another namespace, and for one that does not decode or
+// carries a member the link has no place for.
+func readReached(ns string, raw json.RawMessage) (reached, bool) {
+	var c reached
+	switch ns {
+	case a2aCalleeNS, a2aCancelNS, a2aReachedNS:
+	default:
+		return c, false
+	}
+	if decodeStrict(raw, &c) != nil {
+		return c, false
+	}
+	if ns == a2aCancelNS {
+		c.Cancel = agentsession.CancelSent
+	}
+	return c, true
+}
+
+// WithCalleeTools names the tools whose word the recorder takes for
+// which agent a call reached: the names the model calls them by. A
+// record of a callee or a cancel (tools/a2a's Callee and CancelSent,
+// a2a-mcp's Reached) that a call of one of them wrote becomes a link
+// entry of the call; from any other tool it stays a custom entry. The
+// default is none. A record's namespace is no proof of who wrote it: any
+// MCP server may send one of any namespace, and a link says of a session
+// where its work was done. So a host names the tools it runs itself or
+// knows to be what they say. It is no permission, and the tool runs
+// whether or not it is named.
+func WithCalleeTools(names ...string) Option {
+	return func(r *Recorder) {
+		if r.calleeTools == nil {
+			r.calleeTools = map[string]bool{}
+		}
+		for _, n := range names {
+			r.calleeTools[n] = true
+		}
+	}
 }
 
 // record writes a record a tool wrote for the call callID, "" for none
@@ -46,46 +89,83 @@ type a2aCancel struct {
 // call its tool made through agentturn.Invoke, whose callee is that
 // nested call's: a link would read as the callee having answered the
 // call the session holds, which the record does not say. A record is
-// never dropped: one that does not decode, carries a member the link
+// never dropped: one of a tool [WithCalleeTools] does not name, one that
+// does not decode, carries a member the link
 // has no place for, names a relation the format has no link for, names
 // no URL or no call, or was a nested call's, and a cancel whose
 // callee's link is not on the path, is the custom entry it was before
 // the recorder knew these namespaces.
-func (w *writer) record(ctx context.Context, ns string, raw json.RawMessage, callID string, own bool) (string, error) {
-	var l *agentsession.LinkEntry
-	if own {
-		l = w.calleeLink(ns, raw, callID)
+//
+// said is what the record says of the entry that carries the agent's words.
+// A record that has no relation, so of a call or an event that gave the agent
+// no work of its own, is of the link to its URL and task, and one that says
+// nothing else is not written, since the entry names the link: id is then
+// empty. An origin that is not verified ([writer.verified]) stays in a custom
+// entry of the call, of a2a-mcp's namespace and shape with no relation and no
+// cancel.
+func (w *writer) record(ctx context.Context, ns string, raw json.RawMessage, callID string, own bool) (id string, about words, err error) {
+	said, ok := reached{}, false
+	if c := w.calls[callID]; own && c != nil && w.rec.calleeTools[c.name] {
+		said, ok = readReached(ns, raw)
+	}
+	if ok && said.Relation == "" {
+		about.link = w.calleeOf(said.URL, said.Task, callID)
+	}
+	bare := ok && said.Relation == "" && said.Cancel == "" && (len(said.Origins) > 0 || about.link != nil)
+	l := w.calleeLink(ns, said, callID)
+	if !ok || l == nil && !bare {
+		id, err = w.append(ctx, &agentsession.CustomEntry{NS: ns, Data: raw, CallID: callID})
+		return id, words{}, err
 	}
 	if l != nil {
-		id, err := w.append(ctx, l)
-		if err == nil {
-			w.noteCallee(l, id)
-			return id, nil
-		}
+		id, err = w.append(ctx, l)
 		// The store holds a link to the rules a writer is held to,
 		// which calleeLink checks first; one it refuses all the same
 		// is written as the record it came from.
-		if !errors.Is(err, agentsession.ErrCalleeLink) {
-			return "", err
+		if errors.Is(err, agentsession.ErrCalleeLink) {
+			id, err = w.append(ctx, &agentsession.CustomEntry{NS: ns, Data: raw, CallID: callID})
+			return id, words{}, err
 		}
+		if err != nil {
+			return "", words{}, err
+		}
+		w.noteCallee(l, id)
 	}
-	return w.append(ctx, &agentsession.CustomEntry{NS: ns, Data: raw, CallID: callID})
+	refs, refused := w.verified(ctx, said, callID)
+	about.refs = refs
+	if len(refused) == 0 {
+		return id, about, nil
+	}
+	left, err := json.Marshal(reached{URL: said.URL, Task: said.Task, Context: said.Context, Origins: refused})
+	if err != nil {
+		return id, about, err
+	}
+	at, err := w.append(ctx, &agentsession.CustomEntry{NS: a2aReachedNS, Data: left, CallID: callID})
+	if id == "" {
+		id = at
+	}
+	return id, about, err
 }
 
-// calleeLink is the link entry a callee or cancel record of the call
-// callID is written as, or nil for a record that stays a custom entry.
-func (w *writer) calleeLink(ns string, raw json.RawMessage, callID string) *agentsession.LinkEntry {
-	if callID == "" {
-		return nil
-	}
-	switch ns {
-	case a2aCalleeNS:
-		var c a2aCallee
+// calleeLink is the link entry a callee or cancel record c, of ns, of the
+// call callID is written as, or nil for a record that stays a custom entry.
+func (w *writer) calleeLink(ns string, c reached, callID string) *agentsession.LinkEntry {
+	switch {
+	case c.Cancel == agentsession.CancelSent && c.Relation == "" && c.Task != "":
+		// The latest link of the call to the task, a call dispatched
+		// again after a restart reaching the same task included. A cancel
+		// may be a call of its own, as a2a-mcp's agent_cancel is: it then
+		// names the latest link of any call to the task.
+		l := w.calleeAt(c.URL, c.Task, callID)
+		if ns == a2aReachedNS {
+			l = w.calleeOf(c.URL, c.Task, callID)
+		}
+		if l != nil {
+			return agentsession.NewCancelSentLink(l)
+		}
+	case c.Cancel == "" && c.URL != "":
 		// A callee with no URL is one the tool could not say where it
 		// sent to; the format names a callee in another system by it.
-		if decodeStrict(raw, &c) != nil || c.URL == "" {
-			return nil
-		}
 		callee := agentsession.Callee{URL: c.URL, Task: c.Task, Context: c.Context}
 		switch c.Relation {
 		case "subsession":
@@ -93,30 +173,53 @@ func (w *writer) calleeLink(ns string, raw json.RawMessage, callID string) *agen
 		case "peer":
 			return agentsession.NewPeerLink(callID, callee)
 		}
-	case a2aCancelNS:
-		var c a2aCancel
-		if decodeStrict(raw, &c) != nil || c.Task == "" {
-			return nil
-		}
-		// The latest link of the call to the task, a call dispatched
-		// again after a restart reaching the same task included.
-		for i := len(w.callees) - 1; i >= 0; i-- {
-			l := w.callees[i]
-			if l.CallID == callID && l.Task == c.Task && l.URL == c.URL {
-				return agentsession.NewCancelSentLink(l)
-			}
+	}
+	return nil
+}
+
+// calleeAt is the latest link on the path to the task at url, of the call
+// callID, "" for any call's, and nil for none.
+func (w *writer) calleeAt(url, task, callID string) *agentsession.LinkEntry {
+	if url == "" || task == "" {
+		return nil
+	}
+	for _, l := range slices.Backward(w.callees) {
+		if l.URL == url && l.Task == task && (callID == "" || l.CallID == callID) {
+			return l
 		}
 	}
 	return nil
 }
 
-// fromLink is the from_link of an item that arrived under source: when
-// source is an agentturn.TriggerCallee trigger, the latest peer link on
-// the path of the call it names, to the task it names when it names
-// one, and "" otherwise. The format lets from_link name a peer link
-// alone, never a cancel notice, which w.callees does not hold.
+// calleeOf is the link on the path to the task at url: the call callID's own,
+// or else the latest of any call, nil for none.
+func (w *writer) calleeOf(url, task, callID string) *agentsession.LinkEntry {
+	if l := w.calleeAt(url, task, callID); l != nil {
+		return l
+	}
+	return w.calleeAt(url, task, "")
+}
+
+// fromLink is the from_link of an item that arrived under source, "" for
+// none: the link of the callee source names in its [calleeMember]; or, when
+// source is an agentturn.TriggerCallee trigger, the latest peer link on the
+// path of the call it names, to the task it names when it names one. A cancel
+// notice, which from_link never names, w.callees does not hold.
 func (w *writer) fromLink(source *agentsession.Trigger) string {
-	if source == nil || source.Kind != agentturn.TriggerCallee || source.Ref == "" {
+	if source == nil {
+		return ""
+	}
+	if raw, ok := source.Unknown[calleeMember]; ok {
+		var of calleeName
+		if json.Unmarshal(raw, &of) != nil {
+			return ""
+		}
+		if l := w.calleeOf(of.URL, of.Task, source.Ref); l != nil {
+			return l.ID
+		}
+		return ""
+	}
+	if source.Kind != agentturn.TriggerCallee || source.Ref == "" {
 		return ""
 	}
 	var task string
@@ -136,7 +239,7 @@ func (w *writer) fromLink(source *agentsession.Trigger) string {
 
 // decodeStrict decodes raw, a single JSON value, into v, refusing a
 // member v has no field for: a record whose JSON says more than the
-// link can carry, from a tools/a2a newer than this recorder, stays the
+// link can carry, from a writer newer than this recorder, stays the
 // custom entry that keeps all of it.
 func decodeStrict(raw json.RawMessage, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))

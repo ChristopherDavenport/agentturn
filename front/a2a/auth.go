@@ -68,7 +68,9 @@ type Authenticator struct {
 //     why the interceptor is the guard.
 //   - Each task's run is prompted under the trigger
 //     {Kind: "a2a", Ref: principal}, which a recorder writes on the run,
-//     so the record says who asked, as front/control's does.
+//     so the record says who asked, as front/control's does. Without an
+//     Authenticator the trigger is {Kind: "a2a"}, whatever the context the
+//     handler is called with has.
 //
 // [Executor.Handler] refuses an HTTP request early with 401;
 // [Executor.Secure] declares the scheme on the card, which is served
@@ -176,7 +178,9 @@ func (e *Executor) Handler(next http.Handler) http.Handler {
 // RequestHandler returns the A2A request handler for the executor, with
 // [Executor.Interceptor] installed after opts' own interceptors, and
 // serving, inside them, a message to a working task under
-// [WithDeliverWhileBusy].
+// [WithDeliverWhileBusy], and a cancel that comes as a run ends, which a
+// handler built with a2asrv.NewHandler can lose (see the package
+// documentation's section on cancel).
 func (e *Executor) RequestHandler(opts ...a2asrv.RequestHandlerOption) a2asrv.RequestHandler {
 	h := a2asrv.NewHandler(e, append(opts, a2asrv.WithCallInterceptor(e.Interceptor()))...)
 	if ih, ok := h.(*a2asrv.InterceptedHandler); ok {
@@ -348,18 +352,21 @@ func (e *Executor) Secure(card *a2a.AgentCard) *a2a.AgentCard {
 	return &out
 }
 
-// authenticated returns ctx under the principal's trigger, or the error
-// a request gets that did not pass the interceptor when the executor
-// authenticates.
+// authenticated returns ctx under the caller's trigger, of kind "a2a" and
+// naming the principal when there is one, or the error a request gets that
+// did not pass the interceptor when the executor authenticates. The trigger
+// stands in place of any ctx has: a program that calls the handler in its
+// own process does so under a context of its own, whose trigger, a person's
+// it may be, says nothing of what another agent wrote.
 func (e *Executor) authenticated(ctx context.Context) (context.Context, string, error) {
 	if e.auth == nil {
-		return ctx, "", nil
+		return agentturn.ContextWithTrigger(ctx, agentturn.Trigger{Kind: agentturn.TriggerA2A}), "", nil
 	}
 	principal, ok := PrincipalFrom(ctx)
 	if guarded, _ := ctx.Value(guardedKey{}).(bool); !ok || !guarded {
 		return nil, "", unauthenticated()
 	}
-	return agentturn.ContextWithTrigger(ctx, agentturn.Trigger{Kind: "a2a", Ref: principal}), principal, nil
+	return agentturn.ContextWithTrigger(ctx, agentturn.Trigger{Kind: agentturn.TriggerA2A, Ref: principal}), principal, nil
 }
 
 // takeOwnership makes the task and its conversation the principal's,

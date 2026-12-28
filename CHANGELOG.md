@@ -5,6 +5,150 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (`session`): an event's item names in `from_link` the link of the agent
+  whose words it gives, by the URL and task of a2a-mcp's record, and so does the
+  output of a call that read or cancelled the work another call began. It does
+  whether or not the record has origins, so an agent elsewhere, which gives
+  none, is traced to its link too. A record that says no more than that is no
+  longer kept as a custom entry. The trigger of such an event names the URL and
+  the task as its member `callee`.
+- Added (`session`): a compaction records the request that wrote its summary
+  (agentsession RFC 0001, format 0.28), so a reader rebuilds it from the path and
+  `Session.Verify` checks it: its settings, the summary prompt, and as `omit` the
+  items left out and the outputs and images sent as a placeholder. What the
+  summariser's adapter sent in place of items is written as `presentation`
+  entries before it. A request the path does not rebuild has no hash, and the log
+  names the first item that differs: a hook added an item or rewrote one, a
+  placeholder replaced part of a pinned item, or a quarantine had the transform
+  fold again what an earlier compaction stands for. Nor has a server's
+  compaction of an event no presentation in force says the form of, since its
+  answer does not say what was sent.
+- Added (`compact`): `Fold` says all that its summary's model was asked:
+  `Added`, how many items at the end of `Request`'s input the transform added
+  (the summary prompt), and `Presented`, what the adapter says it sent in place
+  of items. `New` reports its `Request` too, which was nil, and
+  `WithCompactRequest` edits what it sends, as `WithRequest` does for `NewLocal`.
+- Changed (`compact`): a fold's request holds the event items themselves and
+  offers their frames, as the loop's requests do, where the frames stood in
+  their place before. The model reads the same, but `session.FoldCall`'s
+  `RequestHash` is now of the event items. So in a recording made before, a fold
+  whose range holds an event has a hash no replay of it matches: agenteval's
+  strict replay reports such a fold as diverged. Every other fold's hash is what
+  it was.
+- Changed (breaking, experimental): `EventOffers` is in the place of
+  `FrameEvents`: it returns the offers of the frames, by position, and leaves
+  the items as they are. It takes the host's frame itself, so `FrameOption` and
+  `FrameWith` are gone.
+- Changed (breaking, `session`): a record of the agent a call reached becomes a
+  link only for the tools the host names, with the new option
+  `WithCalleeTools`; the default is none, and the record is then a custom
+  entry. A host that uses `tools/a2a` passes the name of each such tool to
+  `Start`, `Resume` and `New`, or its sessions say no longer where delegated
+  work went. Before, a record of the namespace `agentturn:a2a_callee` became a
+  link whoever sent it, and an MCP server sends records of any namespace: any
+  configured server could write a link of its choosing into the session.
+- Added (`session`): a2a-mcp's record of the agent a call reached
+  (`a2a-mcp:reached`) becomes the call's link too, and one with `cancel`
+  `sent` the notice naming that link, for the tools `WithCalleeTools` names.
+  A cancel that is a call of its own, as `agent_cancel` is, names the latest
+  link to the task of any call.
+- Added (`session`): the entry that carries an agent's words names in `parents`
+  where the agent wrote them: the output, the late output or the event, from the
+  origins a2a-mcp's record gives. Only the recorder decides: the session must be
+  one a spawn link on the path names, hold the entry, and hold an input this
+  session sent, as `front/a2a`'s `WithOrigins` writes on its trigger, by the very
+  call or by one linked to the same URL and task. So an agent elsewhere that
+  learned the IDs cannot have its words read as those of an agent the host made.
+  An event of a watched source, which names no call, is of the call linked to the
+  URL and task its record names.
+  An origin it cannot
+  verify is kept in a custom entry of the call, `a2a-mcp:reached` with `origins`
+  and no `relation`. A reader of the cost of such a child needs agentsession
+  v0.0.49, whose `DelegatedWork` counts it over every entry `parents` names and
+  its resume leaf; an earlier one counts it to the first entry named.
+- Added (`front/a2a`): `WithOrigins`: over the connections the host says so of,
+  the two sides tell each other where their words were written, as `MetaOrigin`
+  (`agentturn.origin`) on a message or an artifact. The agent's artifacts, what
+  it `Tell`s and its status carry the session and entry, found through the
+  `Entries` that `ContextWithEntries` puts on `RecorderFor`'s context, which
+  `session.Recorder` is. A caller's session and call are kept on the trigger of
+  its message, with the A2A task, as `session`, `call` and `task`. Without the
+  option none is sent and a caller's is dropped. It says nothing of who may
+  decide an approval, which stays `WithChosenBy`.
+- Changed (`front/a2a`), behaviour: of several messages the model writes before a
+  tool runs each is the message of a working status of its own, with its own
+  origin, as each answer is an artifact of its own. They were joined in one. A
+  caller that reads the task rather than its stream sees the last as the status
+  and the others in the history.
+- Added (`session`): `Recorder.Judged` writes that another session judged this
+  one, or an entry of it, as the `judged_by` link, where `Annotate` writes its
+  entries.
+- Fixed (`front/a2a`): a message is under a trigger of kind `a2a` with no
+  authenticator too. It took the trigger of the context the handler was called
+  with, so a program that serves an agent in its own process and calls it
+  directly, under a context saying that a person typed something, had the
+  agent's session say that a person wrote what another agent did, to a steer as
+  well. `HandlerRoundTripper` and a socket carry no context and were not
+  affected. A host whose caller is the person's own client says so on the
+  context its `RecorderFor` returns.
+- Added: the record an emitter puts beside an event (agenttool's
+  `EventOccurrence.Record`) reaches the recorder, as the member `record` of the
+  event's trigger, which `session` takes off and writes as a record of the
+  emitting call. No frame shows it.
+- Fixed (`front/a2a`): a cancel that comes as a run ends is not lost. A task that
+  had just asked its caller for something could answer a `tasks/cancel` with "task
+  cannot be canceled" or "queue is closed" and go on waiting, since a2a-go hands a
+  cancel to a run it has not let go of and answers with that run's end; the
+  handler `Executor.RequestHandler` builds asks again, a few times at most, and
+  the task ends canceled; an error says that it did not. A host that builds its handler with `a2asrv.NewHandler` does not have
+  this and should use `RequestHandler`.
+- Fixed (`front/a2a`): a cancel that came once a run had stopped for its caller's
+  answer, and before the run was let go of, answered canceled and left the calls
+  unanswered in the conversation, whose next message was then asked for them
+  again. `Executor.Cancel` waits for the run to let go and settles them.
+- Fixed (`front/a2a`): the agent of a task that was canceled, or ended, runs no
+  more. Background work of its that ended in that moment had its late result
+  start a run nobody followed or stopped, which asked the model and could call
+  tools after the cancel was answered.
+- Changed (`front/a2a`, `session`), behaviour: a fold of a served agent keeps its
+  caller's messages word for word, by the code, the bound and the total that keep
+  a person's: whom an agent works for is its caller, as the person is the main
+  agent's. After a dozen folds the brief was in no request. `PersonMessages` names
+  them, those that came under a trigger of the new kind `TriggerA2A`, which
+  `front/a2a` puts on what it makes of a caller's message, a steer's too; not a
+  late result, an event, a note, or what a host or a hook adds. The set goes on
+  to the conversation's next task and through a hand-off, but for a message the
+  host said too in the same words, which is nobody's. After a restart
+  `TranscriptMarks` and `AgentOptions` name them, and `Recorder.Attach` does to an
+  agent seeded from a store beside the record. What the record says of such a
+  message is as it was: no person's words.
+- Added: `Agent.PersonMessages`, what the agent knows of them.
+- Added (`front/a2a`): `WithEndedTasks` names the tasks of another owner, a
+  server's, that end with the A2A task whose agent has them. They are left
+  running without it, as they were, though the package documentation said that
+  each was cancelled: a host whose agent sends work to agents of its own names
+  that tool, or a cancel stops the first agent alone and the others work on.
+- Added (experimental): `Agent.CloseTasksFunc`, `CloseTasks` that cancels the
+  tasks of another owner the host says end. One whose
+  owner refuses the cancel is returned with those left running, and a record of
+  the new phase `BackgroundCancelRefused` says so once: the task is open still to
+  whoever reads the background records.
+- Fixed (`front/a2a`): a message on a task whose cancel was settling its calls was
+  refused as on a busy conversation, which failed the task and the cancel with
+  it. It waits, and finds the task canceled.
+- Fixed (`front/a2a`): the release of a call held beside one the caller is asked
+  about names who allowed it, as the decision that held it says; it always said
+  `policy`, which it still does where that decision names nobody.
+- Fixed: the record in the `Details` of a background task's end goes to
+  `Config.ToolRecorder`, beside the call that started the task, before its late
+  output is delivered. It was dropped, where the same result of a call that
+  waited had its record kept.
+- Dependencies: every module requires agenttool v0.0.51, up from v0.0.43, and
+  `session` agentsession v0.0.49, up from v0.0.48: it writes format 0.28, which
+  an earlier agentsession refuses to read.
+
 ## v0.0.65 - 2026-12-27
 
 - Added (`front/a2a`): `HandlerRoundTripper`, moved from `tools/a2a`: a

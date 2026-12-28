@@ -156,6 +156,14 @@ func (t Trigger) IsZero() bool {
 // layers (#303).
 const TriggerHuman = "human"
 
+// TriggerA2A is the kind of a [Trigger] saying the agent's caller sent the
+// input over A2A, as front/a2a puts it on what it makes of the caller's
+// messages. It is what the record says of them: another agent's words, or
+// a program's, and never a person's. A fold keeps them as it does a
+// person's ([PersonMessages]), since the caller is whom the agent works
+// for. A host puts it on nothing it composes.
+const TriggerA2A = "a2a"
+
 // TriggerCallee is the kind of a [Trigger] naming the call whose
 // callee's late result an input carries: a detached call's, whose
 // output said the callee was working, its answer delivered turns

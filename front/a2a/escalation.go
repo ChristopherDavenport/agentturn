@@ -1,6 +1,7 @@
 package a2a
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -252,13 +253,14 @@ func (c Escalated) args() string {
 }
 
 // release is the policy's answer to a held call: it runs, as the policy
-// allowed it, with its rewrite.
+// allowed it, with its rewrite, and by whom the holding decision says, the
+// policy when it names nobody.
 func (c Escalated) release() agentturn.Answer {
 	ans := agentturn.Approve(c.Call.CallID)
 	if c.Decision.Args != nil {
 		ans = agentturn.ApproveWith(c.Call.CallID, c.Decision.Args)
 	}
-	return ans.WithBy("policy").WithReason("released: " + c.Decision.Reason)
+	return ans.WithBy(cmp.Or(c.Decision.By, agenttool.ByPolicy)).WithReason("released: " + c.Decision.Reason)
 }
 
 // escalation is what an input-required status message says about the

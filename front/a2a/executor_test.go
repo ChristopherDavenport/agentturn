@@ -105,7 +105,7 @@ func TestCancelMidRun(t *testing.T) {
 		return "", ctx.Err()
 	})
 	exec := New(agentturn.Config{Model: &echo.Adapter{}, Tools: []agenttool.Tool{blocking}})
-	h := a2asrv.NewHandler(exec)
+	h := exec.RequestHandler()
 
 	events := make(chan a2a.Event, 64)
 	go func() {

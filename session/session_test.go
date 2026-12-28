@@ -1765,7 +1765,7 @@ func TestFailedFoldWithAnUnhashableRequest(t *testing.T) {
 	if _, err := RequestHash(*req); err == nil {
 		t.Fatal("the request hashes; the test needs one that does not")
 	}
-	if err := rec.Fold(context.Background(), compact.Fold{Err: errors.New("summary model down"), TokensBefore: 5, Attempts: 1, Request: req, ResponseID: "resp_1"}); err != nil {
+	if err := rec.Fold(context.Background(), compact.Fold{Err: errors.New("summary model down"), TokensBefore: 5, Attempts: 1, Request: req, Added: 1, ResponseID: "resp_1"}); err != nil {
 		t.Fatalf("fold: %v", err)
 	}
 	entries := s.Entries()

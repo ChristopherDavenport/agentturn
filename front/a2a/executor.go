@@ -3,6 +3,7 @@ package a2a
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,8 +30,11 @@ type Executor struct {
 	callerTools []*openresponses.FunctionTool
 	recorderFor RecorderFor
 	chosenBy    func(ctx context.Context, principal string) bool
+	origins     func(ctx context.Context, principal string) bool
 	handoff     func(context.Context, *agentturn.RunEnd, []*agentturn.ToolEnd) (agentturn.Config, bool)
 	maxHandoffs int
+	// ended is [WithEndedTasks]'s.
+	ended       func(agentturn.KeptTask) bool
 	trim        func(ctx context.Context, from, to agentturn.Config, t agentturn.Transcript) agentturn.Transcript
 	start       func(context.Context, agentturn.Transcript) (agentturn.Config, bool)
 	route       Route
@@ -60,6 +64,10 @@ type Executor struct {
 	// quarantined, one copy of each item, which the next task's agent
 	// builds under (#281).
 	quarantines map[string]*agentturn.QuarantineSet
+	// heard holds, by context ID, what the conversation's callers said: how
+	// often each message, by its hash ([wordsOf]). Nothing drops it, so it
+	// grows with the conversations served, by a hash a message.
+	heard map[string]map[[sha256.Size]byte]int
 	// holdWatches is [WithHoldForWatches].
 	holdWatches bool
 	// parks holds, by task, the agents of tasks that stopped for their
@@ -165,6 +173,7 @@ func WithCallerTools(tools ...*openresponses.FunctionTool) Option {
 //			return nil, nil, err
 //		}
 //		ctx = a2a.ContextWithRedeliverer(session.ContextWithSessionID(ctx, rec.SessionID()), rec)
+//		ctx = a2a.ContextWithEntries(ctx, rec) // under WithOrigins
 //		return ctx, rec.Attach(a), nil
 //	})
 //
@@ -342,6 +351,23 @@ func WithTransfers(route Route) Option {
 	}
 }
 
+// WithEndedTasks says which tasks of another owner end with the A2A task whose
+// agent has them: ends reports true for one that is to be cancelled when that
+// task ends or is canceled, or its parked agent is let go of. A task the agent's
+// own tools run is cancelled in any case; one of a server the agent calls is
+// left running without the option, as a command it started may be meant to be.
+//
+// A host whose agent has agents of its own names the tool that sends to them.
+// Without that a cancel stops the first agent alone, and those it gave work to
+// go on asking their models and calling tools for nobody. A cancel that their
+// server refuses leaves them running too. The caller of a canceled task does not
+// learn that, which A2A has no form for and which is not known yet when the
+// task's status says canceled; the agent's record does
+// (agentturn.BackgroundCancelRefused).
+func WithEndedTasks(ends func(agentturn.KeptTask) bool) Option {
+	return func(e *Executor) { e.ended = ends }
+}
+
 // New builds an executor for cfg.
 func New(cfg agentturn.Config, opts ...Option) *Executor {
 	e := &Executor{cfg: cfg, cancels: map[a2a.TaskID]context.CancelFunc{}, busy: map[string]*lease{}}
@@ -404,6 +430,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	if err := e.takeOwnership(ctx, principal, reqCtx.TaskID, reqCtx.ContextID); err != nil {
 		return err
 	}
+	ctx = e.fromCaller(ctx, principal, reqCtx.Message, reqCtx.TaskID)
 	approvals, rest, err := approvalsOf(reqCtx.Message)
 	if err != nil {
 		return fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
@@ -464,7 +491,8 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	for ending := (*parkEnding)(nil); errors.As(err, &ending); cl, pk, err = e.claim(reqCtx.ContextID, reqCtx.TaskID, cancel) {
 		// The bound is ending the conversation's park: the answer waits
 		// for the record to be let go of, and goes the way an answer
-		// does after a restart.
+		// does after a restart. Or a cancel of the task is settling its
+		// calls, and the claim then finds the task canceled.
 		select {
 		case <-ending.done:
 		case <-ctx.Done():
@@ -574,7 +602,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 			}
 		}
 		leave()
-		return e.inputRequired(ctx, reqCtx, q, pending, err.Error(), escalated)
+		return e.inputRequired(ctx, reqCtx, q, pending, err.Error(), escalated, nil)
 	}
 	if err := e.checkDeclared(runCtx, declared, start); err != nil {
 		return fmt.Errorf("%w: %w", a2a.ErrInvalidParams, err)
@@ -616,7 +644,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	closing := false
 	defer func() {
 		if closing {
-			closeTasks(runCtx, agent)
+			e.closeTasks(runCtx, agent)
 		}
 		if detach != nil && !handedOff {
 			detach()
@@ -676,7 +704,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 		// The task's first run is the message's: an event of a source
 		// RecorderFor has the agent watch starts none before it, which
 		// would not be relayed, and would refuse the message's own.
-		opts := []agentturn.Option{agentturn.WithTranscript(seen), agentturn.WithReasoningModels(models), agentturn.WithQuarantineSet(quarantined), agentturn.WithHostFirstRun()}
+		opts := []agentturn.Option{agentturn.WithTranscript(seen), agentturn.WithReasoningModels(models), agentturn.WithQuarantineSet(quarantined), agentturn.WithPersonMessages(e.heardIn(reqCtx.ContextID, seen)), agentturn.WithHostFirstRun()}
 		if len(approvals) > 0 {
 			// The calls the last run deferred, the caller's and the escalated
 			// ones alike, were never handed to a tool; an escalated one
@@ -730,7 +758,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	tl, _ := runCtx.Value(tellerKey{}).(*teller)
 	tl.use(ctx, q, reqCtx)
 	defer tl.use(ctx, nil, nil)
-	out := e.relay(ctx, runCtx, cancel, reqCtx, q, agent, run, offered, rt)
+	out := e.relay(ctx, runCtx, cancel, reqCtx, q, agent, run, offered, rt, e.originsFor(ctx, runCtx, principal))
 	tl.use(ctx, nil, nil)
 	if e.holdWatches {
 		// Read before closeTasks ends the watches still open.
@@ -743,9 +771,10 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	closing = true
 	if !keep {
 		closing = false
-		closeTasks(runCtx, agent)
+		e.closeTasks(runCtx, agent)
 	}
 	e.keepQuarantine(reqCtx.ContextID, quarantined)
+	e.keepHeard(reqCtx.ContextID, agent.PersonMessages())
 	if err := e.persist(ctx, reqCtx.ContextID, transcript, out); err != nil {
 		return err
 	}
@@ -800,7 +829,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 			kept, handedOff, closing = pk, true, false
 		} else {
 			closing = false
-			closeTasks(runCtx, agent)
+			e.closeTasks(runCtx, agent)
 		}
 	}
 	if detach != nil && !handedOff {
@@ -870,6 +899,64 @@ func (e *Executor) keepQuarantine(contextID string, task *agentturn.QuarantineSe
 		e.quarantines[contextID] = held
 	}
 	held.Merge(task)
+}
+
+// heardIn returns the messages of t, the transcript a task loaded, that the
+// conversation's earlier agents knew as the caller's own
+// (agentturn.PersonMessages), so the next one's folds keep them as theirs did.
+// They are known by what they say: a store may decode the transcript afresh. One
+// that t holds more often than the caller said it, as when a host's note has the
+// same words, is nobody's: which copy is whose cannot be told.
+func (e *Executor) heardIn(contextID string, t agentturn.Transcript) agentturn.PersonMessages {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := agentturn.PersonMessages{}
+	if len(e.heard[contextID]) == 0 {
+		return out
+	}
+	saying := map[[sha256.Size]byte][]*openresponses.Message{}
+	for _, item := range t {
+		if m, ok := item.(*openresponses.Message); ok && m.Role == openresponses.RoleUser {
+			words := wordsOf(m)
+			saying[words] = append(saying[words], m)
+		}
+	}
+	for words, times := range e.heard[contextID] {
+		if len(saying[words]) <= times {
+			for _, m := range saying[words] {
+				out[m] = true
+			}
+		}
+	}
+	return out
+}
+
+// keepHeard adds m, what a task's agent knows of its caller's messages, those of
+// the tasks before it among them, to the conversation's.
+func (e *Executor) keepHeard(contextID string, m agentturn.PersonMessages) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.heard == nil {
+		e.heard = map[string]map[[sha256.Size]byte]int{}
+	}
+	if e.heard[contextID] == nil && len(m) > 0 {
+		e.heard[contextID] = map[[sha256.Size]byte]int{}
+	}
+	said := map[[sha256.Size]byte]int{}
+	for msg := range m {
+		said[wordsOf(msg)]++
+	}
+	for words, times := range said {
+		e.heard[contextID][words] = max(times, e.heard[contextID][words])
+	}
+}
+
+// wordsOf is the hash of what m says, whatever ID or status a store gave it.
+func wordsOf(m *openresponses.Message) [sha256.Size]byte {
+	said := *m
+	said.ID, said.Status = "", ""
+	data, _ := json.Marshal(&said)
+	return sha256.Sum256(data)
 }
 
 // errCanceled is what claim returns for a task a cancel ended with no
@@ -959,7 +1046,7 @@ func (e *Executor) claim(contextID string, task a2a.TaskID, cancel context.Cance
 		e.cancels = map[a2a.TaskID]context.CancelFunc{}
 	}
 	if held := e.busy[contextID]; held != nil {
-		if held.ending {
+		if held.ending || task != "" && held.canceling == task {
 			return nil, nil, &parkEnding{held.done}
 		}
 		return nil, nil, e.busyError(contextID, held.task)
@@ -1023,13 +1110,26 @@ type outcome struct {
 	// heldEnd is end as it stood at the last held status, whose caller
 	// that run's answer was given to.
 	heldEnd *agentturn.RunEnd
+	// origin is that of the last item the model wrote, and outputs those of
+	// the calls' outputs, by call ID; both nil where origins do not cross.
+	origin  map[string]any
+	outputs map[string]map[string]any
+}
+
+// unsaid is a message of the model's not on the task yet.
+type unsaid struct {
+	text   string
+	item   openresponses.Item
+	origin map[string]any
+	// ctx is that of the event the item ended with, naming its run.
+	ctx context.Context
 }
 
 // relay prompts the agent and writes its assistant text to the task from a
 // subscriber, after whatever RecorderFor subscribed. An artifact is what a
 // run answers with, so a message is held until the run shows what it was:
 // text a tool of the model's is then run after is progress, the message of a
-// working status, and any other is an artifact of its own, whole, written
+// working status of its own, and any other is an artifact of its own, whole, written
 // by the next turn or the run's end. A withheld or replaced message is taken
 // as an OutputGuard left it, and an aborted run writes nothing more, since
 // its canceler may have settled the task. It
@@ -1040,25 +1140,36 @@ type outcome struct {
 // agent's tasks are in motion and follows the runs their late results
 // start (hold). A failed write aborts the run through cancel and is reported
 // on the outcome; the run's own end and error are reported alongside.
-func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc, reqCtx *a2asrv.RequestContext, q eventqueue.Queue, agent *agentturn.Agent, run func(context.Context) (*agentturn.RunEnd, error), offered *offeredTools, rt *running) outcome {
+func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc, reqCtx *a2asrv.RequestContext, q eventqueue.Queue, agent *agentturn.Agent, run func(context.Context) (*agentturn.RunEnd, error), offered *offeredTools, rt *running, from *origins) outcome {
 	var out outcome
 	// unwritten are the messages of the run not on the task yet.
-	var unwritten []string
+	var unwritten []unsaid
+	tl, _ := runCtx.Value(tellerKey{}).(*teller)
+	// mu guards unwritten and what the subscriber keeps on out: a late result
+	// or an event may start a run while relay reads how the last one ended.
+	var mu sync.Mutex
 	fail := func(err error) {
 		if out.writeErr == nil {
 			out.writeErr = err
 		}
 		cancel()
 	}
-	// answered writes what is unwritten as the run's answers, one artifact
-	// a message.
-	answered := func() {
-		for _, text := range unwritten {
-			if err := writeArtifact(ctx, q, reqCtx, text); err != nil {
+	// each writes what is unwritten, a message at a time with its origin.
+	each := func(write func(text string, origin map[string]any) error) {
+		for _, m := range unwritten {
+			if m.origin == nil {
+				// Recorded since, once its stream had named the response.
+				m.origin = from.of(m.ctx, m.item)
+			}
+			if err := write(m.text, m.origin); err != nil {
 				fail(err)
 			}
 		}
 		unwritten = nil
+	}
+	// answered writes what is unwritten as the run's answers.
+	answered := func() {
+		each(func(text string, origin map[string]any) error { return writeArtifact(ctx, q, reqCtx, text, origin) })
 	}
 	ends := &runEnds{wake: make(chan struct{}, 1)}
 	if rt != nil {
@@ -1066,7 +1177,21 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		rt.wake = ends.wake
 		rt.mu.Unlock()
 	}
-	unsubscribe := agent.Subscribe(func(_ context.Context, ev agentturn.Event) error {
+	// over is set once the outcome is given: a run a late result or an event
+	// starts after that is none of the task's, and is ended with the agent.
+	over := false
+	done := func() outcome {
+		mu.Lock()
+		defer mu.Unlock()
+		over = true
+		return out
+	}
+	unsubscribe := agent.Subscribe(func(ectx context.Context, ev agentturn.Event) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if over {
+			return nil
+		}
 		switch ev := ev.(type) {
 		case *agentturn.RunEnd:
 			// The canceler of an aborted run may have settled the task.
@@ -1085,21 +1210,35 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 			if ev.Parent != "" || len(unwritten) == 0 {
 				return nil
 			}
-			msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: strings.Join(unwritten, "\n\n")})
-			unwritten, out.lastText = nil, ""
-			if err := q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, msg)); err != nil {
-				fail(err)
-			}
+			out.lastText = ""
+			each(func(text string, origin map[string]any) error {
+				msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: text})
+				setOrigin(msg, origin)
+				return q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, msg))
+			})
 		case *agentturn.ToolEnd:
 			if ev.Parent == "" {
 				out.results = append(out.results, ev)
 			}
 		case *agentturn.ItemEnd:
+			ectx := agentturn.ContextWithRunID(ectx, ev.RunID)
+			switch item := ev.Item.(type) {
+			case *openresponses.FunctionCall:
+				out.origin = from.of(ectx, item)
+				tl.wrote(item.CallID, out.origin)
+			case *openresponses.FunctionCallOutput:
+				if o := from.of(ectx, item); o != nil {
+					if out.outputs == nil {
+						out.outputs = map[string]map[string]any{}
+					}
+					out.outputs[item.CallID] = o
+				}
+			}
 			// A hidden or copied message a hook added is not said to the caller.
 			if m, ok := ev.Item.(*openresponses.Message); ok && m.Role == openresponses.RoleAssistant && !ev.Hidden && !ev.Copied {
-				out.lastText = m.Text()
+				out.lastText, out.origin = m.Text(), from.of(ectx, m)
 				if text := messageText(m); text != "" {
-					unwritten = append(unwritten, text)
+					unwritten = append(unwritten, unsaid{text: text, item: m, origin: out.origin, ctx: ectx})
 				}
 			}
 		}
@@ -1117,6 +1256,8 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		}
 		msg.SetMeta(MetaHeld, meta)
 		if err := q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, msg)); err != nil {
+			mu.Lock()
+			defer mu.Unlock()
 			fail(err)
 		}
 	}
@@ -1134,19 +1275,22 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 		ends.drop(end)
 		out.end = end
 		out.items = append(out.items, end.Items...)
-		if out.writeErr != nil {
+		mu.Lock()
+		failed, results := out.writeErr != nil, out.results
+		mu.Unlock()
+		if failed {
 			e.outstanding(rt, nil)
-			return out
+			return done()
 		}
 		var next agentturn.Config
 		ok := false
 		if e.handoff != nil && terminated(end) {
-			next, ok = e.handoff(runCtx, end, out.results)
+			next, ok = e.handoff(runCtx, end, results)
 		}
 		if !ok {
 			var more bool
 			if end, err, more = e.settleTask(runCtx, agent, rt, ends, end, &out, held); !more {
-				return out
+				return done()
 			}
 			continue
 		}
@@ -1164,7 +1308,7 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 				}
 			}
 			e.outstanding(rt, nil)
-			return out
+			return done()
 		}
 		handoffs++
 		prev := agent.Config()
@@ -1187,7 +1331,7 @@ func (e *Executor) relay(ctx, runCtx context.Context, cancel context.CancelFunc,
 				// receiver's input, so the run appends it, the store
 				// and a recorder keep it, and a later task's trim of
 				// the history adds none (#276).
-				end, err = agent.Prompt(handed, responses.HandoffNote(responses.TransferName(out.results), prev, next))
+				end, err = agent.Prompt(handed, responses.HandoffNote(responses.TransferName(results), prev, next))
 			}
 		} else {
 			end = nil
@@ -1347,8 +1491,10 @@ func (e *Executor) hold(runCtx context.Context, agent *agentturn.Agent, rt *runn
 		stop()
 		if runCtx.Err() != nil {
 			// A late result's run is on the run's values without its
-			// cancellation, so only an abort stops it.
+			// cancellation, so only an abort stops it. The tasks go too, so
+			// none that ends now starts another.
 			agent.AbortCause(context.Cause(runCtx))
+			e.closeTasks(runCtx, agent)
 			_ = agent.WaitForIdle(context.WithoutCancel(runCtx))
 			return ends.take(), true
 		}
@@ -1419,17 +1565,22 @@ func watchEndedText(agent *agentturn.Agent) string {
 	return "The agent no longer watches " + strings.Join(ended, "; ") + "."
 }
 
-// closeTasksWait is how long a task's end waits for its agent's tasks to
-// let go.
+// closeTasksWait is how long a task's end waits for its agent's tasks, and a
+// run of it, to let go.
 const closeTasksWait = 5 * time.Second
 
 // closeTasks ends what the task's agent still has in motion when the
 // task ends, before the record lets go of the session: the agent goes
-// with the task, and no run of it would take a late result.
-func closeTasks(ctx context.Context, agent *agentturn.Agent) {
+// with the task, and no run of it would take a late result. A task of another
+// owner is left running but for one [WithEndedTasks] names. One that came
+// before the tasks were closed may have started a run nobody follows, which
+// only an abort stops: the agent would work on for a caller that stopped it.
+func (e *Executor) closeTasks(ctx context.Context, agent *agentturn.Agent) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTasksWait)
 	defer cancel()
-	_, _ = agent.CloseTasks(ctx)
+	_, _ = agent.CloseTasksFunc(ctx, e.ended)
+	agent.Abort()
+	_ = agent.WaitForIdle(ctx)
 }
 
 // messageText returns the text and refusal parts of m in order, what
@@ -1452,11 +1603,11 @@ func terminated(end *agentturn.RunEnd) bool {
 	return end.Reason == agentturn.ReasonStopped && (end.Cause == agentturn.StopTerminate || end.Cause == agentturn.StopPartialTerminate)
 }
 
-// terminatingText returns the text of the last output in items of a
+// terminatingText returns the last output, with a text, in items of a
 // call whose result set Terminate. A sibling that did not, and a call
 // blocked or failed, whose output is the reason or the error, is not
 // the tools' answer.
-func terminatingText(items openresponses.Items, results []*agentturn.ToolEnd) (string, bool) {
+func terminatingText(items openresponses.Items, results []*agentturn.ToolEnd) (*openresponses.FunctionCallOutput, bool) {
 	answered := map[string]bool{}
 	for _, res := range results {
 		if res.Result.Terminate && !res.Blocked && res.Err == nil {
@@ -1465,10 +1616,10 @@ func terminatingText(items openresponses.Items, results []*agentturn.ToolEnd) (s
 	}
 	for i := len(items) - 1; i >= 0; i-- {
 		if out, ok := items[i].(*openresponses.FunctionCallOutput); ok && answered[out.CallID] && out.Output.Text != "" {
-			return out.Output.Text, true
+			return out, true
 		}
 	}
-	return "", false
+	return nil, false
 }
 
 // persist stores the conversation after a run: everything the run
@@ -1495,7 +1646,7 @@ func (e *Executor) persist(ctx context.Context, contextID string, transcript age
 func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, q eventqueue.Queue, out outcome, escalated []Escalated) error {
 	switch out.end.Reason {
 	case agentturn.ReasonInputRequired:
-		return e.inputRequired(ctx, reqCtx, q, agentturn.PendingCalls(out.end.Pending), "", escalated)
+		return e.inputRequired(ctx, reqCtx, q, agentturn.PendingCalls(out.end.Pending), "", escalated, out.origin)
 	case agentturn.ReasonDone, agentturn.ReasonStopped:
 		if out.bounded != nil {
 			return e.finish(ctx, reqCtx, q, a2a.TaskStateFailed, errorMessage(reqCtx, out.bounded))
@@ -1515,17 +1666,17 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 			// phrase around.
 			return e.finish(ctx, reqCtx, q, a2a.TaskStateRejected, a2a.NewMessageForTask(a2a.MessageRoleAgent, reqCtx, a2a.TextPart{Text: RefusedText}))
 		}
-		text := out.lastText
+		text, origin := out.lastText, out.origin
 		_, answered := out.end.Answer()
 		if terminated(out.end) && !answered {
 			// A terminating result nobody handed off from answered on
 			// the model's behalf; text before its call was a preamble.
 			if t, ok := terminatingText(out.end.Items, out.results); ok {
-				text = t
+				text, origin = t.Output.Text, out.outputs[t.CallID]
 				if out.watchEnded != "" {
 					// The status's text is taken below, and this answer
 					// is in no artifact yet.
-					if err := writeArtifact(ctx, q, reqCtx, t); err != nil {
+					if err := writeArtifact(ctx, q, reqCtx, text, origin); err != nil {
 						return err
 					}
 				}
@@ -1533,7 +1684,7 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 		}
 		if out.watchEnded != "" {
 			// A note beside the answer, which is in the artifacts.
-			text = out.watchEnded
+			text, origin = out.watchEnded, nil
 		}
 		// Always a message, with no part when there is no text, or a caller
 		// that follows the stream keeps a progress status's for the answer.
@@ -1541,6 +1692,7 @@ func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, 
 		if text != "" {
 			msg.Parts = a2a.ContentParts{a2a.TextPart{Text: text}}
 		}
+		setOrigin(msg, origin)
 		// A run the watching outlasted gave its answer at a held status,
 		// and the stop that came with it is not said after.
 		given := answered && out.watchEnded != "" && out.heldEnd == out.end
@@ -2070,7 +2222,7 @@ func stripUnanswered(items openresponses.Items) openresponses.Items {
 
 // inputRequired ends the execution with the pending calls on the status
 // message, preceded by note as a text part when it is not empty.
-func (e *Executor) inputRequired(ctx context.Context, reqCtx *a2asrv.RequestContext, q eventqueue.Queue, pending []*openresponses.FunctionCall, note string, escalated []Escalated) error {
+func (e *Executor) inputRequired(ctx context.Context, reqCtx *a2asrv.RequestContext, q eventqueue.Queue, pending []*openresponses.FunctionCall, note string, escalated []Escalated, origin map[string]any) error {
 	parts := make([]a2a.Part, 0, len(pending)+1)
 	if note != "" {
 		parts = append(parts, a2a.TextPart{Text: note})
@@ -2104,6 +2256,7 @@ func (e *Executor) inputRequired(ctx context.Context, reqCtx *a2asrv.RequestCont
 	if len(meta) > 0 {
 		msg.SetMeta(MetaEscalatedCalls, meta)
 	}
+	setOrigin(msg, origin)
 	return e.finish(ctx, reqCtx, q, a2a.TaskStateInputRequired, msg)
 }
 

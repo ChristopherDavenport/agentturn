@@ -565,9 +565,14 @@ func (m callsBoth) CreateStream(_ context.Context, req openresponses.Request, si
 // the policy, whether that answer approved or refused: a refusal
 // refuses the asked call alone, as a plain refusal does in the primary's
 // loop (agentpolicy's Engine.Release), where only an answer that ends the
-// turn refuses the calls held beside it.
+// turn refuses the calls held beside it. The release names whoever the held
+// call's own decision says allowed it, and the policy where that says nobody.
 func TestAHeldCallIsReleasedNotAsked(t *testing.T) {
-	for _, approve := range []bool{true, false} {
+	for _, tc := range []struct {
+		approve  bool
+		by, want string
+	}{{true, "", "policy"}, {false, "", "policy"}, {true, "human", "human"}, {false, "agent", "agent"}} {
+		approve := tc.approve
 		// The batch runs its calls in parallel.
 		var mu sync.Mutex
 		ran := map[string]int{}
@@ -584,7 +589,7 @@ func TestAHeldCallIsReleasedNotAsked(t *testing.T) {
 			case "deploy":
 				return &agentturn.ToolDecision{Action: agentturn.Defer, Reason: "deploys are asked"}, nil
 			case "read":
-				return &agentturn.ToolDecision{Action: agentturn.Defer, Held: true, Reason: "allowed by read"}, nil
+				return &agentturn.ToolDecision{Action: agentturn.Defer, Held: true, Reason: "allowed by read", By: tc.by}, nil
 			}
 			return nil, nil
 		}
@@ -620,12 +625,12 @@ func TestAHeldCallIsReleasedNotAsked(t *testing.T) {
 		mu.Unlock()
 		var released *agentturn.ToolDecision
 		for _, d := range decisions {
-			if d != nil && d.By == "policy" {
+			if d != nil && strings.HasPrefix(d.Reason, "released: ") {
 				released = d
 			}
 		}
-		if released == nil || released.Reason != "released: allowed by read" {
-			t.Errorf("approve=%v: the held call's release = %+v", approve, released)
+		if released == nil || released.Reason != "released: allowed by read" || released.By != tc.want {
+			t.Errorf("approve=%v: the held call's release = %+v, want by %q", approve, released, tc.want)
 		}
 	}
 }

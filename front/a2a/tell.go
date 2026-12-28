@@ -29,6 +29,8 @@ type teller struct {
 	q    eventqueue.Queue // nil while nobody listens
 	task a2a.TaskInfoProvider
 	told int
+	// calls are the origins of the agent's calls, by ID.
+	calls map[string]map[string]any
 }
 
 // use points t at the execution that is running, its context and queue, or,
@@ -68,6 +70,7 @@ func Tell(ctx context.Context, text string) error {
 	}
 	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, t.task, a2a.TextPart{Text: text})
 	msg.SetMeta(MetaMessage, true)
+	setOrigin(msg, t.calling(ctx))
 	// Under the execution's context: a tool's may outlive whoever reads, and a blocked write would hold Execute at use.
 	if err := t.q.Write(t.exec, a2a.NewStatusUpdateEvent(t.task, a2a.TaskStateWorking, msg)); err != nil {
 		return fmt.Errorf("a2a: Tell: %w", err)

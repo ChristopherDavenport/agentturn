@@ -882,6 +882,98 @@ func TestTaskClose(t *testing.T) {
 	close(release)
 }
 
+// TestCloseTasksFunc: a task of another owner that the host says ends is
+// cancelled with the agent's own, and so is one a call hands back after the
+// close; one it does not say so of is left running.
+func TestCloseTasksFunc(t *testing.T) {
+	for name, before := range map[string]bool{"handed back before": true, "handed back after": false} {
+		t.Run(name, func(t *testing.T) {
+			ends := func(k KeptTask) bool { return k.Tool == "remote" && k.CallID != "" && k.TaskID != "" }
+			stopped := make(chan struct{})
+			server := &agenttool.LocalTasks{}
+			release := make(chan struct{})
+			defer close(release)
+			other := handedTool("other", server, func(context.Context) (agenttool.Result, error) {
+				<-release
+				return taskText("done"), nil
+			})
+			remote := handedTool("remote", server, func(ctx context.Context) (agenttool.Result, error) {
+				<-ctx.Done()
+				close(stopped)
+				return agenttool.Result{}, ctx.Err()
+			})
+			log := &backgroundLog{}
+			a := New(Config{Model: &taskModel{calls: []string{"remote", "other"}}, Tools: []agenttool.Tool{remote, other}, Tasks: true, ToolRecorder: log.record})
+			if !before {
+				if _, err := a.CloseTasksFunc(context.Background(), ends); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+				t.Fatal(err)
+			}
+			kept, err := a.CloseTasksFunc(context.Background(), ends)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if before && (len(kept) != 1 || kept[0].Tool != "other") {
+				t.Errorf("kept %+v, want the other's", kept)
+			}
+			<-stopped
+			if !log.has(" cancelled: session closed") || len(a.Tasks()) != 0 {
+				t.Errorf("records = %q, tasks %v, want the task's ended with the reason session closed", log.list(), a.Tasks())
+			}
+		})
+	}
+}
+
+// refusesCancel is a task of another owner that takes no cancel, and never ends.
+type refusesCancel struct{ agenttool.Task }
+
+func (refusesCancel) ID() string                   { return "stubborn" }
+func (refusesCancel) Done() <-chan struct{}        { return nil }
+func (refusesCancel) Cancel(context.Context) error { return errors.New("not taken") }
+
+// TestCloseTasksFuncDoesNotWaitOnARefusedCancel: a task whose owner does not
+// take the cancel may never end, and holds up no close.
+func TestCloseTasksFuncDoesNotWaitOnARefusedCancel(t *testing.T) {
+	remote := agenttool.NewFunc("remote", "", nil, func(context.Context, agenttool.Call) (agenttool.Result, error) {
+		r := taskText("under way")
+		r.Task = refusesCancel{}
+		return r, nil
+	})
+	log := &backgroundLog{}
+	a := New(Config{Model: &taskModel{calls: []string{"remote"}}, Tools: []agenttool.Tool{remote}, Tasks: true, ToolRecorder: log.record})
+	if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	all := func(KeptTask) bool { return true }
+	kept, err := a.CloseTasksFunc(ctx, all)
+	if err != nil {
+		t.Errorf("the close waited: %v", err)
+	}
+	if len(kept) != 1 || kept[0].TaskID != "stubborn" || kept[0].Tool != "remote" || kept[0].CallID == "" {
+		t.Errorf("kept %+v, want the task that goes on", kept)
+	}
+	if again, _ := a.CloseTasksFunc(ctx, all); len(again) != 0 {
+		t.Errorf("a second close returned it again: %+v", again)
+	}
+	refused := 0
+	for _, r := range log.list() {
+		if strings.Contains(r, " "+BackgroundCancelRefused+" task stubborn not taken") {
+			refused++
+		}
+	}
+	if refused != 1 {
+		t.Errorf("records = %q, want one that the cancel was refused", log.list())
+	}
+	if log.has(" ended task stubborn") || len(a.Tasks()) != 0 {
+		t.Errorf("records = %q, tasks %v, want its started record open", log.list(), a.Tasks())
+	}
+}
+
 func TestTaskResume(t *testing.T) {
 	release := make(chan struct{})
 	server := &agenttool.LocalTasks{}

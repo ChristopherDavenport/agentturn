@@ -103,12 +103,15 @@ type parked struct {
 
 // lease is one claim of a conversation: done is closed when it is let go
 // of, and ending says its holder is ending the conversation's parked
-// agent, which a message waits out rather than being refused. task is the
-// task whose run holds it, "" for a cancel's claim or one that ends a park.
+// agent, which a message waits out rather than being refused. canceling is
+// the task a cancel holds it for, "" for none, whose own message waits too.
+// task is the task whose run holds it, "" for a cancel's claim or one that
+// ends a park.
 type lease struct {
-	done   chan struct{}
-	ending bool
-	task   a2a.TaskID
+	done      chan struct{}
+	ending    bool
+	canceling a2a.TaskID
+	task      a2a.TaskID
 }
 
 // take claims the conversation, which is free. e.mu is held.
@@ -186,7 +189,7 @@ func (p *parked) expire() {
 func (p *parked) end() {
 	p.once.Do(func() {
 		p.unwatch()
-		closeTasks(p.ctx, p.agent)
+		p.e.closeTasks(p.ctx, p.agent)
 		if p.detach != nil {
 			p.detach()
 		}
@@ -289,11 +292,12 @@ func (e *Executor) closePark(p *parked) {
 	}
 }
 
-// parkEnding is what claim returns, in place of the busy error, for a conversation held while the bound ends its park: the
-// message waits for done and claims again.
+// parkEnding is what claim returns, in place of the busy error, for a
+// conversation held while the bound ends its park, or while a cancel of the
+// message's own task settles it: the message waits for done and claims again.
 type parkEnding struct{ done <-chan struct{} }
 
-func (*parkEnding) Error() string { return "the conversation's parked agent is ending" }
+func (*parkEnding) Error() string { return "the conversation is being let go of" }
 
 // restWait is how long inMotion waits for an agent with no task running
 // to come to rest.

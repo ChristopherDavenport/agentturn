@@ -439,7 +439,8 @@ cfg.Transform = l.Transform
 ```
 
 `WithRequest(fn)` edits the summary request `NewLocal` sends, so it
-can carry the reasoning setting the agent's own requests do;
+can carry the reasoning setting the agent's own requests do, and
+`WithCompactRequest(fn)` the request `New` sends;
 `WithModelOfRequest()` asks the summary of the model, and under the
 reasoning, of the request being folded for, so a model switched
 mid-session writes the next summary (`WithModel` wins over it).

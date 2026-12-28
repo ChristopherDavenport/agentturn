@@ -40,8 +40,8 @@
 // its partial work.
 //
 // An artifact is what a run answers with. The text the model writes before
-// a tool of its own is run is progress: it is the message of a working
-// status, with no metadata, and no artifact. Everything else the model says
+// a tool of its own is run is progress: each message is that of a working
+// status, with no metadata but its origin ([WithOrigins]), and no artifact. Everything else the model says
 // is an artifact, one a message, written whole: by the model's next turn
 // when no tool ran, or when the run ends, so the words before a call put to
 // the caller are kept, and the messages a run that failed had completed. A
@@ -75,7 +75,7 @@
 // executor's own.
 //
 //	exec := a2a.New(cfg)
-//	handler := a2asrv.NewHandler(exec)
+//	handler := exec.RequestHandler()
 //	mux.Handle("/invoke", a2asrv.NewJSONRPCHandler(handler))
 //	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(a2a.AgentCard(ctx, cfg, url, version)))
 //
@@ -165,7 +165,11 @@
 // conversation another principal owns, or a stored conversation whose
 // owner was lost, and it does not serve tasks/list. The executor runs no
 // task for a call that did not pass the interceptor. Each task's run is prompted under the trigger
-// {Kind: "a2a", Ref: principal}, so the record says who asked.
+// {Kind: "a2a", Ref: principal}, so the record says who asked. With no
+// authenticator it is {Kind: "a2a"}: a message over A2A is never a person's
+// by the context its handler is called with, and a host that knows a caller
+// to be the person's own client puts another trigger on the context its
+// [RecorderFor] returns, for the runs a message starts.
 // [Executor.Handler] answers an HTTP request early with 401;
 // [Executor.Secure] declares the scheme on the card, which is served
 // apart, unauthenticated, so a caller can learn it. TLS is the
@@ -241,16 +245,16 @@
 // the task's final status, so a cancel sent as soon as the caller sees
 // input-required finds no run and settles; a cancel that comes before
 // the status reaches the SDK settles too, since the conversation waits
-// on the task by then. The SDK can still answer such a cancel with
-// a2a.ErrTaskNotCancelable: a2a-go v0.3.15 hands a cancel that arrives
-// while it holds the finished execution to that execution, whose result
-// is already input-required (the TODO in its local manager's
-// handleCancelWithConcurrentRun). The conversation is settled then, but
-// the SDK's task store keeps the task input-required: a message on the
-// task within a minute ends canceled, a later one that answers the calls
-// is refused as answering no pending call and one that does not runs as
-// a new turn, and a retried cancel ends the task canceled. The
-// settlement needs nothing the process held, so a cancel after a restart
+// on the task by then. One that comes earlier still, once the run stopped
+// for the caller's answer and before it let go, marks the task canceled,
+// waits for the run and settles what it left. a2a-go v0.3.15 hands a cancel
+// that arrives while it holds the finished execution to that execution, whose
+// result is already input-required (the TODO in its local manager's
+// handleCancelWithConcurrentRun), and answers a2a.ErrTaskNotCancelable for a
+// task that still waits: the handler [Executor.RequestHandler] builds then
+// asks it again, so the task ends canceled. One built with a2asrv.NewHandler
+// does not, and its caller has to send the cancel again; use RequestHandler.
+// The settlement needs nothing the process held, so a cancel after a restart
 // settles the task the old process left, from the task the
 // [ConversationStore] names as waited on ([WaitingStore]) or, under a
 // store that keeps none, from the calls the task's status listed. A
@@ -265,7 +269,8 @@
 // and so listed them again under its own task, leaves them that task's
 // to answer or cancel. A message on the task that was on its way when
 // the cancel came, let through before the task was canceled, does not
-// run: the task stays canceled.
+// run: the task stays canceled. One that comes while the cancel settles the
+// calls waits for it, and ends the same way.
 //
 // # One task per conversation
 //
@@ -333,10 +338,12 @@
 // the park ends, so do its watches.
 //
 // When the task ends completed, canceled, failed or rejected, the
-// agent's tasks are closed (agentturn's Agent.CloseTasks): one still
-// running is cancelled with the reason "session closed", which its
-// record says, and no late result is delivered for it, since the agent
-// goes with the task. An abort leaves the agent's tasks to that close,
+// agent's tasks are closed (agentturn's Agent.CloseTasksFunc): one still
+// running is cancelled with the reason "session closed", which its record
+// says, and one of another owner, a server's, is left running unless
+// [WithEndedTasks] names it, as work given an agent of the agent's own is
+// to be. No late result is delivered for either, since the agent goes with
+// the task. An abort leaves the agent's tasks to that close,
 // whatever the configuration's KeepTasksOnAbort says, so none of them
 // queues a late result for a run the agent never has.
 //
@@ -392,14 +399,23 @@
 //
 // # Durability
 //
+// What the caller says is to the agent what a person's words are to the one
+// they talk to: a fold keeps it word for word, under compact's bound and
+// total for a person's (agentturn.PersonMessages), over the tasks of the
+// conversation and through a hand-off. The executor marks the messages itself
+// and remembers them by hash while it lives, so what it holds grows with the
+// conversations it serves. After a restart the record says
+// which they were: agentturn/session's Recorder.Attach names them to the agent,
+// and a [RecorderFor] that records another way gives the agent what
+// session.TranscriptMarks reads (Agent.SetPersonMessages).
+//
 // Two stores keep what a conversation needs, and both are the host's.
 // The [ConversationStore] holds the transcript, with the calls the last
 // task left pending, and the executor loads it for every message; the
 // default, [MemoryStore], ends with the process. The SDK's task store
 // holds the tasks themselves, their status and history, and is given
-// with the request handler: RequestHandler(a2asrv.WithTaskStore(s)),
-// or a2asrv.NewHandler(exec, a2asrv.WithTaskStore(s)); without one
-// the SDK keeps them in memory. A durable task store lets a caller
+// with the request handler: RequestHandler(a2asrv.WithTaskStore(s));
+// without one the SDK keeps them in memory. A durable task store lets a caller
 // answer or cancel an input-required task after a restart, as it
 // would before. A2A asks for no durability: Get Task may answer
 // TaskNotFound for a task that is invalid, expired, or completed and

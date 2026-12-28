@@ -1823,7 +1823,7 @@ func (r *runner) build(ctx context.Context, tools agenttool.Set, settings *openr
 		// The transform reads which items are the person's own
 		// messages, which no hook or tool does (#298).
 		tctx := context.WithValue(ContextWithRequest(ctx, weighed), personsKey{}, r.persons)
-		tctx = context.WithValue(tctx, eventFramerKey{}, func(it openresponses.Item) openresponses.Item { return r.frameOfEvent(it) })
+		tctx = context.WithValue(tctx, eventFramerKey{}, r)
 		input, err = r.cfg.Transform(tctx, input)
 		if err != nil {
 			return openresponses.Request{}, built{}, fmt.Errorf("agentturn: transform: %w", err)

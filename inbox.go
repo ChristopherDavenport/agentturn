@@ -53,14 +53,18 @@ const (
 	// event. Its source is "tool:" and the tool's name, its ref the
 	// emitting call's ID, and beside them, each when known, the task's
 	// ID (task_id), the event's ID (event_id), type (event_type) and
-	// time (event_time, RFC 3339), and the call that caused it (cause).
+	// time (event_time, RFC 3339), the call that caused it (cause), and the
+	// emitter's own record of it (record, its ns and data), which is for a
+	// recorder, is in no frame, and which agentturn/session writes as a
+	// record of the call rather than on the trigger.
 	TriggerToolEvent = "tool-event"
 	// TriggerSourceEvent is the kind of a watched source's event. Its
 	// source is what the source is ([WatchedSource.Source], its ID when
 	// that is empty), its ref the event's ID, and beside them the
 	// source's ID (source_id), which names its started record, the
 	// event's type (event_type), and, each when known, its time
-	// (event_time) and the call that caused it (cause).
+	// (event_time), the call that caused it (cause) and the emitter's
+	// record (record), as a tool event's.
 	TriggerSourceEvent = "source-event"
 )
 
@@ -203,6 +207,9 @@ func (o EventOrigin) trigger(ev agenttool.EventOccurrence) Trigger {
 	}
 	if ev.Cause != "" {
 		t.Extra["cause"] = ev.Cause
+	}
+	if ev.Record != nil {
+		t.Extra["record"] = map[string]any{"ns": ev.Record.NS, "data": ev.Record.Data}
 	}
 	return t
 }
@@ -482,66 +489,33 @@ func (o *itemOrigins) originOfItem(item openresponses.Item) (EventOrigin, bool) 
 
 type eventFramerKey struct{}
 
-// FrameOption configures [FrameEvents].
-//
-// Experimental: agenttool RFC 0002.
-type FrameOption func(*frameOptions)
-
-type frameOptions struct {
-	hook func(DeliveredEvent) (openresponses.Item, error)
-}
-
-// FrameWith gives [FrameEvents] the host's frame, a [Config.FrameEvent],
-// for a call outside the loop's transform, where it has no configuration
-// to read it from.
-//
-// Experimental: agenttool RFC 0002.
-func FrameWith(hook func(DeliveredEvent) (openresponses.Item, error)) FrameOption {
-	return func(o *frameOptions) { o.hook = hook }
-}
-
-// FrameEvents returns items with each event and event gap item replaced
-// by its frame, as the model is sent them, for a transform that sends
-// items to a model of its own, a compaction's summary among them: an
-// adapter refuses an item of a type it does not know, and the loop's
-// offers cover the request it builds, not the one a transform makes.
-// Other items are returned as they are.
+// EventOffers returns the offer of each event and event gap item of
+// items, by its position there: the frame the model is sent in its place
+// ([openresponses.WithOffers]). It is for a transform that sends items to
+// a model of its own, a compaction's summary among them: an adapter
+// refuses an item of a type it does not know, and the loop's offers cover
+// the request it builds, not the one a transform makes.
 //
 // On the context of the loop's call to the transform the frame is the
 // loop's own, [Config.FrameEvent] included, naming where the agent knows
-// each item came from. On any other context it is the default frame
-// ([EventItem]), or the one [FrameWith] gives, of an origin that is not
-// known, and not the configuration's FrameEvent.
+// each item came from. On any other context, a host's own call of the
+// transform, there is no configuration to read it from: it is what frame
+// gives, or the default ([EventItem]) for nil, of an origin that is not
+// known.
 //
 // Experimental: agenttool RFC 0002.
-func FrameEvents(ctx context.Context, items openresponses.Items, opts ...FrameOption) openresponses.Items {
-	var o frameOptions
-	for _, opt := range opts {
-		opt(&o)
+func EventOffers(ctx context.Context, items openresponses.Items, frame func(DeliveredEvent) (openresponses.Item, error)) []openresponses.Presentation {
+	r, _ := ctx.Value(eventFramerKey{}).(*runner)
+	if r == nil {
+		r = &runner{cfg: Config{FrameEvent: frame}}
 	}
-	frame, _ := ctx.Value(eventFramerKey{}).(func(openresponses.Item) openresponses.Item)
-	var out openresponses.Items
+	var offers []openresponses.Presentation
 	for i, item := range items {
-		if !isEventItem(item) {
-			if out != nil {
-				out = append(out, item)
-			}
-			continue
-		}
-		if out == nil {
-			out = append(make(openresponses.Items, 0, len(items)), items[:i]...)
-		}
-		if frame != nil {
-			out = append(out, frame(item))
-		} else {
-			r := &runner{cfg: Config{FrameEvent: o.hook}}
-			out = append(out, r.frameOfEvent(item))
+		if isEventItem(item) {
+			offers = append(offers, openresponses.Presentation{Of: []int{i}, Items: openresponses.Items{r.frameOfEvent(item)}})
 		}
 	}
-	if out == nil {
-		return items
-	}
-	return out
+	return offers
 }
 
 func reflectComparable(item openresponses.Item) bool { return reflect.TypeOf(item).Comparable() }

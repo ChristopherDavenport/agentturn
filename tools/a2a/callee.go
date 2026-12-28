@@ -9,7 +9,8 @@ import (
 
 // The namespaces of the records a call writes through
 // agenttool.WriteRecord while it runs. A session recorder that knows
-// them, as agentturn's session.Recorder does, turns each into a
+// them, as agentturn's session.Recorder does for the tools its host names
+// (session.WithCalleeTools), turns each into a
 // link entry of the call: a [Callee] into a link with rel "subsession"
 // or "peer" naming the callee in another system, a [CancelSent] into
 // the notice that a cancel was sent for it. One that does not writes

@@ -242,6 +242,14 @@ func TestASourceStartedDuringARunIsOnThePathBeforeItsEvent(t *testing.T) {
 	})
 	a := agentturn.New(agentturn.Config{Model: allCalls{}, Tools: []agenttool.Tool{tool}, MaxTurns: 6, Events: true, ToolRecorder: rec.RecordFunc()})
 	defer rec.Attach(a)()
+	// After the recorder, which has written what this sees.
+	arrived := make(chan struct{})
+	defer a.Subscribe(func(_ context.Context, ev agentturn.Event) error {
+		if end, ok := ev.(*agentturn.ItemEnd); ok && end.Item.ItemType() == agenttool.EventItemType {
+			close(arrived)
+		}
+		return nil
+	})()
 	done := make(chan error, 1)
 	go func() {
 		_, err := a.Prompt(ctx, openresponses.UserText("go"))
@@ -255,7 +263,9 @@ func TestASourceStartedDuringARunIsOnThePathBeforeItsEvent(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	// The event joins the run as a follow-up; wait for no run to go.
+	// The source emits from a goroutine of its own, so the event joins the run,
+	// or starts one after it: closing the events first would refuse it.
+	<-arrived
 	if err := a.WaitForIdle(ctx); err != nil {
 		t.Fatal(err)
 	}

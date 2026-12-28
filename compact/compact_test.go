@@ -256,11 +256,17 @@ type summarizer struct {
 }
 
 func (s *summarizer) CreateStream(_ context.Context, req openresponses.Request, sink openresponses.EventSink) error {
+	// As every adapter does: reqs holds what a provider would be sent.
+	req, made, err := openresponses.Present(req, "test")
+	if err != nil {
+		return err
+	}
 	s.reqs = append(s.reqs, req)
 	if s.fail {
 		return openresponses.ServerError("down", "no summary today")
 	}
 	em := openresponses.NewEmitter(sink, openresponses.NewResponse(req))
+	openresponses.SetResponsePresentations(em.Response(), made)
 	em.Response().Usage = &openresponses.Usage{OutputTokens: len(s.reqs)}
 	if len(s.reqs) <= s.calls {
 		fc, err := em.FunctionCall("call_1", "upper")
@@ -1681,11 +1687,22 @@ func TestAQuarantineReachesTheFold(t *testing.T) {
 }
 
 // TestTheSummaryIsSentTheFrameOfAnEventNotTheEventItem: an item of an
-// event the agent delivered is a type no adapter knows, so the fold's
-// request holds its frame in its place.
+// event the agent delivered is a type no provider knows, so the summary's
+// model is sent its frame in its place. The fold reports the request with
+// the items themselves, and the frames as what the adapter presented.
 func TestTheSummaryIsSentTheFrameOfAnEventNotTheEventItem(t *testing.T) {
 	s := &summarizer{reply: "They talked about things."}
-	tr := NewLocal(s, WithBudget(5), WithKeepLast(1), WithEstimator(count), WithModel("small"))
+	var fold Fold
+	// The hook moves every item one place on: the frames are offered for
+	// where the items stand after it.
+	first := WithRequest(func(req *openresponses.Request) {
+		req.Input = append(openresponses.Items{openresponses.UserText("first")}, req.Input...)
+		*req = openresponses.WithOffers(*req, []openresponses.Presentation{{Of: []int{0}, Items: openresponses.Items{}}})
+	})
+	tr := NewLocal(s, WithBudget(5), WithKeepLast(1), WithEstimator(count), WithModel("small"), first, WithOnFold(func(_ context.Context, f Fold) error {
+		fold = f
+		return nil
+	}))
 	tail := items(6)
 	tail = append(tail, agenttool.EventItem(agenttool.EventOccurrence{ID: "e1", Name: "file.changed", Data: json.RawMessage(`{"path":"a.go"}`)}), agenttool.EventGapItem(agenttool.EventGap{Dropped: 2}))
 	if _, err := tr.Transform(context.Background(), append(tail, openresponses.UserText("latest"))); err != nil {
@@ -1705,6 +1722,48 @@ func TestTheSummaryIsSentTheFrameOfAnEventNotTheEventItem(t *testing.T) {
 	}
 	if frames != 2 {
 		t.Errorf("frames in the summary request = %d, want the event's and the gap's", frames)
+	}
+	in := fold.Request.Input
+	if fold.Added != 1 || len(in) != 10 || in[7].ItemType() != agenttool.EventItemType || in[8].ItemType() != agenttool.EventGapItemType {
+		t.Errorf("the fold reports added %d and the input %v", fold.Added, itemTypes(in))
+	}
+	if ps := fold.Presented; len(ps) != 2 || ps[0].Of[0] != 7 || ps[1].Of[0] != 8 || ps[0].By != "test" {
+		t.Errorf("presented = %+v, want the event and the gap", ps)
+	}
+}
+
+// TestNewReportsWhatItHandedOver: a server's compaction reports its request
+// as the hook left it, event items as they are, with nothing added, and
+// offers the endpoint their frames.
+func TestNewReportsWhatItHandedOver(t *testing.T) {
+	var sent openresponses.CompactRequest
+	var fold Fold
+	tr := New(&probeCompactor{fn: func(req openresponses.CompactRequest) { sent = req }}, WithBudget(5), WithKeepLast(1), WithEstimator(count), WithModel("small"),
+		WithCompactRequest(func(req *openresponses.CompactRequest) {
+			req.Instructions = "be brief"
+			req.Input[0] = openresponses.UserText("[image not shown]")
+		}),
+		WithOnFold(func(_ context.Context, f Fold) error {
+			fold = f
+			return nil
+		}))
+	tail := append(items(6), agenttool.EventItem(agenttool.EventOccurrence{ID: "e1", Name: "file.changed"}), openresponses.UserText("latest"))
+	if _, err := tr.Transform(context.Background(), tail); err != nil {
+		t.Fatal(err)
+	}
+	req := fold.Request
+	if req == nil || req.Model != "small" || req.Instructions != "be brief" || fold.Added != 0 || req.Extra != nil {
+		t.Fatalf("fold = %+v", fold)
+	}
+	if len(req.Input) != 7 || req.Input[0].(*openresponses.Message).Text() != "[image not shown]" || req.Input[6].ItemType() != agenttool.EventItemType {
+		t.Errorf("input = %v", itemTypes(req.Input))
+	}
+	offers, err := openresponses.RequestOffers(openresponses.Request{Extra: sent.Extra})
+	if err != nil || len(offers) != 1 || offers[0].Of[0] != 6 {
+		t.Errorf("offers = %+v, %v", offers, err)
+	}
+	if tail[0].(*openresponses.Message).Text() == "[image not shown]" {
+		t.Error("the hook changed the transcript")
 	}
 }
 

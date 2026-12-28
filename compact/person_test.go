@@ -17,7 +17,14 @@ import (
 // verbatim and list them as pinned, while a paste over the bound and a
 // message the host composed, which carries only a source of its own,
 // are folded like any other item.
+// It keeps those of a served agent's caller by the same rule.
 func TestAFoldKeepsThePersonsOwnMessages(t *testing.T) {
+	for _, kind := range []string{agentturn.TriggerHuman, agentturn.TriggerA2A} {
+		t.Run(kind, func(t *testing.T) { foldKeeps(t, kind) })
+	}
+}
+
+func foldKeeps(t *testing.T, kind string) {
 	s := &summarizer{reply: "They talked about things."}
 	tr := NewLocal(s, WithBudget(4), WithKeepLast(1), WithEstimator(count), WithPersonBound(200), WithPersonTotal(2))
 	var folds []Fold
@@ -33,7 +40,7 @@ func TestAFoldKeepsThePersonsOwnMessages(t *testing.T) {
 		}
 		return nil
 	})
-	person := agentturn.ContextWithTrigger(context.Background(), agentturn.Trigger{Kind: agentturn.TriggerHuman})
+	person := agentturn.ContextWithTrigger(context.Background(), agentturn.Trigger{Kind: kind})
 
 	ask1 := openresponses.UserText("Please rename foo to bar.")
 	paste := openresponses.UserText(strings.Repeat("log line\n", 100))
@@ -106,7 +113,9 @@ func TestThePersonsKeptMessagesHaveATotal(t *testing.T) {
 		// of what they leave (l6-3e L6).
 		{"a total over what the settings leave", []Option{WithPersonTotal(100)}, 2, 4},
 	} {
-		t.Run(tc.name, func(t *testing.T) { personTotalRun(t, tc.opts, tc.most, tc.settings) })
+		for _, kind := range []string{agentturn.TriggerHuman, agentturn.TriggerA2A} {
+			t.Run(tc.name+", "+kind, func(t *testing.T) { personTotalRun(t, kind, tc.opts, tc.most, tc.settings) })
+		}
 	}
 }
 
@@ -114,7 +123,7 @@ func TestThePersonsKeptMessagesHaveATotal(t *testing.T) {
 // weighing settings of it, and checks no fold kept more than most of
 // the person's messages and no request outgrew the model, whose limit
 // is what the settings leave of the budget.
-func personTotalRun(t *testing.T, opts []Option, most, settings int) {
+func personTotalRun(t *testing.T, kind string, opts []Option, most, settings int) {
 	t.Helper()
 	s := &summarizer{reply: "They talked about things."}
 	if settings > 0 {
@@ -135,7 +144,7 @@ func personTotalRun(t *testing.T, opts []Option, most, settings int) {
 		}
 		return nil
 	})
-	person := agentturn.ContextWithTrigger(context.Background(), agentturn.Trigger{Kind: agentturn.TriggerHuman})
+	person := agentturn.ContextWithTrigger(context.Background(), agentturn.Trigger{Kind: kind})
 	var asked openresponses.Items
 	for i := range 12 {
 		ask := openresponses.UserText(fmt.Sprintf("Step %d, please.", i))
