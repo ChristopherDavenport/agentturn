@@ -222,6 +222,10 @@ type liveTask struct {
 	refused chan struct{}
 	// left says that the close left the task running, and told its caller.
 	left bool
+	// decided is closed, by decide, once the watcher has told the close whether
+	// it leaves the task running.
+	decided chan struct{}
+	once    sync.Once
 	// quiet queues the late result for the next run and starts none: a
 	// task an abort cancelled, whose end starting a run would undo the
 	// abort, and a task a resume found lost.
@@ -266,6 +270,8 @@ func (lt *liveTask) cancelling() (refused <-chan struct{}, ok bool) {
 	c := lt.refusal()
 	return c, lt.why != "" && !isClosed(c)
 }
+
+func (lt *liveTask) decide() { lt.once.Do(func() { close(lt.decided) }) }
 
 func (lt *liveTask) ended() bool { return isClosed(lt.task.Done()) }
 
@@ -410,7 +416,7 @@ func (ts *agentTasks) watch(lt *liveTask) {
 	ts.mu.Lock()
 	if ts.isClosed {
 		ts.mu.Unlock()
-		if lt.foreign && lt.ended() {
+		if lt.ended() {
 			ts.end(lt)
 			return
 		}
@@ -434,6 +440,7 @@ func (ts *agentTasks) watch(lt *liveTask) {
 		// context, which nothing cancels but stopAsking.
 		askCtx, lt.stopAsking = context.WithCancel(withoutBatchValues(lt.rec, ts.a))
 	}
+	lt.decided = make(chan struct{})
 	ts.live[lt.task.ID()] = lt
 	ts.watchers.Add(1)
 	if ts.moving == 0 {
@@ -453,6 +460,7 @@ func (ts *agentTasks) watch(lt *liveTask) {
 	go func() {
 		defer ts.watchers.Done()
 		defer ts.settled()
+		defer lt.decide()
 		select {
 		case <-lt.task.Done():
 		case <-ts.closed.Done():
@@ -462,6 +470,7 @@ func (ts *agentTasks) watch(lt *liveTask) {
 				return
 			}
 		}
+		lt.decide()
 		// Before the end is delivered, which may wait on a run.
 		lt.endAsking()
 		ts.end(lt)
@@ -484,12 +493,19 @@ func (ts *agentTasks) endsAtClose(lt *liveTask) bool {
 			case <-refused:
 			case <-ts.waited.Done():
 			}
+			// It may have ended as the wait did.
+			if lt.ended() {
+				return true
+			}
 		}
 	}
 	if ts.leaves(lt) {
 		ts.leave(lt)
 		return false
 	}
+	// Its owner may take long to answer: the close waits for that no longer than
+	// its context says.
+	lt.decide()
 	if err := lt.cancel(CancelReasonSessionClosed, true); err != nil && lt.foreign && !lt.ended() {
 		ts.refuse(lt, err)
 		return false
@@ -589,8 +605,8 @@ func (ts *agentTasks) end(lt *liveTask) {
 	late.Item = lateItem(late)
 	ctx := ContextWithTrigger(ts.a.hostContext(), trig)
 	if closed {
-		// No run of this agent will take it, but the task ended by itself:
-		// queued, it is on a recording host's record for the resumed session.
+		// The close did not end it. Queued, it starts no run, and is on a
+		// recording host's record for the resumed session.
 		ts.report(late, nil, ts.queue(ctx, late))
 		return
 	}
@@ -1073,7 +1089,8 @@ func (a *Agent) WaitForWatches(ctx context.Context) error {
 // a host that records has it for the resumed session. CloseTasks waits for the
 // end of one already cancelled, of another owner too, unless the owner refused
 // the cancel; one that has not ended when ctx is done is left running and
-// returned.
+// returned. An owner may take a cancel and never end the task, so ctx should
+// have a deadline.
 //
 // Closing the session closes its events too: CloseTasks first does what
 // [Agent.CloseEvents] does, so every watched source ends with the
@@ -1116,14 +1133,11 @@ func (a *Agent) CloseTasksFunc(ctx context.Context, ends func(KeptTask) bool) ([
 	case <-ctx.Done():
 		eerr = ctx.Err()
 		ts.stopWait()
-		// The watchers may not have come to say which they leave.
 		ts.mu.Lock()
 		live := slices.Collect(maps.Values(ts.live))
 		ts.mu.Unlock()
 		for _, lt := range live {
-			if !lt.ended() && ts.leaves(lt) {
-				ts.leave(lt)
-			}
+			<-lt.decided
 		}
 	}
 	ts.mu.Lock()

@@ -231,3 +231,79 @@ func TestCloseTasksOfACancelledTask(t *testing.T) {
 		})
 	}
 }
+
+// TestATaskThatEndsAsTheCloseGivesUp: a cancelled task that ends in the moment the
+// close's context does is either ended on the record or returned as left running,
+// never both and never neither.
+func TestATaskThatEndsAsTheCloseGivesUp(t *testing.T) {
+	for i := range 300 {
+		task := newClosingTask()
+		a, log, _ := closingAgent(t, task)
+		ts := a.taskState()
+		ts.mu.Lock()
+		run := ts.live["t1"].runID
+		ts.mu.Unlock()
+		ts.runEnded(run, true, false)
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(time.Duration(i%10) * 20 * time.Microsecond)
+			go cancel()
+			task.end(agenttool.TaskCancelled)
+		}()
+		kept, _ := a.CloseTasks(ctx)
+		ts.watchers.Wait()
+		if n := len(endedRecords(log)); n+len(kept) != 1 {
+			t.Fatalf("run %d: %d ended records and %d kept, want one of the two", i, n, len(kept))
+		}
+	}
+}
+
+// TestATaskHandedBackEndedAfterTheClose: a call that returns after the close with a
+// task that has already ended has its result queued, the agent's own task and
+// another owner's.
+func TestATaskHandedBackEndedAfterTheClose(t *testing.T) {
+	for _, own := range []bool{true, false} {
+		var a *Agent
+		tool := agenttool.NewFunc("late", "", nil, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
+			ended := newClosingTask()
+			ended.end(agenttool.TaskCompleted)
+			r := taskText("under way")
+			r.Task = ended
+			if own {
+				tasks, _ := agenttool.TasksFrom(ctx)
+				tk, err := tasks.Start(ctx, func(context.Context) (agenttool.Result, error) { return taskText("the answer is 42"), nil })
+				if err != nil {
+					return agenttool.Result{}, err
+				}
+				<-tk.Done()
+				r.Task = tk
+			}
+			_, err := a.CloseTasks(context.Background())
+			return r, err
+		})
+		log := &backgroundLog{}
+		a = New(Config{Model: &taskModel{calls: []string{"late"}}, Tools: []agenttool.Tool{tool}, Tasks: true, ToolRecorder: log.record})
+		end, err := a.Prompt(context.Background(), openresponses.UserText("go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var outputs []string
+		for _, it := range end.Items {
+			if out, ok := it.(*openresponses.FunctionCallOutput); ok {
+				outputs = append(outputs, out.Output.Text)
+			}
+		}
+		if !slices.Equal(outputs, []string{"under way", "the answer is 42"}) {
+			t.Errorf("own %v: the call's outputs = %q, want the immediate one and then the result", own, outputs)
+		}
+		n := 0
+		for _, r := range log.list() {
+			if strings.HasSuffix(r, " completed") {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("own %v: records = %q, want one end, completed", own, log.list())
+		}
+	}
+}

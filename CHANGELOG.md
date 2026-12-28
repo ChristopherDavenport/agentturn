@@ -12,12 +12,14 @@ versions may break the API.
   session looked for it and called it lost. Its end is recorded as it was, and
   its late result is queued without starting a run (`Config.RedeliverLate`),
   where it was dropped: the resumed session's first run is given it. So is a
-  result that was waiting for `Agent.WhileIdle` to return. The tasks the close
-  itself cancels still tell nobody.
+  result that was waiting for `Agent.WhileIdle` to return. A task the close
+  itself cancels still tells nobody, unless it completed first.
 - Changed: `Agent.CloseTasks` waits, until its context is done, for the end of a
   task of another owner that the agent had cancelled before, an aborted run's.
   Before, it left the task's started record open. One whose owner refused the
-  cancel is left running and returned, as is one that has not ended in time.
+  cancel is left running and returned, as is one that has not ended in time. A
+  host closes with a deadline: under a context without one, a task whose owner
+  took the cancel and never ends it is waited for without end.
 
 ## v0.0.66 - 2026-12-28
 
