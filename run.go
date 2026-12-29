@@ -873,14 +873,17 @@ func (r *runner) emit(ev Event) error { return r.send(ev) }
 func (r *runner) beforeToolCall(ctx context.Context, info ToolCallInfo) (*ToolDecision, error) {
 	r.hookMu.Lock()
 	defer r.hookMu.Unlock()
-	return r.cfg.BeforeToolCall(ctx, info)
+	return r.cfg.BeforeToolCall(context.WithValue(ctx, inHookKey{}, r), info)
 }
+
+// inHookKey carries the runner whose tool hook runs under a context.
+type inHookKey struct{}
 
 // afterToolCall runs the hook for one result, one goroutine at a time.
 func (r *runner) afterToolCall(ctx context.Context, info ToolResultInfo) (*ToolOverride, error) {
 	r.hookMu.Lock()
 	defer r.hookMu.Unlock()
-	return r.cfg.AfterToolCall(ctx, info)
+	return r.cfg.AfterToolCall(context.WithValue(ctx, inHookKey{}, r), info)
 }
 
 // errStop carries a run end reason out of a phase.

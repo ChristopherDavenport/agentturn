@@ -93,8 +93,12 @@ func ApprovalPart(a Approval) a2a.DataPart {
 // reason under [MetaEscalatedCalls] and as text, and the caller's
 // [Approval] runs or refuses it. Only the calls the policy deferred in
 // that task may be approved, with the decision the policy made about
-// them, its rewrite of the arguments and its note included; an approval
-// runs the call as decided, without asking the policy again. It is for
+// them, its rewrite of the arguments and its note included. The rules may
+// have changed while the caller was asked: agentturn's
+// Config.BeforeRelease, when the agent has one, says which calls still
+// run, the held ones among them, and the model reads why one did not. When
+// it fails the task waits on, its status saying [UndecidedText];
+// without it an approval runs the call as decided. It is for
 // a headless agent nobody watches, whose caller's human plane should
 // decide. Without it each system's policy is its own, and the serving
 // side answers its own agent's questions, as the package documents.
@@ -110,7 +114,8 @@ func WithEscalation() Option { return func(e *Executor) { e.escalate = true } }
 // asked sibling, is not put to the caller; it is released, by the
 // policy, with the answers to the calls that were, whatever they were:
 // a caller's refusal refuses the call asked about alone, as a plain
-// refusal does in the primary's loop.
+// refusal does in the primary's loop. Config.BeforeRelease, when the agent
+// has one, releases it instead, or refuses it.
 type Escalated struct {
 	Task     string                      `json:"task"`
 	Call     *openresponses.FunctionCall `json:"call"`

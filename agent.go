@@ -121,6 +121,10 @@ var (
 	// refused it, or holds what its tool returned, and only its output
 	// may follow.
 	ErrCallAnswered = errors.New("agentturn: an answered call is owed its output and nothing else")
+	// ErrNotReleased is returned, wrapping the hook's error, when Resume's
+	// [Config.BeforeRelease] failed: nothing ran, and the calls wait for
+	// the same answers.
+	ErrNotReleased = errors.New("agentturn: whether the waiting calls may still run could not be decided")
 )
 
 // Agent is the stateful loop: a transcript, queues, subscribers and run
@@ -1095,14 +1099,24 @@ func (a Answer) Item() openresponses.Item {
 // Terminate ends the run with ReasonStopped without calling the model,
 // and so does any answer built with [Refuse]. Otherwise the model is
 // called and the run returns as [Agent.Prompt] does. With nothing
-// pending, Resume returns [ErrNotPending].
-func (a *Agent) Resume(ctx context.Context, answers ...Answer) (*RunEnd, error) {
+// pending, Resume returns [ErrNotPending]. [Config.BeforeRelease], when
+// set, reads the answers before any of this and says which hold.
+func (a *Agent) Resume(ctx context.Context, answers ...Answer) (next *RunEnd, err error) {
 	a.mu.Lock()
 	pending := append([]PendingCall(nil), a.pending...)
-	cfg := a.cfg
+	cfg, runID := a.cfg, a.runID
 	a.mu.Unlock()
 	if len(pending) == 0 {
 		return nil, fmt.Errorf("%w: nothing is pending", ErrNotPending)
+	}
+	if cfg.BeforeRelease != nil {
+		var settled func(*RunEnd)
+		if answers, settled, err = cfg.release(ctx, runID, pending, answers); err != nil {
+			return nil, err
+		}
+		if settled != nil {
+			defer func() { settled(next) }()
+		}
 	}
 	byID := make(map[string]PendingCall, len(pending))
 	for _, p := range pending {
@@ -1183,7 +1197,52 @@ func (a *Agent) Resume(ctx context.Context, answers ...Answer) (*RunEnd, error) 
 	// it finds them.
 	ctx = ContextWithOrigins(ContextWithReasons(ContextWithDeciders(ctx, deciders), reasons), origins)
 	ctx = ContextWithFailures(ctx, failures)
-	return a.run(ctx, outputs, notes, approved, true, terminate)
+	a.mu.Lock()
+	if !a.running && !a.held && (a.runID != runID || !samePending(a.pending, pending)) {
+		// The answers are about the calls as read above. Another Resume may
+		// have run them since, and would run them twice.
+		a.mu.Unlock()
+		return nil, fmt.Errorf("%w: the calls were answered or changed meanwhile", ErrNotPending)
+	}
+	run, err := a.startUnlock(ctx, outputs, notes, approved, true, terminate)
+	if err != nil {
+		return nil, err
+	}
+	return run()
+}
+
+// samePending reports whether a and b are the same calls, waiting for the same
+// reason, neither handed to its tool between the two.
+func samePending(a, b []PendingCall) bool {
+	return slices.EqualFunc(a, b, func(p, q PendingCall) bool {
+		return p.Call == q.Call && p.Reason == q.Reason && p.Dispatched == q.Dispatched && p.IdempotencyKey == q.IdempotencyKey
+	})
+}
+
+// release puts answers to BeforeRelease, with the pending calls of the run
+// runID, each with its tool. An answer Resume would refuse, one for a call
+// that is not pending or a second for one, is refused before.
+func (c Config) release(ctx context.Context, runID string, pending []PendingCall, answers []Answer) ([]Answer, func(*RunEnd), error) {
+	open := make(map[string]bool, len(pending))
+	tools := c.tools(ctx)
+	pending = slices.Clone(pending)
+	for i, p := range pending {
+		open[p.Call.CallID] = true
+		if p.Tool == nil {
+			pending[i].Tool, _ = tools.Lookup(p.Call.Name)
+		}
+	}
+	for _, ans := range answers {
+		if !open[ans.CallID] {
+			return nil, nil, fmt.Errorf("%w: %q", ErrNotPending, ans.CallID)
+		}
+		delete(open, ans.CallID)
+	}
+	answers, settled, err := c.BeforeRelease(ctx, &RunEnd{RunID: runID, Reason: ReasonInputRequired, Pending: pending}, slices.Clone(answers))
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %w", ErrNotReleased, err)
+	}
+	return answers, settled, nil
 }
 
 // mayRunAgain applies agenttool's rule for running a call again to an

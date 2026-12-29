@@ -187,7 +187,9 @@
 // outputs of any calls to its own tools. Only the calls the policy
 // deferred in that task may be approved, and an approval runs the call
 // as the policy decided it, its rewrite of the arguments, which the
-// question shows, and its note included. A call the policy held only
+// question shows, and its note included, unless the agent's
+// Config.BeforeRelease, which reads the rules in force when the answer
+// arrives, says it may no longer run. A call the policy held only
 // beside an asked one is not put to the caller; the policy releases it
 // with the caller's answers, whatever they are: a refusal refuses the
 // call asked about alone and the calls held beside it run, as they do

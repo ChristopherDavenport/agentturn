@@ -20,6 +20,7 @@ import (
 	"github.com/a2aproject/a2a-go/a2a"
 	"github.com/a2aproject/a2a-go/a2asrv"
 	"github.com/a2aproject/a2a-go/a2asrv/eventqueue"
+	"github.com/a2aproject/a2a-go/log"
 )
 
 // Executor serves an agentturn.Config as an A2A agent. Create one with
@@ -108,6 +109,11 @@ const RefusedText = "the agent's guard refused this request"
 // so the caller reads why; the provider's category stays with the
 // host, on the run's end and in the record.
 const FilteredText = "the model's provider refused this request"
+
+// UndecidedText is what the status of a task that goes on waiting says when
+// the agent's Config.BeforeRelease failed on the caller's answer. It is fixed:
+// the hook's error is the host's, and goes to the SDK's log.
+const UndecidedText = "whether the calls may still run could not be decided, so none did; answer again"
 
 var _ a2asrv.AgentExecutor = (*Executor)(nil)
 
@@ -747,9 +753,26 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	if err := q.Write(ctx, a2a.NewStatusUpdateEvent(reqCtx, a2a.TaskStateWorking, nil)); err != nil {
 		return err
 	}
+	if agent.Config().BeforeRelease != nil {
+		// It answers the calls held beside the asked ones itself.
+		answers = withoutReleases(answers, escalated)
+	}
+	undecided := ""
 	run := func(ctx context.Context) (*agentturn.RunEnd, error) { return agent.Prompt(ctx, prompts...) }
 	if len(approvals) > 0 || pk != nil {
-		run = func(ctx context.Context) (*agentturn.RunEnd, error) { return agent.Resume(ctx, answers...) }
+		run = func(ctx context.Context) (*agentturn.RunEnd, error) {
+			next, err := agent.Resume(ctx, answers...)
+			if !errors.Is(err, agentturn.ErrNotReleased) {
+				return next, err
+			}
+			if ctx.Err() != nil {
+				return &agentturn.RunEnd{Reason: agentturn.ReasonAborted, Err: context.Cause(ctx)}, nil
+			}
+			// Nothing ran: the task waits on, as before the answer.
+			log.Error(ctx, "agentturn: Config.BeforeRelease failed; the task waits for its answer again", err)
+			undecided = UndecidedText
+			return &agentturn.RunEnd{Reason: agentturn.ReasonInputRequired, Pending: agent.State().Pending}, nil
+		}
 	}
 	// Tell writes to this message's queue while the run goes and to none
 	// after, so no message follows the status that ends the execution.
@@ -759,6 +782,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	tl.use(ctx, q, reqCtx)
 	defer tl.use(ctx, nil, nil)
 	out := e.relay(ctx, runCtx, cancel, reqCtx, q, agent, run, offered, rt, e.originsFor(ctx, runCtx, principal))
+	out.undecided = undecided
 	tl.use(ctx, nil, nil)
 	if e.holdWatches {
 		// Read before closeTasks ends the watches still open.
@@ -865,6 +889,14 @@ func answersOf(prompts openresponses.Items, approvals []Approval, escalated []Es
 		}
 	}
 	return answers
+}
+
+// withoutReleases is answers without those of the calls escalated holds
+// beside an asked one.
+func withoutReleases(answers []agentturn.Answer, escalated []Escalated) []agentturn.Answer {
+	return slices.DeleteFunc(answers, func(a agentturn.Answer) bool {
+		return slices.ContainsFunc(escalated, func(c Escalated) bool { return !c.asked() && c.Call.CallID == a.CallID })
+	})
 }
 
 // quarantineFor returns the set a task's agent builds under: what the
@@ -1110,6 +1142,9 @@ type outcome struct {
 	// heldEnd is end as it stood at the last held status, whose caller
 	// that run's answer was given to.
 	heldEnd *agentturn.RunEnd
+	// undecided is [UndecidedText] when no run answered the message, whose
+	// answers the agent's BeforeRelease failed on.
+	undecided string
 	// origin is that of the last item the model wrote, and outputs those of
 	// the calls' outputs, by call ID; both nil where origins do not cross.
 	origin  map[string]any
@@ -1646,7 +1681,7 @@ func (e *Executor) persist(ctx context.Context, contextID string, transcript age
 func (e *Executor) conclude(ctx context.Context, reqCtx *a2asrv.RequestContext, q eventqueue.Queue, out outcome, escalated []Escalated) error {
 	switch out.end.Reason {
 	case agentturn.ReasonInputRequired:
-		return e.inputRequired(ctx, reqCtx, q, agentturn.PendingCalls(out.end.Pending), "", escalated, out.origin)
+		return e.inputRequired(ctx, reqCtx, q, agentturn.PendingCalls(out.end.Pending), out.undecided, escalated, out.origin)
 	case agentturn.ReasonDone, agentturn.ReasonStopped:
 		if out.bounded != nil {
 			return e.finish(ctx, reqCtx, q, a2a.TaskStateFailed, errorMessage(reqCtx, out.bounded))

@@ -1040,9 +1040,17 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 		if !ok {
 			break
 		}
+		if child.Config().BeforeRelease != nil {
+			// It answers the held calls itself; the refusals of a turn that
+			// is over stand.
+			answers = slices.DeleteFunc(answers, func(a agentturn.Answer) bool { return a.Output == nil })
+		}
 		next, rerr := child.Resume(context.WithValue(ctx, retryKey{}, false), answers...)
 		if next == nil {
-			err = rerr
+			if err = rerr; errors.Is(err, agentturn.ErrNotReleased) {
+				// The model does not read the hook's own words.
+				err = agentturn.ErrNotReleased
+			}
 			break
 		}
 		end, err = next, rerr
