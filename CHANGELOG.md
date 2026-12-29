@@ -29,6 +29,10 @@ versions may break the API.
   it "did not reach the task: the question was withdrawn", what the person said
   with it included, though the task had taken it. An answer on its way when its
   task ends has half a second more.
+- Added: the started record of a task of another owner, an MCP server's say, has
+  the task's ref (`agenttool.TaskRef`), as that of the agent's own tasks had. A
+  session resumed after its harness was killed gives it back to the call's tool
+  (`Agent.ResumeTask`), which can then end the process that was left running.
 
 ## v0.0.68 - 2026-12-29
 

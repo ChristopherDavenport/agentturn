@@ -1,5 +1,5 @@
-github.com/ChristopherDavenport/agenttool v0.0.52 h1:U8I5fxtRwsz8qIPIhF7EWMQf747ISFkIbSdkHyf2E5U=
-github.com/ChristopherDavenport/agenttool v0.0.52/go.mod h1:HA4bdT/zAW/UCWwKB+ATRYaCWYhzB7XSvTo0x6q9+N8=
+github.com/ChristopherDavenport/agenttool v0.0.53-0.20261229092625-baa2eaf7cf7a h1:w9njqm8FlOJvtmUbIuhIKYHMZ3N4Idn+ZZDj5bokCFo=
+github.com/ChristopherDavenport/agenttool v0.0.53-0.20261229092625-baa2eaf7cf7a/go.mod h1:HA4bdT/zAW/UCWwKB+ATRYaCWYhzB7XSvTo0x6q9+N8=
 github.com/ChristopherDavenport/openresponses v0.0.28 h1:kpJC5vTPAeSoSQ6fH3qi2DHedbtbLvzshk0ECoKiuko=
 github.com/ChristopherDavenport/openresponses v0.0.28/go.mod h1:u38lR6g+XePqREBBwsCPqaspY/cqHzsgj857Pd4OCQs=
 github.com/a2aproject/a2a-go v0.3.15 h1:h5YpCiPq3jxQ5rIns7oDjPag3ivP8u817AzdA4F+NiI=

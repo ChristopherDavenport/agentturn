@@ -359,8 +359,10 @@ func (ts *agentTasks) returned(runCtx context.Context, runID string, p *callStat
 		// LocalTasks wrote the started record of its own task before
 		// the work ran; a task of another owner is recorded here, on
 		// seeing its handle. Its id beside the call is what tells a
-		// resumed session that the call's work began.
-		_ = agenttool.BackgroundStart(rec, agenttool.BackgroundKindTask, p.task.ID())
+		// resumed session that the call's work began, and its ref what lets
+		// the tool find that work, or end it, then.
+		_ = agenttool.WriteRecord(rec, agenttool.Background{Phase: agenttool.BackgroundStarted, Kind: agenttool.BackgroundKindTask,
+			ID: p.task.ID(), At: time.Now().UTC(), Ref: agenttool.TaskRefOf(p.task)})
 	}
 	lt := &liveTask{
 		callID:  p.call.CallID,

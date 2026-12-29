@@ -1544,3 +1544,40 @@ func TestAHooksOffersSurviveARevision(t *testing.T) {
 		t.Errorf("offers = %+v, want the loop's for the late output and the hook's for position 0", offers)
 	}
 }
+
+// refTask is a task of another owner that never ends, with a ref.
+type refTask struct{ refusesCancel }
+
+func (refTask) Ref() json.RawMessage { return json.RawMessage(`{"pgid":7}`) }
+
+// TestAForeignTasksStartedRecordHasItsRef: what the owner of a task needs to find
+// its work again, or end it, is on the record a resumed session reads.
+func TestAForeignTasksStartedRecordHasItsRef(t *testing.T) {
+	for name, c := range map[string]struct {
+		task agenttool.Task
+		want string
+	}{"one with a ref": {refTask{}, `{"pgid":7}`}, "one without": {refusesCancel{}, ""}} {
+		t.Run(name, func(t *testing.T) {
+			remote := agenttool.NewFunc("remote", "", nil, func(context.Context, agenttool.Call) (agenttool.Result, error) {
+				r := taskText("under way")
+				r.Task = c.task
+				return r, nil
+			})
+			var started []agenttool.Background
+			record := func(_ context.Context, r *agenttool.Record) error {
+				var b agenttool.Background
+				if r.NS == agenttool.BackgroundNS && json.Unmarshal(r.Data, &b) == nil && b.Phase == agenttool.BackgroundStarted {
+					started = append(started, b)
+				}
+				return nil
+			}
+			a := New(Config{Model: &taskModel{calls: []string{"remote"}}, Tools: []agenttool.Tool{remote}, Tasks: true, ToolRecorder: record})
+			if _, err := a.Prompt(context.Background(), openresponses.UserText("go")); err != nil {
+				t.Fatal(err)
+			}
+			if len(started) != 1 || started[0].ID != "stubborn" || started[0].At.IsZero() || string(started[0].Ref) != c.want {
+				t.Errorf("started records %+v, want one of the task with the ref %q", started, c.want)
+			}
+		})
+	}
+}
