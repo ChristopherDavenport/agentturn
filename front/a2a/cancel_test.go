@@ -632,6 +632,20 @@ func TestCancelOutlivesItsRequest(t *testing.T) {
 	settledAs(t, store, task.ContextID, log, "alice", ids...)
 }
 
+// TestACancelsRequestLastsAsLongAsItSettles pins that the handler answers a
+// cancel whose caller hung up once the task is canceled in its store, so what
+// waits for the requests, a Server's Close, waits for that.
+func TestACancelsRequestLastsAsLongAsItSettles(t *testing.T) {
+	exec, tasks := New(agentturn.Config{Model: callsThenDone{"remote"}}, WithAuthenticator(tokenAuth(map[string]string{"a-token": "alice"})), WithCallerTools(remoteTool)), &taskStore{}
+	task := send(t, peer(t, exec, tasks)("a-token"), userMessage("go"))
+	ctx, hangUp := context.WithCancel(as("a-token"))
+	hangUp()
+	got, err := exec.RequestHandler(a2asrv.WithTaskStore(tasks)).OnCancelTask(ctx, &a2a.TaskIDParams{ID: task.ID})
+	if err != nil || got.Status.State != a2a.TaskStateCanceled {
+		t.Errorf("the cancel = %+v, %v, want the task canceled", got, err)
+	}
+}
+
 // alwaysCalls calls name on every request.
 type alwaysCalls struct{ name string }
 

@@ -79,6 +79,19 @@
 //	mux.Handle("/invoke", a2asrv.NewJSONRPCHandler(handler))
 //	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(a2a.AgentCard(ctx, cfg, url, version)))
 //
+// A program that serves until it is stopped takes a [Server] instead, over a
+// [FileStore] when it serves the same conversations again: the endpoint and the
+// card behind the program's [Authenticator], and a Close that ends the runs and
+// waits for their records.
+//
+//	store, err := a2a.OpenFileStore(dir)
+//	srv, err := a2a.NewServer(cfg, a2a.ServerOptions{Version: version},
+//		a2a.WithConversationStore(store), a2a.WithAuthenticator(auth), a2a.WithRecorderFor(record))
+//	srv.Mount(mux)
+//	// and when the program stops
+//	err = srv.Close(ctx)
+//	err = store.Close()
+//
 // The card declares the metadata this package adds to A2A as an
 // extension ([ExtensionURI]) the agent does not require.
 //

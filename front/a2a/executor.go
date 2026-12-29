@@ -84,6 +84,8 @@ type Executor struct {
 	// ended yet, and closed says [Executor.Close] was called.
 	unended map[*parked]struct{}
 	closed  bool
+	// server is the [Server] that serves the executor, or nil.
+	server *Server
 }
 
 // ErrConversationBusy is the cause of the error a message gets when its
@@ -431,6 +433,9 @@ func (e *Executor) waitingStore() WaitingStore {
 func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q eventqueue.Queue) error {
 	if reqCtx.Message == nil {
 		return fmt.Errorf("%w: message is required", a2a.ErrInvalidParams)
+	}
+	if e.server != nil && !e.server.take(reqCtx) {
+		return ErrServerClosed
 	}
 	ctx, principal, err := e.authenticated(ctx)
 	if err != nil {

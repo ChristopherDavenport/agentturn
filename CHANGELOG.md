@@ -19,9 +19,19 @@ versions may break the API.
   its conversation go on from the turn that was cut, as the session's record has
   it. One store at a time holds a directory, by a Unix file lock. It opens the
   directories dax v0.0.118 wrote.
+- Added (`front/a2a`): `Server`, an executor served until a program stops:
+  `NewServer`, `Mount` of the endpoint (`ServerPath`) and the card, both behind
+  the authenticator it requires, and `Close`, which refuses new work, ends the
+  runs with the cause `ErrServerClosed` and returns once their records are let go
+  of and their tasks' last statuses are saved, so that the stores can be closed.
+  `Executor` has the method `Cleanup`, which a2a-go calls, for that. The card names the origin a request reached, or `ServerOptions.URL`, which
+  `CheckURL` checks.
 - Changed (`front/a2a`): `Executor.RequestHandler` keeps the tasks with the
   conversations when their store has a method `Tasks() a2asrv.TaskStore`. An
   `a2asrv.WithTaskStore` among its options goes before that.
+- Changed (`front/a2a`): `Executor.RequestHandler`'s handler answers a cancel once
+  the task is canceled, also when the caller has hung up. The cancel took effect
+  before too.
 - Fixed (`front/a2a`): an `Escalated` read back from JSON had the arguments
   `null` when the decision had not rewritten them, and the call, once approved,
   ran with those.
