@@ -40,6 +40,10 @@ const askRearm = 10 * time.Minute
 // notes of its answers go with the late result.
 const askSettle = time.Second
 
+// answerGrace is how long an answer on its way may still be taken once its
+// task has ended. It is under askSettle, which waits for it.
+const answerGrace = askSettle / 2
+
 // TaskQuestion is a held task's question put to the elicitor after the
 // call that started the task returned ([Config.AskTaskQuestions]). The
 // call is on the elicitor's context as agenttool.CallFrom too, as for a
@@ -325,7 +329,7 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 					failures = 0
 					q.answer, q.note, q.wait = &ans, said, 0
 				}
-				err := answerer.Answer(ctx, key, *q.answer)
+				err := ts.answer(ctx, lt, answerer, key, *q.answer)
 				switch {
 				case err == nil:
 					lt.hold(q.note)
@@ -373,6 +377,25 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 			return
 		}
 	}
+}
+
+// answer gives lt's task the answer to its question key, under ctx. An end of
+// the task does not cut it off at once: that is often the answer's own doing,
+// and a poll may read it before the answer's reply is in.
+func (ts *agentTasks) answer(ctx context.Context, lt *liveTask, to agenttool.TaskAnswerer, key string, ans agenttool.Answer) error {
+	actx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	defer context.AfterFunc(ctx, func() {
+		if lt.ended() {
+			select {
+			case <-time.After(answerGrace):
+			case <-ts.closed.Done():
+			case <-actx.Done():
+			}
+		}
+		cancel()
+	})()
+	return to.Answer(actx, key, ans)
 }
 
 // askStall is how long after the asking stops it is tried again.

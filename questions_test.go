@@ -345,6 +345,54 @@ func TestAskTaskQuestionsNotes(t *testing.T) {
 	}
 }
 
+// endingTask is a task an answer ends, which is seen before Answer returns.
+type endingTask struct {
+	notifyingTask
+	replies time.Duration
+}
+
+func (t endingTask) Answer(ctx context.Context, key string, a agenttool.Answer) error {
+	_ = t.notifyingTask.Answer(ctx, key, a)
+	t.finish()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(t.replies):
+		return nil
+	}
+}
+
+// TestAskTaskQuestionsAnswerThatEndsTheTask: the model is not told that an
+// answer the task took did not reach it, and an answer nobody confirms does
+// not hold the late result up.
+func TestAskTaskQuestionsAnswerThatEndsTheTask(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replies time.Duration
+		want    string
+	}{
+		{"confirmed after the end", 50 * time.Millisecond, "make it quick"},
+		{"never confirmed", time.Hour, lostWithdrawn + ". The user said: make it quick"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, s := newQuestionTask(), newScripted()
+			a := askAgent(t, endingTask{notifyingTask{task}, tc.replies}, Config{AskTaskQuestions: true, ToolElicitor: s.elicit})
+			task.askFor("k")
+			s.next(t)
+			s.replies <- reply{ans: agenttool.Answer{Action: agenttool.ActionAccept, Note: "make it quick"}}
+			<-task.done
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := a.WaitForTasks(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := notesIn(a); len(got) != 1 || !strings.HasSuffix(got[0], tc.want) || tc.replies < time.Hour && got[0] != tc.want {
+				t.Errorf("notes after the late output = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestAskTaskQuestionsStalledIsAskedAgain(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

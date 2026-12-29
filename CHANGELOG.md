@@ -24,6 +24,11 @@ versions may break the API.
 - Fixed: two `Agent.Resume` calls at once could both run a call that both
   approved. The one that comes second, when the calls were answered or changed
   after it read them, returns `ErrNotPending` and runs nothing.
+- Fixed: under `Config.AskTaskQuestions`, an answer that ended its task could
+  be cut off by that end before its own reply was in, and the model was told that
+  it "did not reach the task: the question was withdrawn", what the person said
+  with it included, though the task had taken it. An answer on its way when its
+  task ends has half a second more.
 
 ## v0.0.68 - 2026-12-29
 
