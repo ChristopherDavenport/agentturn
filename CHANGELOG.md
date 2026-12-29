@@ -7,6 +7,24 @@ versions may break the API.
 
 ## Unreleased
 
+- Added (`front/a2a`): `OpenFileStore`, a `ConversationStore` in files of one
+  directory for a program that serves again after it stopped. A conversation
+  whose file a disk left empty or cut short begins anew, the file kept beside,
+  its name ending `.unreadable` (`.unreadable-2` and so on after it: none is
+  written over). It keeps the
+  transcripts, the calls put to a caller, the task each conversation waits on,
+  the owners, the ID of the session that records each (`Session`, `SetSession`)
+  and the tasks, so that a caller finds its task, and can answer it, after a
+  restart. A task that was under way is then served as failed, and `Recover` has
+  its conversation go on from the turn that was cut, as the session's record has
+  it. One store at a time holds a directory, by a Unix file lock. It opens the
+  directories dax v0.0.118 wrote.
+- Changed (`front/a2a`): `Executor.RequestHandler` keeps the tasks with the
+  conversations when their store has a method `Tasks() a2asrv.TaskStore`. An
+  `a2asrv.WithTaskStore` among its options goes before that.
+- Fixed (`front/a2a`): an `Escalated` read back from JSON had the arguments
+  `null` when the decision had not rewritten them, and the call, once approved,
+  ran with those.
 - Added: `Config.BeforeRelease`, which reads the answers to calls that waited on
   someone before the calls run and returns the ones to go on with, so a harness
   whose rules changed meanwhile can refuse a call that was approved, or one held

@@ -415,13 +415,15 @@
 // and a [RecorderFor] that records another way gives the agent what
 // session.TranscriptMarks reads (Agent.SetPersonMessages).
 //
-// Two stores keep what a conversation needs, and both are the host's.
+// Two stores keep what a conversation needs, and both are the host's;
+// [OpenFileStore] opens one that is both, in files of one directory.
 // The [ConversationStore] holds the transcript, with the calls the last
 // task left pending, and the executor loads it for every message; the
 // default, [MemoryStore], ends with the process. The SDK's task store
 // holds the tasks themselves, their status and history, and is given
 // with the request handler: RequestHandler(a2asrv.WithTaskStore(s));
-// without one the SDK keeps them in memory. A durable task store lets a caller
+// without one the SDK keeps them in memory, unless the conversations' store
+// has one, as [FileStore] does. A durable task store lets a caller
 // answer or cancel an input-required task after a restart, as it
 // would before. A2A asks for no durability: Get Task may answer
 // TaskNotFound for a task that is invalid, expired, or completed and

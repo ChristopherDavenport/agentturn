@@ -111,11 +111,15 @@ func (s *taskStore) List(context.Context, *a2a.ListTasksRequest) (*a2a.ListTasks
 	return nil, a2a.ErrUnsupportedOperation
 }
 
-// peer serves exec over JSON-RPC under httptest, its tasks in tasks, and
-// returns a client sending token's bearer.
+// peer serves exec over JSON-RPC under httptest, its tasks in tasks (nil: where
+// the executor keeps them), and returns a client sending token's bearer.
 func peer(t *testing.T, exec *Executor, tasks a2asrv.TaskStore) func(token string) *a2aclient.Client {
 	t.Helper()
-	srv := httptest.NewServer(a2asrv.NewJSONRPCHandler(exec.RequestHandler(a2asrv.WithTaskStore(tasks))))
+	var opts []a2asrv.RequestHandlerOption
+	if tasks != nil {
+		opts = append(opts, a2asrv.WithTaskStore(tasks))
+	}
+	srv := httptest.NewServer(a2asrv.NewJSONRPCHandler(exec.RequestHandler(opts...)))
 	t.Cleanup(srv.Close)
 	card := exec.Secure(AgentCard(context.Background(), agentturn.Config{Name: "callee"}, srv.URL, "1"))
 	return func(token string) *a2aclient.Client {
