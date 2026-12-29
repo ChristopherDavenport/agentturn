@@ -12,6 +12,12 @@
 //	// resumes the session FileStore.Session names, or starts one and says so with
 //	// FileStore.SetSession.
 //
+// [Recover] takes nothing from a session that holds a run it cannot tell is its
+// one caller's. A run under a trigger kind of the program's own is such a run, so
+// a session that has one is always refused. It tells callers apart by what
+// front/a2a's authenticator names them: without one, every caller counts as the
+// same one.
+//
 // It is in the session module and not beside front/a2a, which knows no session
 // format; a program that imports only session builds nothing of A2A.
 package a2arecord
