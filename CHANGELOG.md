@@ -33,6 +33,13 @@ versions may break the API.
   the task's ref (`agenttool.TaskRef`), as that of the agent's own tasks had. A
   session resumed after its harness was killed gives it back to the call's tool
   (`Agent.ResumeTask`), which can then end the process that was left running.
+- Added: the package `tools/tasks`: the tools `tasks`, `task_output` and
+  `task_cancel`, with which a model lists, reads and stops the tasks its calls
+  handed back. `Tools` takes a function that gives the tasks: `Of(agent)`, or a
+  harness's own list, with other agents' tasks and those that ended. With it, the
+  words that tell a model how to wait for a task (`Started`), and those that write
+  what a task's owner chose into a model's text (`ID`, `Short`, `Work`, `Status`).
+  Experimental, as tasks are.
 
 ## v0.0.68 - 2026-12-29
 

@@ -416,6 +416,10 @@ client sends what the `http.Client` it is given adds. `front/a2a` is the
 same: the program authenticates, and states the scheme its card
 declares.
 
+An agent with `Config.Tasks` gives its model the tools over what runs on after
+a call with `tools/tasks`: `tasks.Tools(func(context.Context) []tasks.Task {
+return tasks.Of(agent) })`.
+
 `Config.Name` and `Config.Description` are the single source for how an
 agent presents itself in every one of these.
 
@@ -423,7 +427,7 @@ agent presents itself in every one of these.
 
 | path | module | depends on |
 |---|---|---|
-| `.` (`agentturn`), `front/responses`, `front/control`, `compact`, `tools/agent` | root | `openresponses`, `agenttool` |
+| `.` (`agentturn`), `front/responses`, `front/control`, `compact`, `tools/agent`, `tools/tasks` | root | `openresponses`, `agenttool` |
 | `front/a2a` | nested | `github.com/a2aproject/a2a-go` |
 | `tools/a2a` | nested, Go 1.26 | `github.com/a2aproject/a2a-go` |
 | `session` | nested | `github.com/ChristopherDavenport/agentsession` |
