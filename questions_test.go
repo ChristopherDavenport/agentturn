@@ -310,7 +310,7 @@ func TestAskTaskQuestionsNotes(t *testing.T) {
 		want string
 	}{
 		{"taken", func(t *testing.T, task *questionTask, s *scripted) {
-			s.replies <- reply{ans: agenttool.Answer{Action: agenttool.ActionAccept, Note: "make it quick"}}
+			s.replies <- reply{ans: agenttool.Answer{Action: agenttool.ActionAccept, By: agenttool.ByHuman, Note: "make it quick"}}
 			eventually(t, "the answer", func() bool { return len(task.log()) == 1 })
 		}, "make it quick"},
 		{"refused", func(t *testing.T, task *questionTask, s *scripted) {
@@ -340,6 +340,10 @@ func TestAskTaskQuestionsNotes(t *testing.T) {
 			got := notesIn(a)
 			if len(got) != 1 || !strings.Contains(got[0], tc.want) || tc.name == "taken" && got[0] != tc.want {
 				t.Errorf("notes after the late output = %q, want %q", got, tc.want)
+			}
+			// What the person said is theirs, and what the harness says of it is not.
+			if n := len(a.PersonMessages()); (n == 1) != (tc.name == "taken") {
+				t.Errorf("%d messages are the person's", n)
 			}
 		})
 	}

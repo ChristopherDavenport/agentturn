@@ -195,8 +195,53 @@ func TestACallersWordsSurviveItsAgentsFolds(t *testing.T) {
 	}
 }
 
-// TestWhatIsNotTheCallersIsNotKept: a late result, an event, a note, what a
-// hook adds and what a hand-off says are folded as anything else is.
+// TestTheNoteOfAnApprovalIsKept: what a caller says with an approval is the
+// caller's, as a message is.
+func TestTheNoteOfAnApprovalIsKept(t *testing.T) {
+	for _, parked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the agent parked %v", parked), func(t *testing.T) {
+			fold := newFolding()
+			release := make(chan struct{})
+			deploy := agenttool.NewFunc("deploy", "", nil, func(context.Context, agenttool.Call) (agenttool.Result, error) {
+				return agenttool.Text("deployed"), nil
+			})
+			calls := []string{"deploy"}
+			if parked {
+				calls = []string{"work", "deploy"}
+			}
+			attached := 0
+			h := New(agentturn.Config{Model: &worksThenAsks{calls: calls}, Tools: []agenttool.Tool{backgroundWork(release, make(chan struct{})), deploy}, Tasks: true, Transform: fold.transform,
+				BeforeToolCall: func(_ context.Context, info agentturn.ToolCallInfo) (*agentturn.ToolDecision, error) {
+					if info.Call.Name != "deploy" {
+						return nil, nil
+					}
+					return &agentturn.ToolDecision{Action: agentturn.Defer, Reason: "deploys are asked"}, nil
+				}}, aliceAsks, WithEscalation(), WithRecorderFor(func(ctx context.Context, _ string, _ *agentturn.Agent) (context.Context, func(), error) {
+				attached++
+				return ctx, nil, nil
+			})).RequestHandler()
+			res, err := h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: userMessage(brief)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			close(release)
+			task := res.(*a2a.Task)
+			yes := a2a.NewMessageForTask(a2a.MessageRoleUser, task, ApprovalPart(Approval{CallID: waitingOn(t, task), Approve: true, Note: "only to staging"}))
+			if _, err := h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: yes}); err != nil {
+				t.Fatal(err)
+			}
+			if (attached == 1) != parked {
+				t.Errorf("%d agents, parked %v", attached, parked)
+			}
+			if _, told := fold.heard(); !slices.Equal(told, []string{brief, "The caller alice said: only to staging"}) {
+				t.Errorf("the folds were told to keep %q, want the brief and the note", told)
+			}
+		})
+	}
+}
+
+// TestWhatIsNotTheCallersIsNotKept: a late result, an event, what a hook adds
+// and what a hand-off says are folded as anything else is.
 func TestWhatIsNotTheCallersIsNotKept(t *testing.T) {
 	t.Run("a late result, an event and a hook's message", func(t *testing.T) {
 		release := make(chan struct{})
@@ -232,46 +277,6 @@ func TestWhatIsNotTheCallersIsNotKept(t *testing.T) {
 			t.Errorf("the folds were told to keep %q, want the brief alone", told)
 		}
 	})
-	for _, parked := range []bool{false, true} {
-		t.Run(fmt.Sprintf("an approval's note, the agent parked %v", parked), func(t *testing.T) {
-			fold := newFolding()
-			release := make(chan struct{})
-			deploy := agenttool.NewFunc("deploy", "", nil, func(context.Context, agenttool.Call) (agenttool.Result, error) {
-				return agenttool.Text("deployed"), nil
-			})
-			calls := []string{"deploy"}
-			if parked {
-				calls = []string{"work", "deploy"}
-			}
-			attached := 0
-			h := New(agentturn.Config{Model: &worksThenAsks{calls: calls}, Tools: []agenttool.Tool{backgroundWork(release, make(chan struct{})), deploy}, Tasks: true, Transform: fold.transform,
-				BeforeToolCall: func(_ context.Context, info agentturn.ToolCallInfo) (*agentturn.ToolDecision, error) {
-					if info.Call.Name != "deploy" {
-						return nil, nil
-					}
-					return &agentturn.ToolDecision{Action: agentturn.Defer, Reason: "deploys are asked"}, nil
-				}}, aliceAsks, WithEscalation(), WithRecorderFor(func(ctx context.Context, _ string, _ *agentturn.Agent) (context.Context, func(), error) {
-				attached++
-				return ctx, nil, nil
-			})).RequestHandler()
-			res, err := h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: userMessage(brief)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			close(release)
-			task := res.(*a2a.Task)
-			yes := a2a.NewMessageForTask(a2a.MessageRoleUser, task, ApprovalPart(Approval{CallID: waitingOn(t, task), Approve: true, Note: "only to staging"}))
-			if _, err := h.OnSendMessage(as("a-token"), &a2a.MessageSendParams{Message: yes}); err != nil {
-				t.Fatal(err)
-			}
-			if (attached == 1) != parked {
-				t.Errorf("%d agents, parked %v", attached, parked)
-			}
-			if _, told := fold.heard(); !slices.Equal(told, []string{brief}) {
-				t.Errorf("the folds were told to keep %q, want the brief alone", told)
-			}
-		})
-	}
 	t.Run("a hand-off's note", func(t *testing.T) {
 		fold := newFolding()
 		transfer := agenttool.NewFunc("transfer", "", nil, func(context.Context, agenttool.Call) (agenttool.Result, error) {

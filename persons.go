@@ -12,7 +12,8 @@ import (
 // served to others, which for it is what the person is to the first. They
 // are the user messages the loop appended from a prompt, a steer, a
 // follow-up or a delivery ([Agent.Deliver], [Agent.Accept]), a person's
-// steer a view forwarded among them, that came in under a trigger of
+// steer a view forwarded among them, or from what was said with an
+// approval or an answer to a question, that came in under a trigger of
 // kind [TriggerHuman], or [TriggerA2A] for a caller's, and
 // that the host did not compose, copy or hide. A message composed from
 // instruction layers, one marked [Copied] or [Hidden], and one whose

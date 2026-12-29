@@ -249,7 +249,11 @@
 // the status reaches the SDK settles too, since the conversation waits
 // on the task by then. One that comes earlier still, once the run stopped
 // for the caller's answer and before it let go, marks the task canceled,
-// waits for the run and settles what it left. a2a-go v0.3.15 hands a cancel
+// waits for the run and settles what it left. Once the run has ended with an
+// answer the task completes, though it may not say so yet: the cancel comes
+// too late, and its caller gets a2a.ErrTaskNotCancelable. One that came as the
+// run was answering stands: the task is canceled, and the answer, which the
+// record has, stays in the conversation. a2a-go v0.3.15 hands a cancel
 // that arrives while it holds the finished execution to that execution, whose
 // result is already input-required (the TODO in its local manager's
 // handleCancelWithConcurrentRun), and answers a2a.ErrTaskNotCancelable for a
@@ -401,8 +405,8 @@
 //
 // # Durability
 //
-// What the caller says is to the agent what a person's words are to the one
-// they talk to: a fold keeps it word for word, under compact's bound and
+// What the caller says, with an approval too, is to the agent what a person's
+// words are to the one they talk to: a fold keeps it word for word, under compact's bound and
 // total for a person's (agentturn.PersonMessages), over the tasks of the
 // conversation and through a hand-off. The executor marks the messages itself
 // and remembers them by hash while it lives, so what it holds grows with the

@@ -54,6 +54,9 @@ type Executor struct {
 	// run active, so a message on that task the SDK let through before
 	// the cancel does not run on the conversation the cancel settled.
 	canceled map[string]canceledMark
+	// answered holds the tasks whose run ended with an answer while their
+	// status is not written yet: a cancel comes too late for them.
+	answered map[a2a.TaskID]bool
 	waiting  memoryWaiting
 	// deliverBusy is [WithDeliverWhileBusy]; running holds the tasks
 	// whose run is in flight, and owed, by context ID, the steers a task
@@ -783,6 +786,20 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	defer tl.use(ctx, nil, nil)
 	out := e.relay(ctx, runCtx, cancel, reqCtx, q, agent, run, offered, rt, e.originsFor(ctx, runCtx, principal))
 	out.undecided = undecided
+	if r := out.end.Reason; out.writeErr == nil && (r == agentturn.ReasonDone || r == agentturn.ReasonStopped) {
+		if cl.answered() {
+			// Until the task's status is written, below, or the A2A server is
+			// given the error that fails the task.
+			defer cl.concluded()
+		} else {
+			// A cancel found the run as it answered, and has said that the
+			// task is canceled: so it is. The answer stays in the
+			// conversation, as it is on the record.
+			end := *out.end
+			end.Reason = agentturn.ReasonAborted
+			out.end = &end
+		}
+	}
 	tl.use(ctx, nil, nil)
 	if e.holdWatches {
 		// Read before closeTasks ends the watches still open.
@@ -1035,6 +1052,29 @@ func (c *claimed) free(park *parked) bool {
 	c.e.letGo(c.contextID)
 	delete(c.e.cancels, c.task)
 	return true
+}
+
+// answered notes that the task's run ended with an answer, which a cancel from
+// here on does not undo, until concluded. It reports false when a cancel came
+// before, which stands.
+func (c *claimed) answered() bool {
+	c.e.mu.Lock()
+	defer c.e.mu.Unlock()
+	if held := c.e.busy[c.contextID]; held != nil && held.canceled {
+		return false
+	}
+	if c.e.answered == nil {
+		c.e.answered = map[a2a.TaskID]bool{}
+	}
+	c.e.answered[c.task] = true
+	return true
+}
+
+// concluded ends what answered began: the task's end is with the A2A server.
+func (c *claimed) concluded() {
+	c.e.mu.Lock()
+	defer c.e.mu.Unlock()
+	delete(c.e.answered, c.task)
 }
 
 // takeOthers takes out of the registry the parks of the conversation's

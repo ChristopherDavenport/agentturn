@@ -21,6 +21,23 @@ versions may break the API.
   task goes on waiting for the same answer, its status saying
   `a2a.UndecidedText`, and the hook's error, which `Resume` returns under the new
   `ErrNotReleased`, goes to the a2a SDK's log and not to the caller.
+- Fixed: what a person says with an approval, or answering a question while a run
+  goes on, was not known as theirs, so a compaction could drop it. Such a note
+  now carries a trigger (`Note.Trigger`, its `item_end`): the `Resume`'s, or the
+  run's when that is the person's or an A2A caller's, or `human` when the answer
+  names a person on another run. What a policy or another model says has none, as
+  before.
+- Fixed: the late result of a task cancelled by an abort or by the host gave the
+  reason alone (`aborted`) and dropped what the task's owner said of its end, that
+  some of its work goes on, say. It gives both now, `aborted: <the owner's words>`,
+  in the late output, its frame and the ended record. The owner's words are
+  made one line and cut at 300 bytes.
+- Fixed (`front/a2a`): a cancel that came between a task's answer, already on the
+  record and in the conversation, and the task's `completed` said that the task
+  was canceled. The task completes, and the caller gets
+  `a2a.ErrTaskNotCancelable`, as one whose cancel comes a moment later does.
+  One that finds the run just before stands: the task says canceled and nothing
+  after it, where it could go on to say `completed` or `failed`.
 - Fixed: two `Agent.Resume` calls at once could both run a call that both
   approved. The one that comes second, when the calls were answered or changed
   after it read them, returns `ErrNotPending` and runs nothing.

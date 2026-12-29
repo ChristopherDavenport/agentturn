@@ -112,6 +112,8 @@ type lease struct {
 	ending    bool
 	canceling a2a.TaskID
 	task      a2a.TaskID
+	// canceled says that a cancel found the task's run before it had answered.
+	canceled bool
 }
 
 // take claims the conversation, which is free. e.mu is held.

@@ -161,6 +161,8 @@ func TestALateResultHeldAtTheCloseIsQueued(t *testing.T) {
 // was to be cancelled, by the agent before the close or by the close itself.
 func TestCloseTasksOfACancelledTask(t *testing.T) {
 	refuse := errors.New("not taken")
+	// 29 bytes and then two a rune: the cut at 300 falls inside one.
+	bounded := "aborted: the deploy goes on   still:  " + strings.Repeat("é", 135) + "…"
 	for _, tc := range []struct {
 		name string
 		// aborted cancels the task before the close, and ends has the close
@@ -174,6 +176,21 @@ func TestCloseTasksOfACancelledTask(t *testing.T) {
 	}{
 		{name: "aborted, ends a moment later", aborted: true, cancel: func(t *closingTask) error {
 			time.AfterFunc(50*time.Millisecond, func() { t.end(agenttool.TaskCancelled) })
+			return nil
+		}, reason: []string{"cancelled: aborted"}, queued: []string{"cancelled aborted"}},
+		{name: "aborted, and its owner says more", aborted: true, cancel: func(t *closingTask) error {
+			t.st.Message = "the deploy it began goes on"
+			t.end(agenttool.TaskCancelled)
+			return nil
+		}, reason: []string{"cancelled: aborted: the deploy it began goes on"}, queued: []string{"cancelled aborted: the deploy it began goes on"}},
+		{name: "aborted, and its owner says much, over lines", aborted: true, cancel: func(t *closingTask) error {
+			t.st.Message = "the deploy goes on\r\n\tstill:\u2028 " + strings.Repeat("é", 400)
+			t.end(agenttool.TaskCancelled)
+			return nil
+		}, reason: []string{"cancelled: " + bounded}, queued: []string{"cancelled " + bounded}},
+		{name: "aborted, and its owner gives the reason back", aborted: true, cancel: func(t *closingTask) error {
+			t.st.Message = CancelReasonAborted
+			t.end(agenttool.TaskCancelled)
 			return nil
 		}, reason: []string{"cancelled: aborted"}, queued: []string{"cancelled aborted"}},
 		{name: "aborted, but completes", aborted: true, cancel: func(t *closingTask) error {

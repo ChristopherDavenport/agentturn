@@ -1156,7 +1156,9 @@ The resume then runs as follows, and its source is `resume`:
 2. The outputs of the answers that carry one are appended with their
    item events, then the notes of those answers, each in its
    answerer's voice: a user message for an answer by `human` or by
-   nobody, a developer message for one by `policy` or `agent`.
+   nobody, a developer message for one by `policy` or `agent`. The
+   `item_end` of a person's note carries the resume's trigger, so it is
+   known as the person's words.
 3. The approved calls run as **one batch before the first turn**, with
    the decision hook skipped because the decision has been made, except
    for a call pending as `undispatched`: nothing decided it, so the hook
@@ -2713,6 +2715,11 @@ it.
   under the rules of now, for a resume and for a call accepted when asked
   during a run; without it nothing changes. The Go binding adds
   `Config.BeforeRelease` and `ErrNotReleased`.
+- **Resume.** The `item_end` of a note a person gives with an approval, or
+  with an answer to a question asked during a run, carries a trigger, as one
+  given with an output does: the resume's, the run's, or `human` where the
+  answer names a person and the run is not theirs. One that a policy or
+  another model gives with an approval or such an answer carries none.
 
 ## Changes in draft 0.11
 

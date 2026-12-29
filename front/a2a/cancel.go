@@ -16,7 +16,9 @@ import (
 // Cancel aborts the task's run, if one is active, and marks the task
 // canceled at once. It then waits for the run to let go of the
 // conversation: one that had just stopped for its caller's answer left a
-// question the cancel came too late to stop, which is settled as below.
+// question the cancel came too late to stop, which is settled as below. One
+// that has just answered completes its task: the cancel writes nothing, and the
+// caller is told that the task could not be canceled.
 //
 // With no run active, a task its last run left input-required has its
 // calls pending in the conversation, and a caller that gives the task up
@@ -59,6 +61,12 @@ func (e *Executor) Cancel(ctx context.Context, reqCtx *a2asrv.RequestContext, q 
 		}
 		if wait == nil {
 			break
+		}
+		if wait.answered {
+			// Its answer is on the record and in the conversation, so the
+			// task completes, and the A2A server tells the caller of the
+			// cancel that it could not be canceled.
+			return nil
 		}
 		// The task's run is ending, its park is still to be ended, or the
 		// conversation's is ending: the cancel waits, and claims again. The
@@ -137,7 +145,13 @@ func (e *Executor) markCanceled(contextID string, task a2a.TaskID, now time.Time
 // cancelWait is what a cancel waits on before it claims again: free is
 // closed when the conversation is let go of, and ended, nil without a
 // park of the task, when that park has ended.
-type cancelWait struct{ free, ended <-chan struct{} }
+//
+// answered says instead that the task's run has ended with an answer: there
+// is nothing to cancel or to wait for, and the run writes the task's end.
+type cancelWait struct {
+	free, ended <-chan struct{}
+	answered    bool
+}
 
 // claimCancel returns the cancel of the task's run when one is active, with
 // the wait for that run to let go of the conversation.
@@ -155,11 +169,15 @@ type cancelWait struct{ free, ended <-chan struct{} }
 func (e *Executor) claimCancel(contextID string, task a2a.TaskID) (context.CancelFunc, func(), *parked, *cancelWait) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.answered[task] {
+		return nil, nil, nil, &cancelWait{answered: true}
+	}
 	if cancel := e.cancels[task]; cancel != nil {
 		// The run's own claim, which it has for as long as its cancel is
 		// registered: a cancel may name another context, or none.
 		for _, held := range e.busy {
 			if held.task == task {
+				held.canceled = true
 				return cancel, nil, nil, &cancelWait{free: held.done}
 			}
 		}
