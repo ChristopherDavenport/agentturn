@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -110,10 +111,13 @@ func Of(a *agentturn.Agent) []Task {
 
 // Tools are the three tools over the tasks list gives, called for each call of
 // theirs with its context: those that run, and of those that ended as many as the
-// harness keeps, each task once. Tools remembers how far each task's output was read,
-// so the agents that read apart have each their own.
+// harness keeps, each task once. Tools remembers how far each handle's output was
+// read, so two tasks are read apart though their calls and IDs are the same; one
+// handle listed to two readers is read once between them, so give those each
+// their own Tools. A handle of a type that cannot be compared is read from the
+// start of what its owner keeps each time.
 func Tools(list func(context.Context) []Task) []agenttool.Tool {
-	return (&reader{list: list, reads: map[readKey]offset{}}).tools()
+	return (&reader{list: list, reads: map[readKey][]offset{}}).tools()
 }
 
 func (r *reader) tools() []agenttool.Tool {
@@ -140,12 +144,12 @@ type reader struct {
 	list func(context.Context) []Task
 
 	mu    sync.Mutex
-	reads map[readKey]offset
+	reads map[readKey][]offset
 }
 
 type readKey struct{ call, id string }
 
-// offset is how far the output of a task was read.
+// offset is how far the output of a task was read, through the handle task.
 type offset struct {
 	task agenttool.Task
 	to   int64
@@ -164,21 +168,46 @@ func over(t agenttool.Task) bool {
 	}
 }
 
+// same reports whether a and b are one handle. Handles of a type that cannot be
+// compared are never told to be.
+func same(a, b agenttool.Task) bool {
+	return comparableTask(a) && comparableTask(b) && a == b
+}
+
+func comparableTask(t agenttool.Task) bool { return reflect.ValueOf(t).Comparable() }
+
 func (r *reader) readTo(t Task) int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.reads[t.key()].to
+	for _, o := range r.reads[t.key()] {
+		if same(o.task, t.Task) {
+			return o.to
+		}
+	}
+	return 0
 }
 
 func (r *reader) read(t Task, to int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for k, o := range r.reads {
-		if over(o.task) {
+	for k, of := range r.reads {
+		if of = slices.DeleteFunc(of, func(o offset) bool { return over(o.task) }); len(of) == 0 {
 			delete(r.reads, k)
+		} else {
+			r.reads[k] = of
 		}
 	}
-	r.reads[t.key()] = offset{t.Task, max(to, r.reads[t.key()].to)}
+	if !comparableTask(t.Task) {
+		return
+	}
+	k := t.key()
+	for i, o := range r.reads[k] {
+		if same(o.task, t.Task) {
+			r.reads[k][i].to = max(o.to, to)
+			return
+		}
+	}
+	r.reads[k] = append(r.reads[k], offset{t.Task, to})
 }
 
 // find is the task id names: by its whole ID, by the ID of the call that started

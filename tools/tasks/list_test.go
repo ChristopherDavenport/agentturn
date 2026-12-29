@@ -219,9 +219,11 @@ func TestAReadGivesTheOwnersNames(t *testing.T) {
 func TestOffsetsOfEndedTasksAreDropped(t *testing.T) {
 	r := readerOf()
 	for i := range 5 {
-		r.read(Task{Task: ended(fmt.Sprint(i), "", agenttool.TaskCompleted, "")}, 3)
+		w := ended(fmt.Sprint(i), "", agenttool.TaskCompleted, "")
+		r.read(Task{Task: &w}, 3)
 	}
-	r.read(Task{Task: working("runs", "", "")}, 3)
+	w := working("runs", "", "")
+	r.read(Task{Task: &w}, 3)
 	if len(r.reads) != 1 {
 		t.Errorf("%d offsets are kept, want the running task's", len(r.reads))
 	}

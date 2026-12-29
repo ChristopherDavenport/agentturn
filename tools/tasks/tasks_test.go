@@ -21,7 +21,7 @@ import (
 
 // readerOf is a reader of the tasks.
 func readerOf(all ...Task) *reader {
-	return &reader{list: func(context.Context) []Task { return all }, reads: map[readKey]offset{}}
+	return &reader{list: func(context.Context) []Task { return all }, reads: map[readKey][]offset{}}
 }
 
 // run calls r's tool name with args and returns its output, or "ERR " and its
@@ -217,6 +217,41 @@ func TestTaskOutputOfAnEndedTaskReadsNone(t *testing.T) {
 				t.Errorf("read the output %d times, want %d", reads, c.reads)
 			}
 		})
+	}
+}
+
+// uncomparable is a task handle of a type no two values of can be compared.
+type uncomparable struct {
+	written
+	_ []int
+}
+
+// TestHowFarATaskWasReadIsOfItsHandle pins that two tasks of one call ID and one
+// ID, two agents' behind one tool set, are each read from their own start and on
+// from there; and that a handle that cannot be compared is read from its start
+// each time, so nothing of it is taken for read.
+func TestHowFarATaskWasReadIsOfItsHandle(t *testing.T) {
+	mine := written{status: agenttool.TaskWorking, kept: "from a", total: 6}
+	theirs := written{status: agenttool.TaskWorking, kept: "from b, which wrote more", total: 24}
+	var task agenttool.Task
+	tools := Tools(func(context.Context) []Task {
+		return []Task{{CallID: "call_1", Tool: "background", Task: task}}
+	})
+	for i, read := range []struct {
+		task agenttool.Task
+		want string
+	}{
+		{mine, "\nfrom a"},
+		{theirs, "\nfrom b, which wrote more"},
+		{mine, "\n[no new output]"},
+		{theirs, "\n[no new output]"},
+		{uncomparable{written: mine}, "\nfrom a"},
+		{uncomparable{written: mine}, "\nfrom a"},
+	} {
+		task = read.task
+		if got := runOf(t, tools, OutputTool, outputArgs{ID: "call_1"}); !strings.HasSuffix(got, read.want) {
+			t.Errorf("read %d = %q, want it to end %q", i, got, read.want)
+		}
 	}
 }
 
