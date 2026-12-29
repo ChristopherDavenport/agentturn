@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.68 - 2026-12-29
 
 - **Breaking.** The module requires Go 1.26 (was 1.25), as openresponses
   does from v0.0.28. A module that requires this one has to declare Go 1.26
