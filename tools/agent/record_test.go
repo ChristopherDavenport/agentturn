@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/ChristopherDavenport/agenttool"
@@ -82,5 +83,34 @@ func TestWithRecordContinuesOnlyTheKeyedChild(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A restored child whose BeforeRelease fails runs nothing, and the model reads
+// neither the hook's words nor, when the call was cancelled, that rules failed.
+func TestARestoredChildsFailedReleaseSaysNothingOfTheHook(t *testing.T) {
+	fc := &openresponses.FunctionCall{CallID: "c1", Name: "lookup", Arguments: `{}`}
+	pending := []agentturn.PendingCall{{Call: fc}}
+	for _, cancelled := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cfg := agentturn.Config{Name: "child", Model: &echo.Adapter{}, BeforeRelease: func(context.Context, *agentturn.RunEnd, []agentturn.Answer) ([]agentturn.Answer, func(*agentturn.RunEnd), error) {
+			if cancelled {
+				cancel()
+			}
+			return nil, nil, errors.New("rules file /etc/secret.json")
+		}}
+		tool := New(cfg, WithRecord(func(context.Context, agenttool.Call, agentturn.Config) (*Record, error) {
+			return &Record{RunID: "run_1", Pending: pending, Answers: []agentturn.Answer{agentturn.Approve("c1")},
+				Options: []agentturn.Option{agentturn.WithTranscript(agentturn.Transcript{openresponses.UserText("hi"), fc}), agentturn.WithPending(pending)}}, nil
+		}))
+		_, err := tool.Execute(ctx, agenttool.Call{ID: "call_1", Args: json.RawMessage(`{"input":"hi"}`), IdempotencyKey: "k"})
+		want := agentturn.ErrNotReleased
+		if cancelled {
+			want = context.Canceled
+		}
+		if !errors.Is(err, want) || strings.Contains(err.Error(), "secret") {
+			t.Errorf("cancelled %v: err = %v, want %v and nothing of the hook's", cancelled, err, want)
+		}
 	}
 }

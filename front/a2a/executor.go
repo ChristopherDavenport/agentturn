@@ -769,7 +769,7 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 				return &agentturn.RunEnd{Reason: agentturn.ReasonAborted, Err: context.Cause(ctx)}, nil
 			}
 			// Nothing ran: the task waits on, as before the answer.
-			log.Error(ctx, "agentturn: Config.BeforeRelease failed; the task waits for its answer again", err)
+			log.Error(ctx, "agentturn: Config.BeforeRelease failed; the task waits for its answer again", err, "task", reqCtx.TaskID, "context", reqCtx.ContextID)
 			undecided = UndecidedText
 			return &agentturn.RunEnd{Reason: agentturn.ReasonInputRequired, Pending: agent.State().Pending}, nil
 		}
