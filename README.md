@@ -30,7 +30,7 @@ that feeds prompts in and consumes events out, or a subscriber.
 go get github.com/ChristopherDavenport/agentturn
 ```
 
-Go 1.25 or later.
+Go 1.26 or later.
 
 ## A tool, a loop, an agent
 

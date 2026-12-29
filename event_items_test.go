@@ -165,7 +165,7 @@ func TestAGapIsItsOwnItemWithItsOwnOffer(t *testing.T) {
 			t.Errorf("gap = %+v, want 2 dropped", gap)
 		}
 		if !strings.Contains(offers[gapAt], "[2 earlier event(s)") || !strings.Contains(offers[gapAt+1], `id "ez"`) {
-			t.Errorf("offers = %q", offers)
+			t.Errorf("offers = %v", offers)
 		}
 	})
 }
@@ -203,11 +203,11 @@ func TestAnEventItemIsNeverSentWithoutItsOffer(t *testing.T) {
 		offers := offersOf(t, req)
 		for i, it := range req.Input {
 			if isEventItem(it) && offers[i] == "" {
-				t.Errorf("item %d (%s) of the revised request has no offer; offers %q", i, it.ItemType(), offers)
+				t.Errorf("item %d (%s) of the revised request has no offer; offers %v", i, it.ItemType(), offers)
 			}
 		}
 		if len(offers) != 2 {
-			t.Errorf("offers = %q, want the gap's and the event's", offers)
+			t.Errorf("offers = %v, want the gap's and the event's", offers)
 		}
 	})
 	t.Run("a quarantined event is not sent", func(t *testing.T) {
@@ -222,7 +222,7 @@ func TestAnEventItemIsNeverSentWithoutItsOffer(t *testing.T) {
 		g.prompt(t, "again")
 		req := lastRequest(g.model)
 		if slices.ContainsFunc(req.Input, isEventItem) || len(offersOf(t, req)) != 0 {
-			t.Errorf("the request holds %v with offers %q, want the event left out", typesOf(req.Input), offersOf(t, req))
+			t.Errorf("the request holds %v with offers %v, want the event left out", typesOf(req.Input), offersOf(t, req))
 		}
 	})
 	t.Run("a transform that rebuilds the transcript", func(t *testing.T) {
@@ -308,7 +308,7 @@ func TestSeededOriginsGiveTheSameOfferBytes(t *testing.T) {
 	before := lastRequest(g.model)
 	want := offersOf(t, before)
 	if len(want) != 2 {
-		t.Fatalf("offers = %q, want the gap's and the event's", want)
+		t.Fatalf("offers = %v, want the gap's and the event's", want)
 	}
 	triggers := ItemTriggers{}
 	var transcript Transcript
@@ -347,7 +347,7 @@ func TestSeededOriginsGiveTheSameOfferBytes(t *testing.T) {
 	}
 	got := offersOf(t, lastRequest(model))
 	if len(got) != len(want) {
-		t.Fatalf("seeded offers = %q, want %q", got, want)
+		t.Fatalf("seeded offers = %v, want %v", got, want)
 	}
 	for at, text := range want {
 		if got[at] != text {
