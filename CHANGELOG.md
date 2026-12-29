@@ -26,6 +26,14 @@ versions may break the API.
   of and their tasks' last statuses are saved, so that the stores can be closed.
   `Executor` has the method `Cleanup`, which a2a-go calls, for that. The card names the origin a request reached, or `ServerOptions.URL`, which
   `CheckURL` checks.
+- Added (`session`): the package `a2arecord`. Its `Recover`, called before a
+  `front/a2a` server over a `FileStore` serves, has a conversation whose turn
+  was cut by a kill go on from what its session's record has of it, each call
+  that was cut answered with `CutText`. Nothing is taken from a session that
+  holds a run which is not its caller's, a person's who resumed it say, ended
+  or not: the error names the conversation. The `session` module requires
+  `front/a2a` for it; a program that imports `session` alone builds nothing of
+  A2A.
 - Changed (`front/a2a`): `Executor.RequestHandler` keeps the tasks with the
   conversations when their store has a method `Tasks() a2asrv.TaskStore`. An
   `a2asrv.WithTaskStore` among its options goes before that.

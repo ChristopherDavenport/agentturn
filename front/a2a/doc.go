@@ -162,7 +162,9 @@
 // transcript still comes from the [ConversationStore], which drops
 // the calls an aborted or failed run left unanswered while the session
 // keeps them as cut off, so the store is the conversation's source and
-// the session its record.
+// the session its record. After a kill, Recover of package
+// agentturn/session/a2arecord puts the turn that was cut back into a
+// [FileStore] from its conversation's session.
 //
 // # Authentication
 //
