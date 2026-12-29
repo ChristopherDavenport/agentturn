@@ -1,4 +1,4 @@
-github.com/ChristopherDavenport/agenttool v0.0.51 h1:KGB6AsSbHKy6ZWEqJoAQciPQuiYoMYLrIVA3G0cILYU=
-github.com/ChristopherDavenport/agenttool v0.0.51/go.mod h1:1WlPeLpFgYhIAOqOfEGucI5OiCsxv0EnFvRNgfr19oQ=
-github.com/ChristopherDavenport/openresponses v0.0.27 h1:FkZprJqp745qupMn5puj3LB71amkOB6IpBwCSA+3eXM=
-github.com/ChristopherDavenport/openresponses v0.0.27/go.mod h1:oZT6GCySXw3+vL5LzrJrRI5qagBumqvwDZdp6Kr++a8=
+github.com/ChristopherDavenport/agenttool v0.0.52 h1:U8I5fxtRwsz8qIPIhF7EWMQf747ISFkIbSdkHyf2E5U=
+github.com/ChristopherDavenport/agenttool v0.0.52/go.mod h1:HA4bdT/zAW/UCWwKB+ATRYaCWYhzB7XSvTo0x6q9+N8=
+github.com/ChristopherDavenport/openresponses v0.0.28 h1:kpJC5vTPAeSoSQ6fH3qi2DHedbtbLvzshk0ECoKiuko=
+github.com/ChristopherDavenport/openresponses v0.0.28/go.mod h1:u38lR6g+XePqREBBwsCPqaspY/cqHzsgj857Pd4OCQs=

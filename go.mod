@@ -1,8 +1,8 @@
 module github.com/ChristopherDavenport/agentturn
 
-go 1.25
+go 1.26
 
 require (
-	github.com/ChristopherDavenport/agenttool v0.0.51
-	github.com/ChristopherDavenport/openresponses v0.0.27
+	github.com/ChristopherDavenport/agenttool v0.0.52
+	github.com/ChristopherDavenport/openresponses v0.0.28
 )
