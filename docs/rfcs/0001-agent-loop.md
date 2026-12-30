@@ -1581,10 +1581,14 @@ event. Reports made right after an event MUST stop after a bounded
 number of passes, whoever's accepts are owed, so that a subscriber
 whose accepts read as from elsewhere, queued on every report under a
 context of its own, cannot stall the run; what is left is reported at
-the run's next event. An idle agent reports it at the start
-of the next run. A host that must not lose an input therefore writes
-it before queueing it rather than from the event, and a subscriber's
-error cannot refuse the item; an error on a report delivered between
+the run's next event. An idle agent with calls pending reports
+it at once, since no run takes it before they are answered; a
+subscriber's error on that report ends the next run at its first
+event, with the calls still pending. An idle agent with nothing
+pending reports it at the start of the next run. The report follows
+the accept, so a host that must not lose an input writes it before
+queueing it rather than from the event, and a subscriber's error
+cannot refuse the item; an error on a report delivered between
 the run's events ends the run at its next event, as one on a report
 delivered ahead of that event does, unless that event is the run's
 end, when nothing is left to end and the error is dropped.

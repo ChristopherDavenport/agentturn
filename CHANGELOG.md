@@ -9,10 +9,20 @@ versions may break the API.
 
 ### Fixed
 
+- An input the agent accepts while it is idle with calls pending, as while
+  an approval waits, is reported as `queued` at once and not at the next
+  run's start, so a recording host has it on record: a background task's
+  result, a message steered or delivered to the agent itself, an event. A
+  process that died during an approval lost them; a task's result came
+  back as one that "did not reach this conversation". A subscriber now
+  hears `queued` with no run ID while the agent is idle. A report that
+  fails then ends the next run at its first event, with the calls still
+  pending, and `WaitForTasks` returns once the reports are made. An idle
+  agent with nothing pending, or with no subscriber, is as before.
 - (`session`) A task's result is no longer lost without a word when the
   process dies after the task's ended record and before its late output was
-  written, between the two writes or while the output waited behind an
-  approval: the record read the task as over, so no resume looked for it.
+  written, between the two writes or while the output waited in memory:
+  the record read the task as over, so no resume looked for it.
   `Resume` now queues, once, a late output for the call saying that the task
   ended, with the record's reason, and that its result did not reach the
   conversation. It claims no cause, its late status is the one the reason
@@ -24,7 +34,8 @@ versions may break the API.
   The record cannot tell some cases from a death, so these are **reported
   though nothing died**, once each:
   - a task whose owner answered the close's cancel as failed or lost;
-  - a result dropped with `DropQueued` before anything wrote it;
+  - a result dropped with `DropQueued` while it waited after a terminating
+    result, where nothing had written it;
   - a task a host ended with a record of its own, as one telling another agent
     of the result does.
 

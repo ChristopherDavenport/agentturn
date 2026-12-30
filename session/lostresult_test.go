@@ -127,6 +127,8 @@ type lostRig struct {
 	calls   callsModel
 	// lost has a resumed task's tool say it no longer has it.
 	lost bool
+	// watch, when set, hears each event before the recorder does.
+	watch func(context.Context, agentturn.Event) error
 }
 
 func newLostRig(t *testing.T, mode string) *lostRig {
@@ -181,7 +183,12 @@ func (r *lostRig) tools() []agenttool.Tool {
 	gate := agenttool.NewFunc("gate", "gate", params, func(context.Context, agenttool.Call) (agenttool.Result, error) {
 		return agenttool.Text("through"), nil
 	})
-	return []agenttool.Tool{work, gate}
+	stop := agenttool.NewFunc("stop", "stop", params, func(context.Context, agenttool.Call) (agenttool.Result, error) {
+		res := agenttool.Text("stopping")
+		res.Terminate = true
+		return res, nil
+	})
+	return []agenttool.Tool{work, gate, stop}
 }
 
 func (r *lostRig) agent(rec *session.Recorder, opts ...agentturn.Option) *agentturn.Agent {
@@ -193,6 +200,9 @@ func (r *lostRig) agent(rec *session.Recorder, opts ...agentturn.Option) *agentt
 			}
 			return nil, nil
 		}}, opts...)
+	if r.watch != nil {
+		a.Subscribe(r.watch)
+	}
 	rec.Attach(a)
 	return a
 }
@@ -390,10 +400,10 @@ func TestALostResultIsToldThoughNothingDied(t *testing.T) {
 			text:   "The task ended (lost: gone), but its result did not reach this conversation.",
 		},
 		{
-			// The result waits in memory behind an approval, and is dropped
-			// before anything wrote it.
+			// The result waits in memory after a terminating result, for the
+			// host's next run, and is dropped before anything wrote it.
 			name:  "a result dropped before it was written",
-			calls: callsModel{"work", "gate"},
+			calls: callsModel{"work", "stop"},
 			run: func(r *lostRig) {
 				rec, a := r.start()
 				r.far.complete()
@@ -498,11 +508,32 @@ func TestNoLostResultWhereNoneIsOwed(t *testing.T) {
 		ctx := agenttool.ContextWithRecorder(agenttool.WithCall(r.ctx, agenttool.Call{ID: "call_work"}), rec.RecordFunc())
 		r.must(agenttool.WriteRecord(ctx, b))
 	}
+	// droppedWaiting lets the task end while a call waits on approval, and
+	// drops its result through drop.
+	droppedWaiting := func(drop func(*session.Recorder, *agentturn.Agent) (openresponses.Items, error)) func(*lostRig) {
+		return func(r *lostRig) {
+			r.calls = callsModel{"work", "gate"}
+			rec, a := r.start()
+			r.far.complete()
+			r.must(a.WaitForTasks(r.ctx))
+			dropped, err := drop(rec, a)
+			r.must(err)
+			if len(dropped) != 1 {
+				r.t.Fatalf("dropped %d items, want the late result", len(dropped))
+			}
+		}
+	}
 	for _, tc := range []struct {
 		name string
 		mode string
 		run  func(*lostRig)
 	}{
+		{name: "dropped as an approval waited", mode: "far", run: droppedWaiting(func(rec *session.Recorder, a *agentturn.Agent) (openresponses.Items, error) {
+			return rec.Control(a).DropQueued(context.Background())
+		})},
+		{name: "dropped on the agent as an approval waited", mode: "far", run: droppedWaiting(func(_ *session.Recorder, a *agentturn.Agent) (openresponses.Items, error) {
+			return a.DropQueued(context.Background())
+		})},
 		{name: "the close cancelled the agent's own task", mode: "own", run: func(r *lostRig) {
 			_, a := r.start()
 			_, err := a.CloseTasks(r.ctx)

@@ -1133,10 +1133,12 @@ const (
 // accepted can tell an item it was given from one a run produced. It
 // belongs to no run: it is delivered under the delivery barrier after
 // the accept, by a run in flight without waiting for its next event
-// (#302) and by an idle agent at the next run's start, which is why it
-// is not the accept itself and a subscriber's error cannot refuse the
-// item. A subscriber's error on a report made between the run's events
-// ends the run at its next event.
+// (#302), by an agent idle with calls pending at once, and by one idle
+// with nothing pending at the next run's start, which is why it is not
+// the accept itself and a subscriber's error cannot refuse the item. A
+// subscriber's error on a report made between the run's events ends the
+// run at its next event, and on one made while calls were pending, the
+// next run at its first.
 //
 // RunID names the run that was in flight when the item was accepted,
 // from the moment it was started, and is empty when the agent was idle

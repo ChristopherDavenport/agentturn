@@ -238,6 +238,8 @@ type Agent struct {
 	// outside the run's events, which the run's next event returns,
 	// ending the run as an error on a report ahead of it would.
 	queuedErr error
+	// reporting is set while drainQueued delivers the reports it took.
+	reporting bool
 	// steered is closed by a steer and replaced when the steer queue is
 	// drained, so a tool's batch hears a steer made during it.
 	steered chan struct{}
@@ -1431,7 +1433,6 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 	// behind still has to be written.
 	subCtx := context.WithoutCancel(context.WithValue(ctx, inRunKey{a}, runID))
 	a.events = subCtx
-	a.queuedErr = nil
 
 	return func() (*RunEnd, error) {
 		ctx := context.WithValue(ctx, inRunKey{a}, runID)
@@ -1500,6 +1501,9 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 		}
 		a.mu.Unlock()
 		kick()
+		// What was accepted as the run ended, past its last report, is
+		// reported now if the agent waits on calls.
+		a.reportQueued()
 
 		if end.Reason == ReasonError {
 			return end, end.Err
@@ -1515,10 +1519,11 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 // and [Agent.FollowUp] accepted since the last event are reported
 // first, so an item is always announced before anything it produces.
 //
-// Outside a run only a question delivers, asked by a call that
-// outlived its run or sent to a new subscriber, and neither from a
-// subscriber, so a subscriber never waits on a barrier it is itself
-// holding: steering from inside an event queues the item and returns.
+// Outside a run a question delivers, asked by a call that outlived its
+// run or sent to a new subscriber, and the queued reports of an agent
+// waiting on calls ([Agent.queuedOwed]), none from a subscriber, so a
+// subscriber never waits on a barrier it is itself holding: steering
+// from inside an event queues the item and returns.
 func (a *Agent) deliver(ctx context.Context, ev Event) (err error) {
 	a.emitMu.Lock()
 	defer func() {
@@ -1527,8 +1532,12 @@ func (a *Agent) deliver(ctx context.Context, ev Event) (err error) {
 		}
 	}()
 	a.mu.Lock()
-	qerr := a.queuedErr
-	a.queuedErr = nil
+	var qerr error
+	// An error of a report made while the agent waited is the next run's
+	// to tell: a question asked between runs leaves it.
+	if a.running {
+		qerr, a.queuedErr = a.queuedErr, nil
+	}
 	a.mu.Unlock()
 	if _, last := ev.(*RunEnd); qerr != nil && !last {
 		// A queued report made outside the run's events failed: the
@@ -1549,7 +1558,16 @@ func (a *Agent) deliver(ctx context.Context, ev Event) (err error) {
 		// Nothing follows the run's end, so what a subscriber accepted
 		// while it was being delivered is reported now rather than
 		// waiting for a run that may never come.
-		return a.drainQueued(ctx)
+		err := a.drainQueued(ctx)
+		if err != nil {
+			// With calls pending the next run is told.
+			a.mu.Lock()
+			if len(a.pending) > 0 {
+				a.queuedErr = err
+			}
+			a.mu.Unlock()
+		}
+		return err
 	}
 	return nil
 }
@@ -1563,7 +1581,13 @@ func (a *Agent) drainQueued(ctx context.Context) error {
 	a.mu.Lock()
 	evs := a.queued
 	a.queued, a.queuedOutside = nil, 0
+	a.reporting = true
 	a.mu.Unlock()
+	defer func() {
+		a.mu.Lock()
+		a.reporting = false
+		a.mu.Unlock()
+	}()
 	for _, ev := range evs {
 		if err := a.dispatch(ctx, ev); err != nil {
 			return err
@@ -1572,14 +1596,15 @@ func (a *Agent) drainQueued(ctx context.Context) error {
 	return nil
 }
 
-// reportQueued reports the items accepted since the last event, for a
-// run in flight, when no event is being delivered: a quiet tool raises
-// none, and a host showing what it accepted would otherwise show a
-// steer typed while the tool runs only once it ends (#302). A delivery
-// under way reports them as it lets the barrier go ([Agent.unlockEmit]),
-// and a subscriber's own accept is always reported so, since its
-// delivery holds the barrier. An idle agent's wait for the next run's
-// start. Called with neither a.mu nor a.emitMu held.
+// reportQueued reports the items accepted since the last event, when
+// they are owed outside a run's events ([Agent.queuedOwed]) and no event
+// is being delivered: a quiet tool raises none, and a host showing what
+// it accepted would otherwise show a steer typed while the tool runs
+// only once it ends (#302), and an agent waiting on an approval none
+// until it is answered. A delivery under way reports them as it lets the
+// barrier go ([Agent.unlockEmit]), and a subscriber's own accept is
+// always reported so, since its delivery holds the barrier. Called with
+// neither a.mu nor a.emitMu held.
 //
 // The caller takes the barrier only when it is free, which a
 // subscriber's never is, and hands it to a goroutine that reports: the
@@ -1598,16 +1623,20 @@ func (a *Agent) reportQueued() {
 	}()
 }
 
-// flushQueued is one pass of drainQueued for a run in flight, under the
-// run's context, and reports whether it delivered anything. A
-// subscriber's error is kept for the run's next event. The caller holds
-// a.emitMu.
+// flushQueued is one pass of drainQueued outside a run's events, under
+// the run's context, or with no run in flight the context of an event
+// that belongs to none, and reports whether it delivered anything. A
+// subscriber's error is kept for the run's next event, the next run's
+// first when none is in flight. The caller holds a.emitMu.
 func (a *Agent) flushQueued() bool {
 	a.mu.Lock()
-	ctx, owed := a.events, a.queuedOwed()
+	ctx, running, owed := a.events, a.running, a.queuedOwed()
 	a.mu.Unlock()
 	if !owed {
 		return false
+	}
+	if !running {
+		ctx = a.eventContext()
 	}
 	if err := a.drainQueued(ctx); err != nil {
 		a.mu.Lock()
@@ -1617,12 +1646,18 @@ func (a *Agent) flushQueued() bool {
 	return true
 }
 
-// queuedOwed reports, with a.mu held, whether a run in flight has
-// accepts to report outside its events: none once its run_end is
-// delivered, whose own delivery reports what is left, and none after
-// a report failed, which the run's next event answers.
+// queuedOwed reports, with a.mu held, whether there are accepts to
+// report outside a run's events. A run in flight has them until its
+// run_end is delivered, whose own delivery reports what is left. An idle
+// agent waiting on pending calls has them while it has a subscriber to
+// tell: no run takes them before the calls are answered, and a host that
+// records must not hold them in memory until then. An idle agent with
+// nothing pending keeps them for the next run's start. None are owed
+// after a report failed, which the next event of a run answers.
 func (a *Agent) queuedOwed() bool {
-	return a.running && !a.runEnded && len(a.queued) > 0 && a.queuedErr == nil && a.events != nil
+	inRun := a.running && !a.runEnded && a.events != nil
+	waiting := !a.running && len(a.pending) > 0 && len(a.subs) > 0
+	return (inRun || waiting) && len(a.queued) > 0 && a.queuedErr == nil
 }
 
 // dispatch updates state from the event and calls every subscriber in
@@ -1789,9 +1824,12 @@ func (a *Agent) flushReplay(id int, fn func(context.Context, Event) error) {
 // subscriber's call from another's, so a steer made from elsewhere
 // while a report is delivered waits so too: a host whose input must be
 // reported at once queues it with [Agent.Queue], whose context tells
-// it from a subscriber's, the one it was handed. An idle agent reports it at the start of
-// the next run, so a host that must not lose an input writes it before
-// calling here rather than from the event. A run in flight takes it unless it is past its last drain,
+// it from a subscriber's, the one it was handed. An agent idle with
+// calls pending reports it at once too, since no run takes it before
+// they are answered; one idle with nothing pending reports it at the
+// start of the next run. The report follows the accept, so a host that
+// must not lose an input writes it before calling here rather than from
+// the event. A run in flight takes it unless it is past its last drain,
 // after its final turn_end or once it has decided to stop, when it
 // waits for the next run like an item steered into an idle agent; a
 // host whose input arrives on its own time and must reach the model
@@ -2381,8 +2419,8 @@ func (a *Agent) drainFollowUp() []TurnInput {
 //
 // A [Agent.Deliver] or [Delivery] waiting on dropped items is settled
 // with [ErrDropped] and starts no run. An item whose [Queued] report
-// has not been delivered yet, one queued into an idle agent, is never
-// reported. When anything was dropped, a [QueueDropped] event carrying
+// has not been delivered yet, one queued into an idle agent with nothing
+// pending among them, is never reported. When anything was dropped, a [QueueDropped] event carrying
 // it is delivered to the subscribers, at once or, from inside a
 // delivery, right after the event being delivered, as
 // [QuarantineAdded] is, so a view showing the queue clears it; an error
