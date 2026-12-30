@@ -6647,7 +6647,11 @@ func (w *writer) queued(ctx context.Context, e *agentturn.Queued) error {
 	}
 	// A delivery under way had already taken the event of an input
 	// dropped since: it arrives after the drop was written, and before
-	// the drop's own report.
+	// the drop's own report. An event the drop withdrew never arrives,
+	// and nothing here tells the two apart: should the very same item be
+	// queued again, not through the recorder, and its event come before
+	// the drop's report, that event is taken for the dropped one and the
+	// input has no queued entry until a run appends it.
 	for _, in := range w.dropsAhead {
 		if in.awaiting && in.item == e.Item {
 			in.awaiting = false
