@@ -12,9 +12,9 @@ versions may break the API.
 - `session`: a process that stopped between a response's items and its
   `response` entry left a record with no entry for that response. `Resume`, and
   `ChildRecord` for a child's session, now write the failed `response` entry a
-  live failure of the call leaves, before the run's end, with no request hash
-  and an `agentturn:unhashed` entry saying why. The transcript and the pending
-  calls are as they were. A session an earlier release closed stays as it is.
+  live failure of the call leaves, before the run's end, with no request hash,
+  its error saying why. The transcript and the pending calls are as they were.
+  A session an earlier release closed stays as it is.
   The docs no longer say the context algorithm strips a failed response's items:
   they are left out of that response's own request context only.
 

@@ -185,7 +185,7 @@ func readCut(t *testing.T, s *agentsession.Session) cutRecord {
 // TestADeadCutRecordsWhatALiveCutDoes: a response cut by a process that
 // died between its items and its entry reads, once resumed, as one cut
 // by a stream error while the process lived, but for the request hash,
-// which is not known, and the entry that says so.
+// which is not known.
 func TestADeadCutRecordsWhatALiveCutDoes(t *testing.T) {
 	secondCall := func(_ string, e agentsession.Entry) bool {
 		it, ok := e.(*agentsession.ItemEntry)
@@ -201,7 +201,7 @@ func TestADeadCutRecordsWhatALiveCutDoes(t *testing.T) {
 		// what it streams and completes as the process dies at die.
 		live, dead     [][]string
 		die            func() func(string, agentsession.Entry) bool
-		child          bool
+		child, copied  bool
 		items, pending []string
 	}{
 		{
@@ -245,16 +245,38 @@ func TestADeadCutRecordsWhatALiveCutDoes(t *testing.T) {
 			items:   []string{"user", "call c1", "call c2"},
 			pending: []string{"c1 undispatched", "c2 undispatched"},
 		},
+		{
+			// The copied placeholder output is the first the model
+			// counts, so its own first turn is the second.
+			name: "in a child opened with its parent's conversation",
+			live: [][]string{nil, {"c1", "c2"}}, dead: [][]string{nil, {"c1", "c2"}},
+			child: true, copied: true,
+			items:   []string{"user", "call PARENT", "output PARENT", "user", "call c1", "call c2"},
+			pending: []string{"c1 undispatched", "c2 undispatched"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var live, dead cutRecord
 			var s *agentsession.Session
 			if tc.child {
-				live, _ = cutChild(t, cutModel{turns: tc.live, fail: true}, false)
-				dead, s = cutChild(t, cutModel{turns: tc.dead}, true)
+				// The parent's call has an ID the echo adapter makes,
+				// another at each run.
+				unname := func(r cutRecord, parentCall string) cutRecord {
+					for i := range r.items {
+						r.items[i] = strings.Replace(r.items[i], parentCall, "PARENT", 1)
+					}
+					return r
+				}
+				l, liveCall := cutChild(t, cutModel{turns: tc.live, fail: true}, nil, tc.copied)
+				live = unname(readCut(t, l), liveCall)
+				var deadCall string
+				s, deadCall = cutChild(t, cutModel{turns: tc.dead}, atResponse(1), tc.copied)
+				dead = unname(readCut(t, s), deadCall)
 			} else {
-				live, _ = cutRoot(t, cutModel{turns: tc.live, fail: true}, nil)
-				dead, s = cutRoot(t, cutModel{turns: tc.dead}, tc.die())
+				l := cutRoot(t, cutModel{turns: tc.live, fail: true}, nil)
+				live = readCut(t, l)
+				s = cutRoot(t, cutModel{turns: tc.dead}, tc.die())
+				dead = readCut(t, s)
 			}
 
 			for name, got := range map[string]cutRecord{"live": live, "dead": dead} {
@@ -265,43 +287,69 @@ func TestADeadCutRecordsWhatALiveCutDoes(t *testing.T) {
 					t.Errorf("%s: pending = %v, want %v", name, got.pending, tc.pending)
 				}
 			}
-			// The one entry a dead cut has beside a live one's: why it
-			// has no hash.
-			i := slices.Index(dead.kinds, "custom "+UnhashedNS)
-			if i < 0 || i+1 >= len(dead.kinds) || dead.kinds[i+1] != "response failed" {
-				t.Fatalf("dead: kinds = %v, want an unhashed entry before the response", dead.kinds)
-			}
-			if got := slices.Delete(slices.Clone(dead.kinds), i, i+1); !slices.Equal(got, live.kinds) {
-				t.Errorf("kinds: dead %v, live %v", got, live.kinds)
+			if !slices.Equal(dead.kinds, live.kinds) {
+				t.Errorf("kinds: dead %v, live %v", dead.kinds, live.kinds)
 			}
 			r := dead.response
 			if r.RequestHash != "" || r.Usage != nil || r.LatencyMS != 0 || r.Attempts != 0 || r.Model != "" {
 				t.Errorf("dead: response = %+v, want nothing said of the lost request", r)
 			}
-			if r.Error == nil || r.Error.Message != cutResponseReason || r.Error.Type != live.response.Error.Type {
+			if r.Error == nil || r.Error.Message != cutResponseError || r.Error.Type != live.response.Error.Type {
 				t.Errorf("dead: error = %+v", r.Error)
 			}
 			if !strings.HasPrefix(live.response.RequestHash, HashPrefix) {
 				t.Errorf("live: hash = %q", live.response.RequestHash)
 			}
-			failed := 0
-			for _, e := range s.Entries() {
-				if r, ok := e.(*agentsession.ResponseEntry); ok && r.Status == openresponses.ResponseStatusFailed {
-					failed++
-				}
-			}
-			if failed != 1 {
-				t.Errorf("failed response entries = %d, want 1", failed)
+			if n := failedResponses(s); n != 1 {
+				t.Errorf("failed response entries = %d, want 1", n)
 			}
 		})
 	}
+}
+
+// TestACutChildWritesNoResponseForCopiedItems: a child that died before
+// an item of its own, holding only what it copied from its parent, one
+// of whose items a response of the parent's produced, gets no response
+// entry: no response of the child's session envelopes a copy.
+func TestACutChildWritesNoResponseForCopiedItems(t *testing.T) {
+	ownItem := func(_ string, e agentsession.Entry) bool {
+		it, ok := e.(*agentsession.ItemEntry)
+		return ok && it.ResponseID != ""
+	}
+	s, _ := cutChild(t, cutModel{turns: [][]string{nil, {"c1"}}}, ownItem, true)
+	copied, ended := 0, false
+	for _, e := range s.Entries() {
+		switch v := e.(type) {
+		case *agentsession.ItemEntry:
+			if v.CopiedFrom != nil {
+				copied++
+			}
+		case *agentsession.ResponseEntry:
+			t.Errorf("response entry %+v in a child with no item of its own", v)
+		case *agentsession.RunEntry:
+			ended = ended || v.Phase == agentsession.RunEnd && v.Ref == cutOffRef
+		}
+	}
+	if copied != 3 || !ended {
+		t.Errorf("copied items = %d, cut run closed = %v; want 3 and true", copied, ended)
+	}
+}
+
+func failedResponses(s *agentsession.Session) int {
+	n := 0
+	for _, e := range s.Entries() {
+		if r, ok := e.(*agentsession.ResponseEntry); ok && r.Status == openresponses.ResponseStatusFailed {
+			n++
+		}
+	}
+	return n
 }
 
 // cutRoot prompts an agent whose record dies at die, or lives when die
 // is nil. A dead record is resumed by a process that dies before the
 // run's end, by one that finishes, and by a third that has nothing to
 // write.
-func cutRoot(t *testing.T, m cutModel, die func(string, agentsession.Entry) bool) (cutRecord, *agentsession.Session) {
+func cutRoot(t *testing.T, m cutModel, die func(string, agentsession.Entry) bool) *agentsession.Session {
 	t.Helper()
 	ctx := context.Background()
 	store := &deadStore{Store: agentsession.NewMemoryStore(), die: die}
@@ -314,7 +362,7 @@ func cutRoot(t *testing.T, m cutModel, die func(string, agentsession.Entry) bool
 	_, _ = a.Prompt(ctx, openresponses.UserText("go"))
 	detach()
 	if die == nil {
-		return readCut(t, s), s
+		return s
 	}
 	store.revive(atRunEnd)
 	if _, _, err := Resume(ctx, store, s.ID()); err == nil {
@@ -332,13 +380,14 @@ func cutRoot(t *testing.T, m cutModel, die func(string, agentsession.Entry) bool
 		t.Errorf("a second resume appended %d entries", len(s.Entries())-n)
 	}
 	verifyAllUnhashed(t, s, 1)
-	return readCut(t, s), s
+	return s
 }
 
-// cutChild is cutRoot for the child session of an agent tool's call: the
-// child's run is closed by the call run again, through
-// [Recorder.ChildRecord].
-func cutChild(t *testing.T, m cutModel, die bool) (cutRecord, *agentsession.Session) {
+// cutChild is cutRoot for the child session of an agent tool's call,
+// which it returns with the call's ID: the child's run is closed by the
+// call run again, through [Recorder.ChildRecord]. With copied, the child
+// opens with its parent's conversation.
+func cutChild(t *testing.T, m cutModel, die func(string, agentsession.Entry) bool, copied bool) (*agentsession.Session, string) {
 	t.Helper()
 	ctx := context.Background()
 	store := &deadStore{Store: agentsession.NewMemoryStore()}
@@ -350,12 +399,21 @@ func cutChild(t *testing.T, m cutModel, die bool) (cutRecord, *agentsession.Sess
 	inChild := func(at func(string, agentsession.Entry) bool) func(string, agentsession.Entry) bool {
 		return func(id string, e agentsession.Entry) bool { return id != root && at(id, e) }
 	}
-	if die {
-		store.die = inChild(atResponse(1))
+	if die != nil {
+		store.die = inChild(die)
 	}
 	child := func(rec *Recorder) agenttool.Tool {
 		cfg := agentturn.Config{Name: "child", Description: "calls", Model: m, ModelName: "m", Tools: []agenttool.Tool{upper}}
-		return agent.New(cfg, agent.WithObserver(rec.Observe), agent.WithRunContext(rec.ChildContext), agent.WithRecord(rec.ChildRecord))
+		opts := []agent.Option{agent.WithObserver(rec.Observe), agent.WithRunContext(rec.ChildContext), agent.WithRecord(rec.ChildRecord)}
+		if copied {
+			type taskArgs struct {
+				Input string `json:"input"`
+			}
+			opts = append(opts, agent.WithCallConfig(func(_ context.Context, a taskArgs, parent agentturn.Transcript, cfg agentturn.Config) (agentturn.Config, openresponses.Items, error) {
+				return cfg, append(append(openresponses.Items(nil), parent...), openresponses.UserText("the task")), nil
+			}))
+		}
+		return agent.New(cfg, opts...)
 	}
 	callID := ""
 	cfg := agentturn.Config{Model: &echo.Adapter{}, ModelName: "m", Tools: []agenttool.Tool{child(rec)},
@@ -375,9 +433,8 @@ func cutChild(t *testing.T, m cutModel, die bool) (cutRecord, *agentsession.Sess
 		}
 		return cs
 	}
-	if !die {
-		cs := open()
-		return readCut(t, cs), cs
+	if die == nil {
+		return open(), callID
 	}
 	// The first process to run the call again dies before the child's
 	// run end; the second closes it, and dies before the child goes on.
@@ -408,6 +465,5 @@ func cutChild(t *testing.T, m cutModel, die bool) (cutRecord, *agentsession.Sess
 			t.Fatal("the child's run was not reached")
 		}
 	}
-	cs := open()
-	return readCut(t, cs), cs
+	return open(), callID
 }

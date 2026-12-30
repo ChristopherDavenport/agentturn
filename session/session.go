@@ -922,8 +922,10 @@ const ForkBaseMember = "agentturn:fork_base"
 // has the cause it names; a recorder seeded from a path, by [Resume] or
 // [Recorder.Rebase], takes up the cause the path last named. A
 // response whose stream never named it, whose items then read as its
-// input, gets one too, with a reason of its own. It never contributes
-// an item, and Session.Verify never reads it.
+// input, gets one too, with a reason of its own. The failed response
+// written for one a process died recording has no hash and no such
+// entry: its error says why. The entry never contributes an item, and
+// Session.Verify never reads it.
 const UnhashedNS = "agentturn:unhashed"
 
 // Unhashed is the data of an [UnhashedNS] custom entry.
@@ -956,10 +958,9 @@ const unhashedReason = "the request's input differs from the input the recorded 
 // stream never named it, so its items read as its input.
 const unnamedReason = "the response named no ID, so the items it produced read as its input"
 
-// cutResponseReason is the error of the failed response entry written
-// for a response whose process stopped before recording it, and the
-// reason of the [Unhashed] that entry is written under.
-const cutResponseReason = "the process ended while the response was being recorded"
+// cutResponseError is the error of the failed response entry written
+// for a response whose process stopped before recording it.
+const cutResponseError = "the process ended while the response was being recorded"
 
 // ResponseIDMember is the member of a custom entry, beside the item
 // that is its data, that marks an item of the agent's transcript the
@@ -2342,8 +2343,8 @@ func (r *Recorder) CompactOptions() []compact.Option {
 // list is the segment's. A response whose items the run holds with no
 // response entry after them, the process having stopped between the
 // two, first gets the failed one a live failure leaves, with no request
-// hash and an [UnhashedNS] entry before it; its items stay in the
-// transcript and its calls pending. The inputs queued on the path and not yet
+// hash; its items stay in the transcript and its calls pending. The
+// inputs queued on the path and not yet
 // appended are queued again after it, so the run end does not close
 // them; [Recorder.Requeue] hands them to the agent. Resume is for the
 // one process continuing the session: a second one writing it while the
@@ -3555,14 +3556,12 @@ func (w *writer) closeOpenRun(ctx context.Context, s *agentsession.Session, reas
 	if cut {
 		if id := unrecordedResponse(s.Path(s.Leaf())); id != "" {
 			// What the request held is not known here, so the entry
-			// carries no hash, and says why as any such entry does.
-			if err := w.noteUnhashed(ctx, &Unhashed{Reason: cutResponseReason}); err != nil {
-				return err
-			}
+			// carries no hash; its error says why, so no [UnhashedNS]
+			// entry does.
 			entry := &agentsession.ResponseEntry{
 				ResponseID: id,
 				Status:     openresponses.ResponseStatusFailed,
-				Error:      errorPayload(errors.New(cutResponseReason)),
+				Error:      errorPayload(errors.New(cutResponseError)),
 			}
 			if _, err := w.append(ctx, entry); err != nil {
 				return err
