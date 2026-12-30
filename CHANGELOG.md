@@ -5,6 +5,19 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+### Fixed
+
+- `session`: a process that stopped between a response's items and its
+  `response` entry left a record with no entry for that response. `Resume`, and
+  `ChildRecord` for a child's session, now write the failed `response` entry a
+  live failure of the call leaves, before the run's end, with no request hash
+  and an `agentturn:unhashed` entry saying why. The transcript and the pending
+  calls are as they were. A session an earlier release closed stays as it is.
+  The docs no longer say the context algorithm strips a failed response's items:
+  they are left out of that response's own request context only.
+
 ## v0.0.70 - 2026-12-29
 
 - Added (`front/a2a`): `OpenFileStore`, a `ConversationStore` in files of one

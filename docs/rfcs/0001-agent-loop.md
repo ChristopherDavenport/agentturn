@@ -2280,8 +2280,10 @@ else, as agentsession RFC 0001 has it: on resuming a session a crash
 cut off, with `error` and a `ref` naming the cut; on a rewind into the
 run, and on a fork whose base is inside it, with `interrupted` and a
 `ref` naming the rewind or the fork. The inputs the closed run owed are
-queued again after its end. The loop is not involved: a run it is
-running is never open to anyone else.
+queued again after its end. A crash between a response's items and its
+`response` entry is closed as a live failure of the call would have
+been: the failed `response` entry first, with no request hash. The loop
+is not involved: a run it is running is never open to anyone else.
 
 A **rewind** of a recorded agent moves the record's leaf to an entry
 and replaces the agent's transcript, pending calls, owed notes and
