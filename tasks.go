@@ -50,7 +50,7 @@ const (
 const taskOutputKeep = 64 << 10
 
 // maxSaid is how many bytes are kept of what another owner says of the end of a
-// task the agent cancelled.
+// task the agent cancelled, and of why one could not be found again.
 const maxSaid = 300
 
 // heldRetry is how long the agent waits before delivering a late result
@@ -67,11 +67,19 @@ const (
 	seekFor   = 5 * time.Minute
 )
 
-// What the state of a task not found again says.
-const (
-	seekingMessage   = "its owner could not be reached; trying again"
-	unreachedMessage = "its owner was not reached, and the work may go on"
-)
+// unreachedMessage is what is said of a task cancelled before it was found
+// again.
+const unreachedMessage = "it was not found again, and the work may go on"
+
+// errSaid is why a task could not be found again, in the tool's words or its
+// owner's: one line, and no more than maxSaid.
+func errSaid(err error) string { return clip(flat(err.Error()), maxSaid) }
+
+// seekingSaid is what the state of a task looked for says, err being what the
+// latest try answered.
+func seekingSaid(err error) string {
+	return "it could not be found again, trying again: " + errSaid(err)
+}
 
 // ErrTasksClosed is the error of a task started after
 // [Agent.CloseTasks], and of an [Agent.ResumeTask] made after it.
@@ -487,11 +495,15 @@ func (ts *agentTasks) watch(lt *liveTask) {
 		case <-ts.closed.Done():
 			if !ts.endsAtClose(lt) {
 				lt.endAsking()
-				ts.forget(lt)
-				// Its tries stop, when it is still not found.
+				// Its tries stop, when it is still not found, and a record
+				// one is writing is waited for: the host may let go of the
+				// session once the close returns. Before forget, so that a
+				// close whose context is done waits for it too.
 				if s, ok := lt.task.(*soughtTask); ok {
 					s.leave()
+					s.flush()
 				}
+				ts.forget(lt)
 				return
 			}
 		}
@@ -1194,6 +1206,11 @@ func (a *Agent) CloseTasks(ctx context.Context) ([]KeptTask, error) {
 // a CloseTasks the agent has let go of the tasks it left running, and no later
 // CloseTasksFunc cancels them.
 //
+// A task not found again since a resume ([Agent.ResumeTask]) that ends reports
+// true for is recorded as cancelled all the same, in words that say it was not
+// found: its owner has not been told, and only a try still out that finds it
+// cancels it.
+//
 // Experimental: agenttool RFC 0002.
 func (a *Agent) CloseTasksFunc(ctx context.Context, ends func(KeptTask) bool) ([]KeptTask, error) {
 	eerr := a.CloseEvents(ctx)
@@ -1252,17 +1269,23 @@ func (a *Agent) CloseTasksFunc(ctx context.Context, ends func(KeptTask) bool) ([
 // contexts that have ctx's values and not its end. Found, it is that
 // task: [Agent.Tasks] then gives the tool's own handle. An answer of
 // agenttool.ErrTaskLost loses it, and so do five minutes from the first
-// failure: its ended record and late result then say that its owner could
-// not be reached and that it may still run there. A try still out at that
-// time has its context cancelled; the context of a try that found the
-// task never is. Cancelled while not found, it ends as cancelled at once,
-// and a try that finds it all the same cancels what it found, telling
-// [Config.OnWatchError] if that is refused. [Agent.CloseTasks] leaves it
-// as it leaves a task of another owner, to be looked for at the next
-// resume. [Agent.WaitForTasks] waits for it as for any task, so as long
-// as the five minutes while its owner stays away. A tool may therefore be
-// asked for one task more than once, and should return an error wrapping
-// agenttool.ErrTaskLost only when the task is gone.
+// failure: its ended record and late result then say that it could not be
+// found again and may still be running at its owner. Until then its state's
+// message, and at the end those two, carry what the latest try answered, one
+// line and cut at 300 bytes. A try still out at that time has its context
+// cancelled; the context of a try that found the task never is. Cancelled
+// while not found, it ends as cancelled at once, and a try that finds it all
+// the same cancels what it found, telling [Config.OnWatchError] if that is
+// refused. [Agent.CloseTasks] leaves it as it leaves a task of another owner,
+// to be looked for at the next resume; [Agent.CloseTasksFunc] records one that
+// ends reports true for as cancelled, though its owner was not told.
+// [Agent.WaitForTasks] waits for it as for any task, so as long as the five
+// minutes while it is not found.
+//
+// A tool may therefore be asked for one task more than once. It should write
+// its started record only once it has the task, and return an error wrapping
+// agenttool.ErrTaskLost only when the task is gone. A record a try writes after
+// the task ended unfound, or was left by the close, is dropped.
 //
 // The records are written with ctx's values, and [Config.ToolRecorder]
 // when it is set. ResumeTask returns [ErrTasksClosed] after
@@ -1399,9 +1422,10 @@ type soughtTask struct {
 	// over is closed once the looking is, and done once the task has ended
 	// or this handle stopped following it.
 	over, done chan struct{}
-	// records is held across each background record a try writes, so none
-	// follows the ended record.
-	records sync.Mutex
+	// records is full while a try writes a background record, so that none
+	// follows the ended record or the close's return. A channel and not a
+	// mutex, so that waiting for it is a wait testing/synctest sees.
+	records chan struct{}
 
 	mu    sync.Mutex
 	phase seekPhase
@@ -1410,6 +1434,8 @@ type soughtTask struct {
 	state agenttool.TaskState
 	// stop cancels the context of the try that is out, nil with none.
 	stop context.CancelFunc
+	// expiry gives up a try still out after a cancel, when its time comes.
+	expiry *time.Timer
 	// last is the error of the latest try that answered.
 	last error
 	// cancelled is the context of the Cancel made while seeking.
@@ -1422,7 +1448,8 @@ func (a *Agent) seekTask(ctx context.Context, tool agenttool.Tool, started agent
 	now := time.Now()
 	s := &soughtTask{
 		id: started.ID, over: make(chan struct{}), done: make(chan struct{}), last: first,
-		state: agenttool.TaskState{ID: started.ID, Status: agenttool.TaskWorking, Message: seekingMessage, Created: now, Updated: now},
+		records: make(chan struct{}, 1),
+		state:   agenttool.TaskState{ID: started.ID, Status: agenttool.TaskWorking, Message: seekingSaid(first), Created: now, Updated: now},
 	}
 	s.ctx = context.WithoutCancel(ctx)
 	if fn, ok := agenttool.RecorderFrom(s.ctx); ok {
@@ -1443,19 +1470,20 @@ func (a *Agent) seekTask(ctx context.Context, tool agenttool.Tool, started agent
 }
 
 // gate is fn, dropping the background records written once the task ended
-// without being found: a started record after its ended one would have the
-// next resume look for it again.
+// without being found or was left by the close: a started record after its
+// ended one would have the next resume look for it again, and after the close
+// the host may no longer hold the session.
 func (s *soughtTask) gate(fn agenttool.RecordFunc) agenttool.RecordFunc {
 	return func(ctx context.Context, rec *agenttool.Record) error {
 		if rec == nil || rec.NS != agenttool.BackgroundNS {
 			return fn(ctx, rec)
 		}
-		s.records.Lock()
-		defer s.records.Unlock()
+		s.records <- struct{}{}
+		defer func() { <-s.records }()
 		s.mu.Lock()
-		ended := s.phase == seekCancelled || s.phase == seekLost
+		over := s.phase == seekCancelled || s.phase == seekLost || s.phase == seekLeft
 		s.mu.Unlock()
-		if ended {
+		if over {
 			return nil
 		}
 		return fn(ctx, rec)
@@ -1464,12 +1492,13 @@ func (s *soughtTask) gate(fn agenttool.RecordFunc) agenttool.RecordFunc {
 
 // flush waits for a record a try is writing.
 func (s *soughtTask) flush() {
-	s.records.Lock()
-	defer s.records.Unlock()
+	s.records <- struct{}{}
+	<-s.records
 }
 
 // seek tries until the task is found, lost, cancelled or left.
 func (s *soughtTask) seek() {
+	until := time.Now().Add(seekFor)
 	deadline := time.NewTimer(seekFor)
 	defer deadline.Stop()
 	for wait := seekFirst; ; wait = min(2*wait, seekMost) {
@@ -1500,13 +1529,33 @@ func (s *soughtTask) seek() {
 		case <-deadline.C:
 			s.giveUp()
 			return
+		case <-s.over:
+			// Cancelled or left, or the try ended the looking itself:
+			// nothing more to wait for here. The try tells took when
+			// it is back.
+			s.bound(until)
+			return
 		}
+	}
+}
+
+// bound has a try still out after a cancel given up at until all the same.
+// One left by the close has had its context cancelled.
+func (s *soughtTask) bound(until time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stop != nil {
+		s.expiry = time.AfterFunc(time.Until(until), s.stop)
 	}
 }
 
 // took is told what a try returned.
 func (s *soughtTask) took(task agenttool.Task, err error) {
 	s.mu.Lock()
+	if s.expiry != nil {
+		s.expiry.Stop()
+		s.expiry = nil
+	}
 	// The try is back. The context of one that found the task is never
 	// cancelled: the task may live on it.
 	if s.stop != nil && err != nil {
@@ -1534,6 +1583,7 @@ func (s *soughtTask) took(task agenttool.Task, err error) {
 		s.lose(err)
 	default:
 		s.last = err
+		s.state.Message, s.state.Updated = seekingSaid(err), time.Now()
 	}
 	s.mu.Unlock()
 }
@@ -1544,13 +1594,13 @@ func (s *soughtTask) giveUp() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.phase == seekSeeking {
-		last := s.last.Error()
+		last := errSaid(s.last)
 		if s.stop != nil {
 			last = "the last try did not answer, the one before it: " + last
 		}
 		// The last error is words alone: an ErrTaskDetached in it must not
 		// make this a handle that stopped following.
-		s.lose(fmt.Errorf("%w: agentturn: its owner could not be reached for %s, and it may still be running there: %s", agenttool.ErrTaskLost, seekFor, last))
+		s.lose(fmt.Errorf("%w: agentturn: it could not be found again for %s, and it may still be running at its owner: %s", agenttool.ErrTaskLost, seekFor, last))
 	}
 	if s.stop != nil {
 		s.stop()

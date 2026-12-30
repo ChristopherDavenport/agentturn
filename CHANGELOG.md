@@ -15,10 +15,13 @@ versions may break the API.
   too, `ResumeTask` returns as before, lists the task as working, and asks the
   tool for it again in the background, after a second and then twice as long
   each time, at most 30 seconds apart, for five minutes. Found, it is the task
-  it was. Not found in that time, it is lost, saying that its owner could not be
-  reached and that it may still run there. `Agent.WaitForTasks` waits for it, so
-  it may take those five minutes. A tool may be asked for one task more than
-  once.
+  it was. Not found in that time, it is lost, saying that it could not be found
+  again and may still be running at its owner. Its state's message carries the
+  latest error. `Agent.WaitForTasks` waits for it, so it may take those five
+  minutes. `CloseTasks` leaves it for the next resume; `CloseTasksFunc` records
+  it as cancelled when `ends` says so, though its owner was not told. A tool may
+  be asked for one task more than once, and should write its started record only
+  once it has the task.
 - Fixed (`tools/a2a`): the tool's `ResumeTask` returned
   `agenttool.ErrTaskLost` for any failure to read the task, such as an agent
   that could not be reached. It does so now only when the agent answers that it

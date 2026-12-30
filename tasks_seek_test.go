@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -21,8 +22,8 @@ import (
 var errAway = errors.New("connection refused")
 
 const (
-	seekCancelRecord = "call ended task t cancelled: its owner was not reached, and the work may go on"
-	seekCloseRecord  = "call ended task t cancelled: session closed: its owner was not reached, and the work may go on"
+	seekCancelRecord = "call ended task t cancelled: it was not found again, and the work may go on"
+	seekCloseRecord  = "call ended task t cancelled: session closed: it was not found again, and the work may go on"
 	seekStarted      = "call started task t"
 )
 
@@ -220,7 +221,7 @@ func TestResumeTaskLooksAgainForAnOwnerAway(t *testing.T) {
 			t.Fatalf("the task is not listed; records %q", r.log.list())
 		}
 		st, err := held.State(context.Background())
-		if err != nil || st.ID != "t" || st.Status != agenttool.TaskWorking || st.Err != nil || st.Message != "its owner could not be reached; trying again" {
+		if err != nil || st.ID != "t" || st.Status != agenttool.TaskWorking || st.Err != nil || st.Message != "it could not be found again, trying again: connection refused" {
 			t.Fatalf("state = %+v, %v; want working, not found yet", st, err)
 		}
 		r.records(t)
@@ -299,7 +300,7 @@ func TestResumeTaskOwnerAwayTooLong(t *testing.T) {
 				if got := r.owner.tries(); !slices.Equal(got, want) {
 					t.Errorf("tries at %v, want %v", got, want)
 				}
-				words := "agentturn: its owner could not be reached for 5m0s, and it may still be running there: " + tc.says
+				words := "agentturn: it could not be found again for 5m0s, and it may still be running at its owner: " + tc.says
 				l := next(t, r.results, "the lost task")
 				if l.State.Status != agenttool.TaskFailed || !errors.Is(l.State.Err, agenttool.ErrTaskLost) || errors.Is(l.State.Err, agenttool.ErrTaskDetached) || !strings.HasSuffix(l.State.Message, words) {
 					t.Errorf("late = %+v, want lost saying %q", l.State, words)
@@ -417,7 +418,7 @@ func TestResumeTaskCancelledBeforeFound(t *testing.T) {
 			t.Fatal(err)
 		}
 		st, _ := held.State(context.Background())
-		if !isClosed(held.Done()) || st.Status != agenttool.TaskCancelled || st.Message != "its owner was not reached, and the work may go on" {
+		if !isClosed(held.Done()) || st.Status != agenttool.TaskCancelled || st.Message != "it was not found again, and the work may go on" {
 			t.Errorf("done %v, state %+v; want cancelled at once", isClosed(held.Done()), st)
 		}
 		l := next(t, r.results, "the cancelled task")
@@ -484,6 +485,10 @@ func TestResumeTaskFoundAfterTheCancel(t *testing.T) {
 				}
 				if !slices.Equal(told, want) {
 					t.Errorf("told %q, want %q", told, want)
+				}
+				pass(10 * time.Minute)
+				if err := r.owner.ctx(2).Err(); err != nil {
+					t.Errorf("the context of the try that found the task, later: %v", err)
 				}
 				// The record written before the cancel is kept, the one
 				// after it dropped.
@@ -665,6 +670,175 @@ func TestResumeTaskHeldHandleGivesTheFoundOnes(t *testing.T) {
 		if text, next, about := read(); text != "printed" || next != 7 || about != "a deploy" {
 			t.Errorf("found: output %q to %d, about %q", text, next, about)
 		}
+	})
+}
+
+// seekRunning says a goroutine is still looking for a task.
+func seekRunning() bool {
+	buf := make([]byte, 1<<20)
+	return strings.Contains(string(buf[:runtime.Stack(buf, true)]), "(*soughtTask).seek(")
+}
+
+// A cancel or a close ends the looking at once, a try still out or not. The try
+// left out by a cancel is given up when its time comes, as any.
+func TestResumeTaskStopsLookingWithATryOut(t *testing.T) {
+	for _, cancelled := range []bool{true, false} {
+		t.Run(fmt.Sprint("cancelled=", cancelled), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := newSeekRig(t, nil, func(ctx context.Context, n int) (agenttool.Task, error) {
+					if n == 1 {
+						return nil, errAway
+					}
+					<-ctx.Done()
+					return nil, ctx.Err()
+				})
+				held := r.resume(t, context.Background())
+				pass(2 * time.Second)
+				if !seekRunning() {
+					t.Fatal("nothing is looking with the try out")
+				}
+				if cancelled {
+					if err := held.Cancel(context.Background()); err != nil {
+						t.Fatal(err)
+					}
+				} else if _, err := r.a.CloseTasks(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if seekRunning() {
+					t.Error("still looking")
+				}
+				if !cancelled {
+					if r.owner.ctx(2).Err() == nil {
+						t.Error("the close did not give up the try")
+					}
+					return
+				}
+				// Five minutes from the first failure, at 0.
+				pass(5*time.Minute - 3*time.Second)
+				if err := r.owner.ctx(2).Err(); err != nil {
+					t.Errorf("the try was given up early: %v", err)
+				}
+				pass(2 * time.Second)
+				if r.owner.ctx(2).Err() == nil {
+					t.Error("the hung try was never given up")
+				}
+			})
+		})
+	}
+}
+
+// A try that pays its context no heed, and writes its started record after the
+// close returned: the host may no longer hold the session.
+func TestResumeTaskRecordAfterTheClose(t *testing.T) {
+	for _, ends := range []bool{false, true} {
+		t.Run(fmt.Sprint("ends=", ends), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				far := newFarTask()
+				r := newSeekRig(t, far, func(ctx context.Context, n int) (agenttool.Task, error) {
+					if n == 1 {
+						return nil, errAway
+					}
+					time.Sleep(9 * time.Second)
+					startedRecord(ctx)
+					return far, nil
+				})
+				r.resume(t, context.Background())
+				pass(2 * time.Second)
+				if _, err := r.a.CloseTasksFunc(context.Background(), func(KeptTask) bool { return ends }); err != nil {
+					t.Fatal(err)
+				}
+				var want []string
+				if ends {
+					want = []string{seekCloseRecord}
+				}
+				r.records(t, want...)
+				// The record and the return are 8s after the close.
+				pass(time.Minute)
+				r.records(t, want...)
+				r.noMore(t)
+			})
+		})
+	}
+}
+
+// A record a try is writing as the tasks close is waited for, and no other:
+// one queued behind it is dropped. A close whose context ends meanwhile waits
+// for it too.
+func TestResumeTaskCloseWaitsForARecordBeingWritten(t *testing.T) {
+	for _, ends := range []bool{false, true} {
+		t.Run(fmt.Sprint("context ends=", ends), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				far := newFarTask()
+				r := newSeekRig(t, far, func(ctx context.Context, n int) (agenttool.Task, error) {
+					if n == 1 {
+						return nil, errAway
+					}
+					go startedRecord(ctx)
+					startedRecord(ctx)
+					return far, nil
+				}, func(c *Config) {
+					write := c.ToolRecorder
+					c.ToolRecorder = func(ctx context.Context, rec *agenttool.Record) error {
+						time.Sleep(10 * time.Second)
+						return write(ctx, rec)
+					}
+				})
+				r.resume(t, context.Background())
+				// One second into the write the try at 1s makes.
+				pass(2 * time.Second)
+				limit := time.Minute
+				if ends {
+					limit = time.Second
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), limit)
+				defer cancel()
+				since := time.Now()
+				_, err := r.a.CloseTasks(ctx)
+				if ends != errors.Is(err, context.DeadlineExceeded) || !ends && err != nil {
+					t.Errorf("close: %v", err)
+				}
+				if d := time.Since(since); d != 9*time.Second {
+					t.Errorf("the close waited %s, want the 9s left of the write", d)
+				}
+				r.records(t, seekStarted)
+				pass(time.Minute)
+				r.records(t, seekStarted)
+			})
+		})
+	}
+}
+
+// The state says what the latest try answered, one line and clipped, and so
+// does the end.
+func TestResumeTaskSaysTheLatestError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		refused := errors.New("401\nunauthorized " + strings.Repeat("x", 400))
+		r := newSeekRig(t, nil, func(_ context.Context, n int) (agenttool.Task, error) {
+			if n == 1 {
+				return nil, errAway
+			}
+			return nil, refused
+		})
+		held := r.resume(t, context.Background())
+		first, _ := held.State(context.Background())
+		if want := "it could not be found again, trying again: connection refused"; first.Message != want {
+			t.Errorf("message = %q, want %q", first.Message, want)
+		}
+		pass(2 * time.Second)
+		said := "401 unauthorized " + strings.Repeat("x", 283) + "…"
+		st, _ := held.State(context.Background())
+		if want := "it could not be found again, trying again: " + said; st.Message != want || !st.Updated.After(first.Updated) {
+			t.Errorf("message = %q, updated %s after; want %q", st.Message, st.Updated.Sub(first.Updated), want)
+		}
+		if err := r.a.WaitForTasks(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		words := "agentturn: it could not be found again for 5m0s, and it may still be running at its owner: " + said
+		if l := next(t, r.results, "the lost task"); !strings.HasSuffix(l.State.Message, words) {
+			t.Errorf("message = %q, want %q", l.State.Message, words)
+		}
+		r.records(t, "call ended task t lost: "+words)
 	})
 }
 
