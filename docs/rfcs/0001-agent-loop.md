@@ -1582,16 +1582,24 @@ number of passes, whoever's accepts are owed, so that a subscriber
 whose accepts read as from elsewhere, queued on every report under a
 context of its own, cannot stall the run; what is left is reported at
 the run's next event. An idle agent with calls pending reports
-it at once, since no run takes it before they are answered; a
-subscriber's error on that report ends the next run at its first
-event, with the calls still pending. An idle agent with nothing
+it at once, since no run takes it before they are answered, under the
+values of the last run's context. A subscriber's error on that report
+ends the next run at its first event, with the calls still pending, so
+that run has a `run_end` and no `run_start`; what is accepted later is
+still reported, and the first error is the one kept, until no call is
+pending or the subscriber that returned it is gone. A run started from
+inside that report would wait on it: the reference refuses one made
+with the context it handed the subscriber. An idle agent with nothing
 pending reports it at the start of the next run. The report follows
 the accept, so a host that must not lose an input writes it before
 queueing it rather than from the event, and a subscriber's error
 cannot refuse the item; an error on a report delivered between
 the run's events ends the run at its next event, as one on a report
-delivered ahead of that event does, unless that event is the run's
-end, when nothing is left to end and the error is dropped.
+delivered ahead of that event does. A report that failed is not made
+again, and the reports behind it are still made. A run's `run_end` is
+delivered whatever failed ahead of it, and an error no event before it
+ended the run on is kept for the next run when calls are pending, and
+dropped when none is.
 
 A run that stops after a turn, on its turn limit, a stop hook, a
 terminating result or a call that needs input, decides so before it

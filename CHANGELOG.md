@@ -14,11 +14,26 @@ versions may break the API.
   run's start, so a recording host has it on record: a background task's
   result, a message steered or delivered to the agent itself, an event. A
   process that died during an approval lost them; a task's result came
-  back as one that "did not reach this conversation". A subscriber now
-  hears `queued` with no run ID while the agent is idle. A report that
-  fails then ends the next run at its first event, with the calls still
-  pending, and `WaitForTasks` returns once the reports are made. An idle
-  agent with nothing pending, or with no subscriber, is as before.
+  back as one that "did not reach this conversation". An idle agent with
+  nothing pending, or with no subscriber, is as before. What a subscriber
+  sees while the agent waits:
+  - `queued` with no run ID, under the values of the last run's context,
+    not the accept's, and under a background context before the first run;
+  - starting a run from it with the context handed returns `ErrRunning`;
+    with another context it waits on itself;
+  - a report it fails ends the next run at its first event, with
+    `run_end`, no `run_start` and the calls still pending. The error is
+    forgotten when no call is pending or the subscriber unsubscribes;
+  - `WaitForTasks` returns once the reports are made, so it may wait on a
+    subscriber, and returns the error of one that failed. Called from a
+    subscriber with a context of its own it waits on itself.
+- A subscriber that fails on a `queued` report no longer costs the reports
+  behind it, which were dropped, their items then taken by a run with no
+  entry on record. They are made now, and only the one that failed is not
+  made again. `run_end` is delivered when a report ahead of it fails, where
+  no subscriber got it; a report that fails after a run's last turn, with
+  calls pending, ends the next run rather than being dropped. An item
+  `DropQueued` takes while earlier reports are made is not reported.
 - (`session`) A task's result is no longer lost without a word when the
   process dies after the task's ended record and before its late output was
   written, between the two writes or while the output waited in memory:

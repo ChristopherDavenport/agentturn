@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/openresponses"
@@ -234,12 +235,12 @@ type Agent struct {
 	// under, which a queued report made outside its events is
 	// delivered under too.
 	events context.Context
-	// queuedErr is a subscriber's error on a queued report made
-	// outside the run's events, which the run's next event returns,
-	// ending the run as an error on a report ahead of it would.
-	queuedErr error
-	// reporting is set while drainQueued delivers the reports it took.
-	reporting bool
+	// queuedErr is a subscriber's error on a queued report that no run
+	// has been told of, which the next event of a run returns, ending
+	// the run as an error on a report ahead of it would ([Agent.holdReport]).
+	queuedErr reportError
+	// failed is the subscription that returned dispatch's last error.
+	failed int
 	// steered is closed by a steer and replaced when the steer queue is
 	// drained, so a tool's batch hears a steer made during it.
 	steered chan struct{}
@@ -539,6 +540,10 @@ func (a *Agent) SetTranscript(t Transcript) error {
 	// after the old transcript's outputs go with it.
 	keepNotes(a.pending, known)
 	a.notes = keepOwed(a.notes, a.transcript)
+	// A report's error is held for the run that answers the calls.
+	if len(a.pending) == 0 {
+		a.queuedErr = reportError{}
+	}
 	return nil
 }
 
@@ -1378,6 +1383,9 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 	if a.running || a.held {
 		return nil, ErrRunning
 	}
+	if made, ok := ctx.Value(waitingReportKey{a}).(*atomic.Bool); ok && !made.Load() {
+		return nil, ErrRunning
+	}
 	if err := TriggerFromContext(ctx).Validate(); err != nil {
 		return nil, err
 	}
@@ -1532,21 +1540,37 @@ func (a *Agent) deliver(ctx context.Context, ev Event) (err error) {
 		}
 	}()
 	a.mu.Lock()
-	var qerr error
-	// An error of a report made while the agent waited is the next run's
-	// to tell: a question asked between runs leaves it.
-	if a.running {
-		qerr, a.queuedErr = a.queuedErr, nil
+	var held reportError
+	// An error of a report is a run's to tell: a question asked between
+	// runs leaves it.
+	running := a.running
+	if running {
+		held, a.queuedErr = a.queuedErr, reportError{}
 	}
 	a.mu.Unlock()
-	if _, last := ev.(*RunEnd); qerr != nil && !last {
+	_, last := ev.(*RunEnd)
+	if held.err != nil && !last {
 		// A queued report made outside the run's events failed: the
-		// run ends before this event, as for a report ahead of it. On
-		// run_end there is nothing left to end.
-		return qerr
+		// run ends before this event, as for a report ahead of it.
+		return held.err
 	}
-	if err := a.drainQueued(ctx); err != nil {
-		return err
+	ahead := a.drainQueued(ctx)
+	if ahead.err != nil && !last {
+		// A run ends on it. With none to end, the next is told.
+		if !running {
+			a.holdReport(ahead)
+		}
+		return ahead.err
+	}
+	// run_end is delivered whatever failed ahead of it, and what no run
+	// ended on is held for the one that answers the calls.
+	var behind reportError
+	if last {
+		defer func() {
+			a.holdReport(held)
+			a.holdReport(ahead)
+			a.holdReport(behind)
+		}()
 	}
 	if err := a.dispatch(ctx, ev); err != nil {
 		return err
@@ -1554,46 +1578,80 @@ func (a *Agent) deliver(ctx context.Context, ev Event) (err error) {
 	if err := a.flushQuarantine(ctx); err != nil {
 		return err
 	}
-	if _, last := ev.(*RunEnd); last {
+	if last {
 		// Nothing follows the run's end, so what a subscriber accepted
 		// while it was being delivered is reported now rather than
 		// waiting for a run that may never come.
-		err := a.drainQueued(ctx)
-		if err != nil {
-			// With calls pending the next run is told.
-			a.mu.Lock()
-			if len(a.pending) > 0 {
-				a.queuedErr = err
-			}
-			a.mu.Unlock()
-		}
-		return err
+		behind = a.drainQueued(ctx)
+		return behind.err
 	}
 	return nil
 }
 
-// drainQueued reports the items accepted since the last event, in the
-// order they were accepted. It is one pass: an item a subscriber
-// accepts while these are being delivered waits for the next event,
-// which is what keeps a subscriber that steers on every queued event
-// from spinning here.
-func (a *Agent) drainQueued(ctx context.Context) error {
+// reportError is the error a subscriber returned for a queued report,
+// and its subscription. The zero value is none.
+type reportError struct {
+	err error
+	sub int
+}
+
+// holdReport keeps e for the next event of a run to return, when there is
+// a run to tell: one in flight, or the one that answers the calls
+// pending. The first held stays, and none is kept for a subscriber that
+// has gone.
+func (a *Agent) holdReport(e reportError) {
 	a.mu.Lock()
-	evs := a.queued
-	a.queued, a.queuedOutside = nil, 0
-	a.reporting = true
+	defer a.mu.Unlock()
+	toTell := a.running && !a.runEnded || len(a.pending) > 0
+	if e.err == nil || a.queuedErr.err != nil || !toTell {
+		return
+	}
+	if slices.ContainsFunc(a.subs, func(s subscription) bool { return s.id == e.sub }) {
+		a.queuedErr = e
+	}
+}
+
+// drainQueued reports the items accepted since the last event, in the
+// order they were accepted, and returns the first error. It is one pass:
+// an item a subscriber accepts while these are being delivered waits for
+// the next event, which is what keeps a subscriber that steers on every
+// queued event from spinning here. A report stays in a.queued until it is
+// made, so an item dropped before its turn is not reported. An error in a
+// run ends the pass, and the rest stay owed: the run ends on it and
+// reports them. With no run to end the rest are reported now. The report
+// that failed is not made again, since another subscriber may have had
+// it.
+func (a *Agent) drainQueued(ctx context.Context) (first reportError) {
+	a.mu.Lock()
+	batch := slices.Clone(a.queued)
+	a.queuedOutside = 0
 	a.mu.Unlock()
-	defer func() {
+	for _, report := range batch {
 		a.mu.Lock()
-		a.reporting = false
+		// One that is no longer the next was dropped meanwhile.
+		next := len(a.queued) > 0 && a.queued[0] == report
+		if next {
+			a.queued = a.queued[1:]
+		}
 		a.mu.Unlock()
-	}()
-	for _, ev := range evs {
-		if err := a.dispatch(ctx, ev); err != nil {
-			return err
+		if !next {
+			continue
+		}
+		err := a.dispatch(ctx, report)
+		if err == nil {
+			continue
+		}
+		a.mu.Lock()
+		if first.err == nil {
+			first = reportError{err, a.failed}
+		}
+		inRun := a.running && !a.runEnded
+		a.mu.Unlock()
+		if inRun {
+			break
 		}
 	}
-	return nil
+	return first
 }
 
 // reportQueued reports the items accepted since the last event, when
@@ -1625,26 +1683,31 @@ func (a *Agent) reportQueued() {
 
 // flushQueued is one pass of drainQueued outside a run's events, under
 // the run's context, or with no run in flight the context of an event
-// that belongs to none, and reports whether it delivered anything. A
-// subscriber's error is kept for the run's next event, the next run's
-// first when none is in flight. The caller holds a.emitMu.
-func (a *Agent) flushQueued() bool {
+// that belongs to none. A subscriber's error is kept for the run's next
+// event, the next run's first when none is in flight. The caller holds
+// a.emitMu.
+func (a *Agent) flushQueued() {
 	a.mu.Lock()
 	ctx, running, owed := a.events, a.running, a.queuedOwed()
 	a.mu.Unlock()
 	if !owed {
-		return false
+		return
 	}
 	if !running {
-		ctx = a.eventContext()
+		// A run's events pass the barrier this report holds, so a
+		// subscriber that started one from it would wait on itself.
+		// The mark, on the context it is handed, has [Agent.start]
+		// refuse that while the report is made.
+		made := new(atomic.Bool)
+		defer made.Store(true)
+		ctx = context.WithValue(a.eventContext(), waitingReportKey{a}, made)
 	}
-	if err := a.drainQueued(ctx); err != nil {
-		a.mu.Lock()
-		a.queuedErr = err
-		a.mu.Unlock()
-	}
-	return true
+	a.holdReport(a.drainQueued(ctx))
 }
+
+// waitingReportKey marks the context of a report made while the agent
+// waits, with whether it has been made.
+type waitingReportKey struct{ a *Agent }
 
 // queuedOwed reports, with a.mu held, whether there are accepts to
 // report outside a run's events. A run in flight has them until its
@@ -1652,12 +1715,12 @@ func (a *Agent) flushQueued() bool {
 // agent waiting on pending calls has them while it has a subscriber to
 // tell: no run takes them before the calls are answered, and a host that
 // records must not hold them in memory until then. An idle agent with
-// nothing pending keeps them for the next run's start. None are owed
-// after a report failed, which the next event of a run answers.
+// nothing pending keeps them for the next run's start. A run has none
+// owed once a report of it failed, which its next event answers.
 func (a *Agent) queuedOwed() bool {
-	inRun := a.running && !a.runEnded && a.events != nil
+	inRun := a.running && !a.runEnded && a.events != nil && a.queuedErr.err == nil
 	waiting := !a.running && len(a.pending) > 0 && len(a.subs) > 0
-	return (inRun || waiting) && len(a.queued) > 0 && a.queuedErr == nil
+	return (inRun || waiting) && len(a.queued) > 0
 }
 
 // dispatch updates state from the event and calls every subscriber in
@@ -1704,12 +1767,19 @@ func (a *Agent) dispatch(ctx context.Context, ev Event) error {
 	a.mu.Unlock()
 	ctx = a.subscriberContext(ctx)
 	for _, s := range subs {
+		var err error
 		for _, q := range replays[s.id] {
-			if err := s.fn(ctx, q); err != nil {
-				return err
+			if err = s.fn(ctx, q); err != nil {
+				break
 			}
 		}
-		if err := s.fn(ctx, ev); err != nil {
+		if err == nil {
+			err = s.fn(ctx, ev)
+		}
+		if err != nil {
+			a.mu.Lock()
+			a.failed = s.id
+			a.mu.Unlock()
 			return err
 		}
 	}
@@ -1757,6 +1827,14 @@ func (a *Agent) takeReplays(subs []subscription) map[int][]*Question {
 // context it was handed and queues with it later, after its event, is
 // still taken for a subscriber: its item is reported at the run's next
 // event, not at once.
+//
+// fn does not start a run from inside an event: a run delivers its events
+// one at a time behind the one fn holds. From a run's events Prompt and
+// its like return [ErrRunning], and from a [Queued] report made while the
+// agent waits on calls they do so with the context fn was handed; with
+// another context there they wait on fn for ever, as [Agent.WaitForTasks]
+// does. A goroutine fn starts, with a context of its own, starts a run
+// once the event is delivered.
 func (a *Agent) Subscribe(fn func(context.Context, Event) error) (unsubscribe func()) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1774,6 +1852,9 @@ func (a *Agent) Subscribe(fn func(context.Context, Event) error) (unsubscribe fu
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		delete(a.replays, id)
+		if a.queuedErr.sub == id {
+			a.queuedErr = reportError{}
+		}
 		for i, s := range a.subs {
 			if s.id == id {
 				// The three-index slice forces a fresh array, so a

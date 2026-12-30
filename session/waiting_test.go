@@ -12,8 +12,10 @@ import (
 
 	"github.com/ChristopherDavenport/agentsession"
 	"github.com/ChristopherDavenport/agentturn"
+	"github.com/ChristopherDavenport/agentturn/compact"
 	"github.com/ChristopherDavenport/agentturn/session"
 	"github.com/ChristopherDavenport/openresponses"
+	"github.com/ChristopherDavenport/openresponses/echo"
 )
 
 // waitingInput is one way an input reaches an agent that waits on a call.
@@ -296,7 +298,9 @@ func TestAFailedWriteWhileAnApprovalWaitsIsToldByTheNextRun(t *testing.T) {
 	r.must(err)
 	store.armed.Store(true)
 	r.far.complete()
-	r.must(a.WaitForTasks(r.ctx))
+	if err := a.WaitForTasks(r.ctx); !errors.Is(err, errStoreFull) {
+		t.Fatalf("WaitForTasks = %v, want the write's error", err)
+	}
 	r.queuedEntries(0, true)
 
 	end, err := a.Resume(r.ctx, agentturn.Approve("call_gate"))
@@ -316,5 +320,89 @@ func TestAFailedWriteWhileAnApprovalWaitsIsToldByTheNextRun(t *testing.T) {
 	}
 	if out := appended[0].Item.(*openresponses.FunctionCallOutput); out.Output.Text != "the answer" {
 		t.Errorf("late result = %q, want the task's", out.Output.Text)
+	}
+}
+
+// A compaction or a rewind made in the live process while the input waits,
+// then a death: the resumed session hands the input over once.
+func TestAWaitingInputSurvivesACompactionOrARewindAndADeath(t *testing.T) {
+	compaction := func(r *lostRig, rec *session.Recorder, a *agentturn.Agent) {
+		tr := compact.NewLocal(&echo.Adapter{}, compact.WithBudget(1), compact.WithKeepLast(1), compact.WithMinFold(0),
+			compact.WithEstimator(func(openresponses.Items) int { return 100 }), compact.WithOnFold(rec.Fold))
+		_, err := tr.Transform(r.ctx, a.State().Transcript)
+		r.must(err)
+		if !slices.ContainsFunc(r.read().Entries(), func(e agentsession.Entry) bool {
+			_, ok := e.(*agentsession.CompactionEntry)
+			return ok
+		}) {
+			r.t.Fatal("nothing was compacted")
+		}
+	}
+	// rewind moves to the entry the queued one follows, where the call
+	// still waits, and back to the first, before the call was made.
+	rewind := func(before bool) func(*lostRig, *session.Recorder, *agentturn.Agent) {
+		return func(r *lostRig, rec *session.Recorder, a *agentturn.Agent) {
+			s := r.read()
+			var to string
+			for _, e := range s.Path(s.Leaf()) {
+				if _, ok := e.(*agentsession.QueuedEntry); ok {
+					break
+				}
+				ie, ok := e.(*agentsession.ItemEntry)
+				if before && ok {
+					to = ie.ID
+					break
+				}
+				to = e.Base().ID
+			}
+			r.must(session.MoveTo(r.ctx, a, rec, to))
+			if got := len(a.State().Pending); (got == 0) != before {
+				r.t.Fatalf("%d calls pending after the rewind", got)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		move func(*lostRig, *session.Recorder, *agentturn.Agent)
+	}{
+		{"a compaction", compaction},
+		{"a rewind to where the call waits", rewind(false)},
+		{"a rewind to before the call", rewind(true)},
+	} {
+		for _, in := range waitingInputs() {
+			t.Run(tc.name+"/"+in.name, func(t *testing.T) {
+				r, rec, first := waits(t, in)
+				r.queuedEntries(1, in.settled)
+				tc.move(r, rec, first)
+				r.store.dead.Store(true)
+				_, _ = first.CloseTasks(r.ctx)
+
+				n := r.resume()
+				r.goOn(n)
+				s := r.read()
+				var got []string
+				for _, e := range s.Path(s.Leaf()) {
+					ie, ok := e.(*agentsession.ItemEntry)
+					if !ok {
+						continue
+					}
+					if out, ok := ie.Item.(*openresponses.FunctionCallOutput); ok {
+						if _, late := agentsession.LateOf(out); late {
+							got = append(got, out.Output.Text)
+						}
+					}
+					if m, ok := ie.Item.(*openresponses.Message); ok && m.Text() == "also this" {
+						got = append(got, m.Text())
+					}
+				}
+				want := []string{"also this"}
+				if strings.Contains(in.name, "late result") {
+					want = []string{"the answer"}
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("the path holds %q, want %q", got, want)
+				}
+			})
+		}
 	}
 }

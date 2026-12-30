@@ -985,8 +985,11 @@ func (a *Agent) Tasks() map[string]agenttool.Task {
 // while calls are pending), and no run is in flight. While calls are
 // pending, what the agent has queued has also been reported as [Queued],
 // so that a host that exits then has on record what a recorder writes
-// from the report; a subscriber's own context, whose delivery holds the
-// reports up, does not wait for that. A late result
+// from the report, and the wait may be on a subscriber still hearing an
+// event. A report that failed is returned, and stays for the next run to
+// end on. A subscriber calls this only with the context it was handed,
+// which does not wait for the reports its own delivery holds up: with a
+// context of its own it waits on itself. A late result
 // starts a run of its own, whose calls may hand back more tasks, so
 // the wait covers those too; a host follows the runs by their run_end
 // events ([Agent.Subscribe]). [Agent.Tasks] alone does not say this: a
@@ -1026,29 +1029,34 @@ func (a *Agent) WaitForTasks(ctx context.Context) error {
 	}
 }
 
-// awaitReports waits for the queued reports owed while calls are pending,
-// made on a goroutine of their own, unless ctx is a subscriber's, whose
-// delivery holds them up.
+// awaitReports passes the delivery barrier once while calls are pending,
+// past the delivery under way and the reports owed, and returns the error
+// one failed with, which stays for the next run. A subscriber's own
+// context, whose delivery holds them up, waits for nothing.
 func (a *Agent) awaitReports(ctx context.Context) error {
 	a.mu.Lock()
-	owed := len(a.pending) > 0 && (len(a.queued) > 0 || a.reporting)
+	waiting := len(a.pending) > 0
 	a.mu.Unlock()
-	if !owed || !a.outside(ctx) {
+	if !waiting {
 		return nil
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		a.emitMu.Lock()
-		a.flushQueued()
-		_ = a.unlockEmit()
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	if a.outside(ctx) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.emitMu.Lock()
+			a.flushQueued()
+			_ = a.unlockEmit()
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.queuedErr.err
 }
 
 // WaitForWatches blocks until the agent is at rest and nothing it
