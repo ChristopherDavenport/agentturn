@@ -260,7 +260,8 @@ func TestCancelSettlesWhatTheTaskLeftPending(t *testing.T) {
 // TestCancelSettlesAnEscalatedQuestion pins #255 under WithEscalation:
 // the question the task put to the caller, and the call the policy held
 // beside it, are refused as canceled, neither runs, and the calls the
-// task put to its caller are forgotten.
+// task put to its caller are forgotten. A BeforeRelease has no say: a cancel
+// approves nothing.
 func TestCancelSettlesAnEscalatedQuestion(t *testing.T) {
 	var mu sync.Mutex
 	ran := map[string]int{}
@@ -282,7 +283,10 @@ func TestCancelSettlesAnEscalatedQuestion(t *testing.T) {
 		return nil, nil
 	}
 	store, log := &MemoryStore{}, &runLog{}
-	exec := New(agentturn.Config{Model: callsBoth{"deploy", "read"}, Tools: []agenttool.Tool{tool("deploy"), tool("read")}, BeforeToolCall: hook},
+	exec := New(agentturn.Config{Model: callsBoth{"deploy", "read"}, Tools: []agenttool.Tool{tool("deploy"), tool("read")}, BeforeToolCall: hook,
+		BeforeRelease: func(context.Context, *agentturn.RunEnd, []agentturn.Answer) ([]agentturn.Answer, func(*agentturn.RunEnd), error) {
+			return nil, nil, errors.New("no rules")
+		}},
 		WithAuthenticator(tokenAuth(map[string]string{"a-token": "alice"})), WithEscalation(),
 		WithConversationStore(store), WithRecorderFor(log.attach))
 	alice := peer(t, exec, &taskStore{})("a-token")

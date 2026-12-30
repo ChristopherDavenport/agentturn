@@ -1,12 +1,15 @@
 package agentturn
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/ChristopherDavenport/agenttool"
+	"github.com/ChristopherDavenport/openresponses"
 )
 
 // AskedCall is a call the loop, or a front, is putting to the user
@@ -85,7 +88,10 @@ func ContextWithAskedCall(ctx context.Context, call AskedCall) context.Context {
 // the ask failed, the answer was a cancel or it named a decider the
 // session format does not know, which is refused rather than read as
 // the user's; the caller then still holds the deferral it started
-// with. call.Decision must be non-nil.
+// with. An accept of a call of the run whose hook or tool asks is put to
+// that run's [Config.BeforeRelease]: when what decides has changed while the
+// question waited and the call may no longer run, the decision is Block with
+// the text it gives, by whom it names. call.Decision must be non-nil.
 func Ask(ctx context.Context, call AskedCall) (*ToolDecision, bool) {
 	elicit, ok := agenttool.ElicitorFrom(ctx)
 	if !ok {
@@ -128,8 +134,17 @@ func Ask(ctx context.Context, call AskedCall) (*ToolDecision, bool) {
 		if decided.Reason == "" {
 			decided.Reason = "allowed when asked"
 		}
+		r, inRun := ctx.Value(noteSinkKey{}).(*runner)
+		if inRun && call.Callee == "" && r.cfg.BeforeRelease != nil {
+			if refused := r.releaseAsked(ctx, call, &decided); refused {
+				if ans.Note != "" {
+					decided.Reason += "; " + lowerFirst(saidBy(by, ans.Note))
+				}
+				return &decided, true
+			}
+		}
 		if ans.Note != "" {
-			if r, ok := ctx.Value(noteSinkKey{}).(*runner); ok && call.Callee == "" {
+			if inRun && call.Callee == "" {
 				// The answerer's words are theirs, a message in their
 				// voice held with the call, apart from the decision's
 				// own Note. A
@@ -172,6 +187,38 @@ func Ask(ctx context.Context, call AskedCall) (*ToolDecision, bool) {
 		return nil, false
 	}
 	return &decided, true
+}
+
+// releaseAsked puts call, accepted when asked as decided says, to the run's
+// BeforeRelease, and reports whether the call may no longer run, decided
+// then being the refusal.
+func (r *runner) releaseAsked(ctx context.Context, call AskedCall, decided *ToolDecision) bool {
+	// A hook that asks holds hookMu already.
+	if ctx.Value(inHookKey{}) != r {
+		r.hookMu.Lock()
+		defer r.hookMu.Unlock()
+	}
+	refuse := func(reason, by string) bool {
+		decided.Action, decided.Reason, decided.By = Block, reason, by
+		return true
+	}
+	fc := &openresponses.FunctionCall{CallID: call.CallID, Name: call.Name, Arguments: string(call.Args)}
+	ans := Approve(call.CallID).WithBy(decided.By).WithReason(decided.Reason)
+	released, _, err := r.cfg.release(ctx, r.runID, []PendingCall{{Call: fc, Reason: PendingDeferred, Decision: call.Decision}}, []Answer{ans})
+	if err != nil {
+		return refuse("the call did not run: whether it still may could not be decided", agenttool.ByPolicy)
+	}
+	i := slices.IndexFunc(released, func(a Answer) bool { return a.CallID == call.CallID })
+	switch {
+	case i < 0:
+		return refuse("the call did not run: nothing says it still may", agenttool.ByPolicy)
+	case released[i].Output != nil:
+		return refuse(released[i].Output.Output.Text, cmp.Or(released[i].By, agenttool.ByPolicy))
+	}
+	if released[i].Args != nil {
+		decided.Args = released[i].Args
+	}
+	return false
 }
 
 // maxAskedArgs is the most of an asked call's arguments, in bytes, the

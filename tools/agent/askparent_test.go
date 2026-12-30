@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -196,8 +197,9 @@ func (m twoCalls) CreateStream(_ context.Context, req openresponses.Request, sin
 // answer ends the turn (a decision carrying Terminate, whether the asked
 // call was accepted or declined); and when nobody
 // answered, a cancel, it stays held, the call failing input-required
-// naming it.
+// naming it. A child's BeforeRelease answers the held call itself.
 func TestAHeldSiblingFollowsTheAnswer(t *testing.T) {
+	const noRelease agentturn.ToolAction = -1
 	for _, tc := range []struct {
 		name       string
 		heldFirst  bool
@@ -205,16 +207,20 @@ func TestAHeldSiblingFollowsTheAnswer(t *testing.T) {
 		terminate  bool
 		wantRan    int
 		wantFailed bool
+		// release is what the child's BeforeRelease does with the held call.
+		release agentturn.ToolAction
 	}{
-		{"accepted, held second", false, agenttool.ActionAccept, false, 1, false},
-		{"accepted, held first", true, agenttool.ActionAccept, false, 1, false},
-		{"declined, held second", false, agenttool.ActionDecline, false, 1, false},
-		{"declined, held first", true, agenttool.ActionDecline, false, 1, false},
-		{"declined and ended the turn, held second", false, agenttool.ActionDecline, true, 0, false},
-		{"declined and ended the turn, held first", true, agenttool.ActionDecline, true, 0, false},
-		{"accepted and ended the turn, held second", false, agenttool.ActionAccept, true, 0, false},
-		{"accepted and ended the turn, held first", true, agenttool.ActionAccept, true, 0, false},
-		{"nobody answered, held second", false, agenttool.ActionCancel, false, 0, true},
+		{"accepted, held second", false, agenttool.ActionAccept, false, 1, false, noRelease},
+		{"accepted, the rules still allow", false, agenttool.ActionAccept, false, 1, false, agentturn.Allow},
+		{"accepted, the rules block it now", false, agenttool.ActionAccept, false, 0, false, agentturn.Block},
+		{"accepted, held first", true, agenttool.ActionAccept, false, 1, false, noRelease},
+		{"declined, held second", false, agenttool.ActionDecline, false, 1, false, noRelease},
+		{"declined, held first", true, agenttool.ActionDecline, false, 1, false, noRelease},
+		{"declined and ended the turn, held second", false, agenttool.ActionDecline, true, 0, false, noRelease},
+		{"declined and ended the turn, held first", true, agenttool.ActionDecline, true, 0, false, noRelease},
+		{"accepted and ended the turn, held second", false, agenttool.ActionAccept, true, 0, false, noRelease},
+		{"accepted and ended the turn, held first", true, agenttool.ActionAccept, true, 0, false, noRelease},
+		{"nobody answered, held second", false, agenttool.ActionCancel, false, 0, true, noRelease},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ran := 0
@@ -236,6 +242,20 @@ func TestAHeldSiblingFollowsTheAnswer(t *testing.T) {
 					}
 					return &agentturn.ToolDecision{Action: agentturn.Defer, Reason: "held beside lookup", By: "policy", Held: true}, nil
 				}}
+			if tc.release != noRelease {
+				childCfg.BeforeRelease = func(_ context.Context, end *agentturn.RunEnd, answers []agentturn.Answer) ([]agentturn.Answer, func(*agentturn.RunEnd), error) {
+					for _, p := range end.Pending {
+						switch {
+						case slices.ContainsFunc(answers, func(a agentturn.Answer) bool { return a.CallID == p.Call.CallID }):
+						case tc.release == agentturn.Allow:
+							answers = append(answers, agentturn.Approve(p.Call.CallID))
+						default:
+							answers = append(answers, agentturn.Output(openresponses.NewFunctionCallOutput(p.Call.CallID, "blocked now")))
+						}
+					}
+					return answers, nil, nil
+				}
+			}
 			parent := agentturn.Config{Model: &echo.Adapter{}, Tools: []agenttool.Tool{New(childCfg, WithAskParent())}, MaxTurns: 1,
 				ToolElicitor: func(context.Context, agenttool.Elicitation) (agenttool.Answer, error) {
 					return agenttool.Answer{Action: tc.action}, nil

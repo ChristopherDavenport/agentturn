@@ -5,6 +5,26 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added: `Config.BeforeRelease`, which reads the answers to calls that waited on
+  someone before the calls run and returns the ones to go on with, so a harness
+  whose rules changed meanwhile can refuse a call that was approved, or one held
+  beside it. `Agent.Resume` calls it, and `Ask` after an accept, a nested call's
+  and a sub-agent's among them. Without it an approved call runs as it was
+  decided, as before. RFC 0001 draft 0.12.
+- Fixed (`front/a2a`, `tools/agent`): under `WithEscalation`, and
+  `WithAskParent`, an approval ran a call that the rules had come to deny while
+  it waited, and released the calls held beside it. With a `BeforeRelease` on the
+  agent the rules in force when the answer arrives decide. The hook must answer
+  the held calls itself: both leave them to it. When it fails, nothing runs: a
+  task goes on waiting for the same answer, its status saying
+  `a2a.UndecidedText`, and the hook's error, which `Resume` returns under the new
+  `ErrNotReleased`, goes to the a2a SDK's log and not to the caller.
+- Fixed: two `Agent.Resume` calls at once could both run a call that both
+  approved. The one that comes second, when the calls were answered or changed
+  after it read them, returns `ErrNotPending` and runs nothing.
+
 ## v0.0.68 - 2026-12-29
 
 - **Breaking.** The module requires Go 1.26 (was 1.25), as openresponses

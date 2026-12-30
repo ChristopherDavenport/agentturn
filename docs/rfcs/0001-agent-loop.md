@@ -1,6 +1,6 @@
 # RFC 0001: Agent Loop
 
-Status: draft 0.11
+Status: draft 0.12
 Author: Christopher Davenport
 Discussion: to be opened against this repository, then proposed to the
 Open Responses community as a companion specification. The Go module at
@@ -62,7 +62,7 @@ executor, the session format begins where an entry is appended, and
 the loop is everything in between.
 
 Each draft describes the Go module as released with it; [Changes in
-draft 0.11](#changes-in-draft-011) lists what this draft added. Where the
+draft 0.12](#changes-in-draft-012) lists what this draft added. Where the
 module falls short of what is written here, or where a rule is
 contested, the shortfall is under open questions with the issue that
 tracks it.
@@ -1132,8 +1132,25 @@ the outcome is unknown. An approval of a call pending as `answered`,
 The one way past the rule is an approval that says the host accepts
 running the call again, recorded as the proceed's reason. An approval
 that passes the rule and gives no reason carries the rule's, `run
-again: safe` or `run again: keyed`. The resume
-then runs as follows, and its source is `resume`:
+again: safe` or `run again: keyed`.
+
+What decided a call may have changed while the call waited. A host MAY
+give the loop a **release hook**. The loop gives it the pending calls,
+each with its tool and the decision that held it, and the answers, before
+anything of the resume runs, and goes on with the answers it returns: an
+approval it turns into an output is a call that does not run, and the
+output, which SHOULD say that the call did not run and why, is what the
+model reads. The answers given to it MAY lack those of the calls held
+beside an asked one, which it answers. A hook that fails refuses the
+resume, and the calls stay pending; its error is the host's, and neither
+the model nor a front's caller reads it. A front or a composition tool that
+answers held calls itself MUST leave them to the hook when there is one. A
+call accepted when asked during a run, a nested call or a child's, is put
+to the hook of the run that asked, alone, after the accept and before the
+call runs, and a refusal or a failure there blocks it. Without the hook an
+approved call runs as it was decided.
+
+The resume then runs as follows, and its source is `resume`:
 
 1. `run_start`.
 2. The outputs of the answers that carry one are appended with their
@@ -2430,7 +2447,7 @@ maps onto it as follows:
 | pending call | `PendingCall{Call, Reason, Tool, Dispatched, IdempotencyKey, Args, Nested}`, `PendingCall.MayHaveRun`; `PendingReason` (`PendingDeferred`, `PendingAborted`, `PendingUndispatched`, `PendingUnknown`, `PendingAnswered`, `PendingRejected`, `PendingReturned`); `PendingCalls` |
 | decision | `ToolDecision{Action, Reason, Terminate, Args, By, Note, Held, Subject, DeclineText}`; `ToolAction` (`Allow`, `Block`, `Defer`) |
 | answer | `Answer{CallID, Output, Args, Note, Terminate, By, Reason, Origin, Failed, IdempotencyKey, RunAgain}`; `Output`, `Approve`, `ApproveWith`, `Refuse`, `OutcomeUnknown`, `WithNote`, `WithBy`, `WithReason`, `WithOrigin`, `WithFailed`, `WithIdempotencyKey`, `WithRunAgain`, `RunAgainReason`, `OutcomeUnknownReason`; `Answer.Item` for an output opening a `Prompt`, carrying the answer's decider, reason, origin and failure; `ContextWithDeciders`/`DeciderFromContext`, `ContextWithReasons`/`ReasonFromContext`, `ContextWithOrigins`/`OriginFromContext` and `ContextWithFailures`/`FailedFromContext` for a host driving `Run` |
-| hooks | `Config.BeforeTurn`, `BeforeModelCall`, `OutputGuard`, `BeforeToolCall`, `AfterToolCall`, `ShouldStopAfterTurn` |
+| hooks | `Config.BeforeTurn`, `BeforeModelCall`, `OutputGuard`, `BeforeToolCall`, `BeforeRelease`, `AfterToolCall`, `ShouldStopAfterTurn` |
 | guard stop | an error wrapping `ErrGuard` from `ShouldStopAfterTurn`, `BeforeTurn`, `BeforeModelCall`, `OutputGuard` or the model; the output of a call a withheld response made is `WithheldCallOutput` |
 | content filter stop | `StopContentFilter`; `RunEnd.Incomplete`, the response's `openresponses.IncompleteDetails` with its `Extra` members, and `RunEnd.Refusal`; the output of a call the refused response made is `RefusedCallOutput`; `front/control` carries both members as `incomplete` and `refusal`, `front/responses` ends the caller's response incomplete with the details, and `front/a2a` rejects the task with `FilteredText` |
 | output limit stop | `StopMaxOutputTokens`; `RunEnd.Incomplete`, and `RunEnd.Answer` returns the cut text; `front/responses` ends the caller's response incomplete with reason `max_output_tokens`, and `front/a2a` completes the task with the text and the details under `MetaIncomplete` on its status message |
@@ -2684,6 +2701,17 @@ The scenario corpus is versioned with this document. A scenario is
 added when a rule is, and changes only when the rule it pins does, in
 the same draft; a scenario that a conforming loop fails is a defect in
 the scenario, fixed without a change of rule.
+
+## Changes in draft 0.12
+
+Draft 0.12 adds the rules below to draft 0.11, marked as Versioning has
+it.
+
+- **Pending calls.** A host MAY give the loop a release hook, which reads
+  the answers to waiting calls before the calls run and says which hold
+  under the rules of now, for a resume and for a call accepted when asked
+  during a run; without it nothing changes. The Go binding adds
+  `Config.BeforeRelease` and `ErrNotReleased`.
 
 ## Changes in draft 0.11
 

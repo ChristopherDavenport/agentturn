@@ -184,6 +184,15 @@ writes both on the decision. There is no default, since a policy engine
 answers through `Resume` as often as a person does, so an answer that
 names nobody is recorded as an anonymous decision.
 
+The rules may change while a call waits. `Config.BeforeRelease`, when
+set, reads the answers to waiting calls before anything runs and returns
+the ones to go on with, so a call that may no longer run is answered
+with a refusal the model reads, approved or not. `Resume` calls it, and
+so does `Ask` after an accept, which covers a front's approvals
+(`front/a2a`) and a sub-agent's question. A policy engine that decides
+waiting calls again, as agentpolicy's `Engine.Release` does, goes there.
+Without it an approved call runs as it was decided.
+
 The same path repairs a run that was aborted mid-batch: the cut-off
 calls are on `end.Pending`, and an agent built with
 `agentturn.WithTranscript` from a stored session marks them pending

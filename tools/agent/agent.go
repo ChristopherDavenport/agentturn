@@ -25,6 +25,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1040,6 +1041,11 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 		if !ok {
 			break
 		}
+		if child.Config().BeforeRelease != nil {
+			// It answers the held calls itself; the refusals of a turn that
+			// is over stand.
+			answers = slices.DeleteFunc(answers, func(a agentturn.Answer) bool { return a.Output == nil })
+		}
 		next, rerr := child.Resume(context.WithValue(ctx, retryKey{}, false), answers...)
 		if next == nil {
 			err = rerr
@@ -1051,6 +1057,10 @@ func (a *agentTool) Execute(ctx context.Context, call agenttool.Call) (agenttool
 	mu.Lock()
 	done = true
 	mu.Unlock()
+	if errors.Is(err, agentturn.ErrNotReleased) {
+		// The model does not read the hook's own words.
+		err = cmp.Or(context.Cause(ctx), agentturn.ErrNotReleased)
+	}
 	if end == nil {
 		if err == nil {
 			err = errors.New("child run produced no run_end")

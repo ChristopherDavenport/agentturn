@@ -517,6 +517,35 @@ type Config struct {
 	// without a lock of its own. Calling Invoke from inside the hook
 	// waits for the hook to return, which it cannot do.
 	BeforeToolCall func(context.Context, ToolCallInfo) (*ToolDecision, error)
+	// BeforeRelease runs before calls that waited on an answer are let
+	// run, with the answers as given, and returns the answers to go on
+	// with, so what BeforeToolCall decides by may have changed while the
+	// calls waited and what holds now applies. nil runs an approved call
+	// as it was decided. It decides all the answers at once: a call of a
+	// Sequential batch runs as decided before the ones ahead of it ran.
+	//
+	// [Agent.Resume] calls it with end the calls the agent has pending,
+	// each with its tool, under the ID of the run that left them, empty
+	// for calls the agent was seeded with. An answer it changes to an
+	// output is what the model reads, and that call does not run.
+	//
+	// The answers may lack one for a call held beside another
+	// ([ToolDecision.Held]): a front, and an agent's tool, leaves those to
+	// the hook, so one given to an agent that either resumes must answer
+	// every held call. A call it returns no answer for fails the Resume with
+	// [ErrNotPending], and nothing runs. settled, when not nil, is called
+	// once the resumed run is over, with its end, or nil when it did not
+	// start. An error is Resume's, under [ErrNotReleased], and leaves the
+	// calls pending.
+	//
+	// [Ask] calls it for a call of the run that was accepted when asked,
+	// with end that call alone, its Arguments those asked about, under the
+	// running run's ID; settled is not called, since the run goes on. An
+	// error refuses the call, and the model does not read its text, so a hook
+	// logs what its host should see. It is then one of the hooks one goroutine at
+	// a time reaches, as BeforeToolCall is; a Resume calls it while no run
+	// goes.
+	BeforeRelease func(ctx context.Context, end *RunEnd, answers []Answer) (released []Answer, settled func(next *RunEnd), err error)
 	// AfterToolCall runs when a call completes and may replace its
 	// result. A nil override keeps the result. An override replaces the
 	// result before tool_end is delivered and before the output is
