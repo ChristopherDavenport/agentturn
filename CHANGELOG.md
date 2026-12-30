@@ -19,6 +19,11 @@ versions may break the API.
   reached and that it may still run there. `Agent.WaitForTasks` waits for it, so
   it may take those five minutes. A tool may be asked for one task more than
   once.
+- Fixed (`tools/a2a`): the tool's `ResumeTask` returned
+  `agenttool.ErrTaskLost` for any failure to read the task, such as an agent
+  that could not be reached. It does so now only when the agent answers that it
+  does not have the task, or the record names none; any other error comes back
+  without it, in the same words.
 
 ## v0.0.70 - 2026-12-29
 
