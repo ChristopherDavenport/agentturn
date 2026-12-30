@@ -10,7 +10,6 @@ import (
 	"reflect"
 	"slices"
 	"sync"
-	"sync/atomic"
 
 	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/openresponses"
@@ -1383,9 +1382,6 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 	if a.running || a.held {
 		return nil, ErrRunning
 	}
-	if made, ok := ctx.Value(waitingReportKey{a}).(*atomic.Bool); ok && !made.Load() {
-		return nil, ErrRunning
-	}
 	if err := TriggerFromContext(ctx).Validate(); err != nil {
 		return nil, err
 	}
@@ -1624,6 +1620,8 @@ func (a *Agent) holdReport(e reportError) {
 func (a *Agent) drainQueued(ctx context.Context) (first reportError) {
 	a.mu.Lock()
 	batch := slices.Clone(a.queued)
+	// Counts the accepts from here on: what a break in a run leaves is
+	// reported by the first pass of the barrier's release all the same.
 	a.queuedOutside = 0
 	a.mu.Unlock()
 	for _, report := range batch {
@@ -1694,20 +1692,10 @@ func (a *Agent) flushQueued() {
 		return
 	}
 	if !running {
-		// A run's events pass the barrier this report holds, so a
-		// subscriber that started one from it would wait on itself.
-		// The mark, on the context it is handed, has [Agent.start]
-		// refuse that while the report is made.
-		made := new(atomic.Bool)
-		defer made.Store(true)
-		ctx = context.WithValue(a.eventContext(), waitingReportKey{a}, made)
+		ctx = a.eventContext()
 	}
 	a.holdReport(a.drainQueued(ctx))
 }
-
-// waitingReportKey marks the context of a report made while the agent
-// waits, with whether it has been made.
-type waitingReportKey struct{ a *Agent }
 
 // queuedOwed reports, with a.mu held, whether there are accepts to
 // report outside a run's events. A run in flight has them until its
@@ -1828,13 +1816,14 @@ func (a *Agent) takeReplays(subs []subscription) map[int][]*Question {
 // still taken for a subscriber: its item is reported at the run's next
 // event, not at once.
 //
-// fn does not start a run from inside an event: a run delivers its events
-// one at a time behind the one fn holds. From a run's events Prompt and
-// its like return [ErrRunning], and from a [Queued] report made while the
-// agent waits on calls they do so with the context fn was handed; with
-// another context there they wait on fn for ever, as [Agent.WaitForTasks]
-// does. A goroutine fn starts, with a context of its own, starts a run
-// once the event is delivered.
+// fn does not start a run from inside an event, since a run delivers its
+// events one at a time behind the one fn holds. While a run goes,
+// [Agent.Prompt] and its like return [ErrRunning]. From any event that
+// comes while the agent is idle, a [Queued] report, a [QueueDropped], a
+// [QuarantineAdded] or a question asked between runs, a run fn starts
+// with Prompt, Continue or Resume blocks for ever, whatever its context.
+// A goroutine fn starts can start one: it waits for the event to be
+// delivered.
 func (a *Agent) Subscribe(fn func(context.Context, Event) error) (unsubscribe func()) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

@@ -1138,16 +1138,16 @@ const (
 // the accept itself and a subscriber's error cannot refuse the item. A
 // subscriber's error on a report made between the run's events ends the
 // run at its next event, and on one made while calls were pending, the
-// next run at its first, which has a run_end and no run_start. The item
-// it failed on is not reported again. The error held for the next run is
-// forgotten with the pending calls, or when the subscriber that returned
-// it unsubscribes.
+// next run at its first, which has a run_end and no run_start. The agent
+// does not report the item it failed on again, but the session package's
+// recorder writes an input whose write failed with its next queued write.
+// The error held for the next run is forgotten with the pending calls, or
+// when the subscriber that returned it unsubscribes.
 //
 // While the agent waits idle on calls the event comes under the values of
 // the last run's context, not the accept's, and under a background
-// context before the first run. A subscriber cannot start a run from it:
-// with the context it was handed that is refused with [ErrRunning], and
-// with any other it waits on itself.
+// context before the first run. A subscriber does not start a run from it
+// ([Agent.Subscribe]).
 //
 // RunID names the run that was in flight when the item was accepted,
 // from the moment it was started, and is empty when the agent was idle

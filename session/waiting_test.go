@@ -323,6 +323,35 @@ func TestAFailedWriteWhileAnApprovalWaitsIsToldByTheNextRun(t *testing.T) {
 	}
 }
 
+// An input whose write failed is not reported again, and the recorder
+// writes it with its next queued write.
+func TestAnInputWhoseWriteFailedIsWrittenWithTheNext(t *testing.T) {
+	r := newLostRig(t, "far")
+	r.calls = callsModel{"gate"}
+	store := &queueFails{MemoryStore: r.store.MemoryStore}
+	rec, s, err := session.Start(r.ctx, store, agentsession.Header{})
+	r.must(err)
+	r.id = s.ID()
+	a := r.agent(rec)
+	_, err = a.Prompt(r.ctx, openresponses.UserText("go"))
+	r.must(err)
+
+	store.armed.Store(true)
+	a.Steer(openresponses.UserText("one"))
+	if err := a.WaitForTasks(r.ctx); !errors.Is(err, errStoreFull) {
+		t.Fatalf("WaitForTasks = %v, want the write's error", err)
+	}
+	r.queuedEntries(0, true)
+	a.Steer(openresponses.UserText("two"))
+	var got []string
+	for _, q := range r.queuedEntries(2, false) {
+		got = append(got, q.Item.(*openresponses.Message).Text())
+	}
+	if !slices.Equal(got, []string{"one", "two"}) {
+		t.Errorf("queued = %q, want one and two", got)
+	}
+}
+
 // A compaction or a rewind made in the live process while the input waits,
 // then a death: the resumed session hands the input over once.
 func TestAWaitingInputSurvivesACompactionOrARewindAndADeath(t *testing.T) {

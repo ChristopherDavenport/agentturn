@@ -715,34 +715,3 @@ func TestQueuedItemDroppedBetweenReportsIsNotReported(t *testing.T) {
 	log.until(t, "queued")
 	log.still(t)
 }
-
-// A subscriber hearing a report while the agent waits cannot start a run
-// with the context it was handed: the report holds what a run delivers
-// its events through.
-func TestARunStartedFromAWaitingReportIsRefused(t *testing.T) {
-	a := gated()
-	got := make(chan error, 1)
-	defer a.Subscribe(func(ectx context.Context, ev Event) error {
-		if _, ok := ev.(*Queued); ok {
-			_, err := a.Resume(ectx, Approve("call_gate"))
-			got <- err
-		}
-		return nil
-	})()
-	ctx := context.Background()
-	if _, err := a.Prompt(ctx, openresponses.UserText("go")); err != nil {
-		t.Fatal(err)
-	}
-	a.Steer(alsoThis())
-	select {
-	case err := <-got:
-		if !errors.Is(err, ErrRunning) {
-			t.Errorf("Resume from the report = %v, want ErrRunning", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Resume from the report hangs")
-	}
-	if _, err := a.Resume(ctx, Approve("call_gate")); err != nil {
-		t.Errorf("Resume after it = %v", err)
-	}
-}

@@ -15,12 +15,17 @@ versions may break the API.
   result, a message steered or delivered to the agent itself, an event. A
   process that died during an approval lost them; a task's result came
   back as one that "did not reach this conversation". An idle agent with
-  nothing pending, or with no subscriber, is as before. What a subscriber
-  sees while the agent waits:
+  nothing pending, or with no subscriber, is as before.
+
+  **A host has to check this:** `WaitForTasks`, and `WaitForWatches`
+  through it, may now return an error that is not its context's, the one a
+  `queued` report failed with. It does not mean that work is still running.
+
+  What a subscriber sees while the agent waits:
   - `queued` with no run ID, under the values of the last run's context,
     not the accept's, and under a background context before the first run;
-  - starting a run from it with the context handed returns `ErrRunning`;
-    with another context it waits on itself;
+  - a run it starts from it with `Prompt`, `Continue` or `Resume` blocks
+    for ever, as from any event that comes while the agent is idle;
   - a report it fails ends the next run at its first event, with
     `run_end`, no `run_start` and the calls still pending. The error is
     forgotten when no call is pending or the subscriber unsubscribes;
@@ -30,7 +35,8 @@ versions may break the API.
 - A subscriber that fails on a `queued` report no longer costs the reports
   behind it, which were dropped, their items then taken by a run with no
   entry on record. They are made now, and only the one that failed is not
-  made again. `run_end` is delivered when a report ahead of it fails, where
+  made again: the agent does not report it again, but `session`'s recorder
+  writes it with its next queued write. `run_end` is delivered when a report ahead of it fails, where
   no subscriber got it; a report that fails after a run's last turn, with
   calls pending, ends the next run rather than being dropped. An item
   `DropQueued` takes while earlier reports are made is not reported.

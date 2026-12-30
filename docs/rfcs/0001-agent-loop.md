@@ -1588,15 +1588,17 @@ ends the next run at its first event, with the calls still pending, so
 that run has a `run_end` and no `run_start`; what is accepted later is
 still reported, and the first error is the one kept, until no call is
 pending or the subscriber that returned it is gone. A run started from
-inside that report would wait on it: the reference refuses one made
-with the context it handed the subscriber. An idle agent with nothing
+inside that report, as from any event delivered while no run is going,
+waits on it for ever. An idle agent with nothing
 pending reports it at the start of the next run. The report follows
 the accept, so a host that must not lose an input writes it before
 queueing it rather than from the event, and a subscriber's error
 cannot refuse the item; an error on a report delivered between
 the run's events ends the run at its next event, as one on a report
 delivered ahead of that event does. A report that failed is not made
-again, and the reports behind it are still made. A run's `run_end` is
+again, though the reference's recorder keeps an input whose write
+failed and writes it with its next queued write. The reports behind it
+are still made. A run's `run_end` is
 delivered whatever failed ahead of it, and an error no event before it
 ended the run on is kept for the next run when calls are pending, and
 dropped when none is.
