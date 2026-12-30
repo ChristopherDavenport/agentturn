@@ -227,7 +227,8 @@ func TestAnOwedQueuedInputKeepsItsMarksAcrossARestart(t *testing.T) {
 			t.Errorf("queued entry %s: visible %v trust %+v instructions_part %+v, want format 0.21's members", q.ID, q.Visible, q.Trust, q.InstructionsPart)
 		}
 		for name := range q.Unknown {
-			if strings.HasPrefix(name, "agentturn:") {
+			// The mark of a copy is not one of the input's marks.
+			if strings.HasPrefix(name, "agentturn:") && name != requeuesMember {
 				t.Errorf("queued entry %s carries the interim member %s", q.ID, name)
 			}
 		}
