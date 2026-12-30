@@ -27,9 +27,9 @@
 // the call's late result, and cancelling the call's task sends
 // tasks/cancel, whatever the callee's relation. The tool finds such a
 // task again by its ID after a restart (agenttool.TaskResumer),
-// following it with tasks/get; an agent that cannot be asked then has not
-// lost the task, and only one that answers it does not have it has. A
-// question the task asks after the call
+// following it with tasks/get. The task is lost only when the agent
+// answers that it does not have it. An agent that cannot be asked then has
+// not lost it. A question the task asks after the call
 // returned ends the call's task with the question as its result, as inside
 // the call, and a permission it asks for is carried by the task under
 // [WithTaskPermissions]. Each time the
