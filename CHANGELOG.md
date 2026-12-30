@@ -43,20 +43,6 @@ versions may break the API.
 - Fixed (`front/a2a`): an `Escalated` read back from JSON had the arguments
   `null` when the decision had not rewritten them, and the call, once approved,
   ran with those.
-- Added: `Config.BeforeRelease`, which reads the answers to calls that waited on
-  someone before the calls run and returns the ones to go on with, so a harness
-  whose rules changed meanwhile can refuse a call that was approved, or one held
-  beside it. `Agent.Resume` calls it, and `Ask` after an accept, a nested call's
-  and a sub-agent's among them. Without it an approved call runs as it was
-  decided, as before. RFC 0001 draft 0.12.
-- Fixed (`front/a2a`, `tools/agent`): under `WithEscalation`, and
-  `WithAskParent`, an approval ran a call that the rules had come to deny while
-  it waited, and released the calls held beside it. With a `BeforeRelease` on the
-  agent the rules in force when the answer arrives decide. The hook must answer
-  the held calls itself: both leave them to it. When it fails, nothing runs: a
-  task goes on waiting for the same answer, its status saying
-  `a2a.UndecidedText`, and the hook's error, which `Resume` returns under the new
-  `ErrNotReleased`, goes to the a2a SDK's log and not to the caller.
 - Fixed: what a person says with an approval, or answering a question while a run
   goes on, was not known as theirs, so a compaction could drop it. Such a note
   now carries a trigger (`Note.Trigger`, its `item_end`): the `Resume`'s, or the
@@ -74,9 +60,6 @@ versions may break the API.
   `a2a.ErrTaskNotCancelable`, as one whose cancel comes a moment later does.
   One that finds the run just before stands: the task says canceled and nothing
   after it, where it could go on to say `completed` or `failed`.
-- Fixed: two `Agent.Resume` calls at once could both run a call that both
-  approved. The one that comes second, when the calls were answered or changed
-  after it read them, returns `ErrNotPending` and runs nothing.
 - Fixed: under `Config.AskTaskQuestions`, an answer that ended its task could
   be cut off by that end before its own reply was in, and the model was told that
   it "did not reach the task: the question was withdrawn", what the person said
@@ -93,6 +76,26 @@ versions may break the API.
   words that tell a model how to wait for a task (`Started`), and those that write
   what a task's owner chose into a model's text (`ID`, `Short`, `Work`, `Status`).
   Experimental, as tasks are.
+
+## v0.0.69 - 2026-12-30
+
+- Added: `Config.BeforeRelease`, which reads the answers to calls that waited on
+  someone before the calls run and returns the ones to go on with, so a harness
+  whose rules changed meanwhile can refuse a call that was approved, or one held
+  beside it. `Agent.Resume` calls it, and `Ask` after an accept, a nested call's
+  and a sub-agent's among them. Without it an approved call runs as it was
+  decided, as before. RFC 0001 draft 0.12.
+- Fixed (`front/a2a`, `tools/agent`): under `WithEscalation`, and
+  `WithAskParent`, an approval ran a call that the rules had come to deny while
+  it waited, and released the calls held beside it. With a `BeforeRelease` on the
+  agent the rules in force when the answer arrives decide. The hook must answer
+  the held calls itself: both leave them to it. When it fails, nothing runs: a
+  task goes on waiting for the same answer, its status saying
+  `a2a.UndecidedText`, and the hook's error, which `Resume` returns under the new
+  `ErrNotReleased`, goes to the a2a SDK's log and not to the caller.
+- Fixed: two `Agent.Resume` calls at once could both run a call that both
+  approved. The one that comes second, when the calls were answered or changed
+  after it read them, returns `ErrNotPending` and runs nothing.
 
 ## v0.0.68 - 2026-12-29
 
