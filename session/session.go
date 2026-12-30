@@ -1327,12 +1327,12 @@ type writer struct {
 	// forked path owes that nobody has taken up. The agent's own
 	// outlive a rebase, since the agent still holds them.
 	inbox []*inboxItem
-	// dropsAhead holds the inputs, as their base items, whose drop
-	// [Recorder.Control]'s DropQueued wrote before the agent's
-	// [agentturn.QueueDropped] report of it arrived: the report then
-	// writes nothing for them, and an equal input queued again in
-	// between stays.
-	dropsAhead []openresponses.Item
+	// dropsAhead holds the inputs whose drop [Recorder.Control]'s
+	// DropQueued wrote before the agent's [agentturn.QueueDropped]
+	// report of it arrived: the report then writes nothing for them,
+	// and an equal input queued again in between stays. One still
+	// awaiting its queued event writes nothing for that either.
+	dropsAhead []*inboxItem
 
 	// run is the ID of the run being written, "" between runs; open
 	// lists, in order, the calls of that run with no output yet;
@@ -4121,7 +4121,7 @@ func (w *writer) dropQueued(ctx context.Context, items openresponses.Items, repo
 	for _, item := range items {
 		base, _ := agentturn.Unhide(item)
 		if reported {
-			if i := slices.Index(w.dropsAhead, base); i >= 0 {
+			if i := slices.IndexFunc(w.dropsAhead, func(in *inboxItem) bool { return in.item == base }); i >= 0 {
 				w.dropsAhead = slices.Delete(w.dropsAhead, i, i+1)
 				continue
 			}
@@ -4147,9 +4147,7 @@ func (w *writer) dropQueued(ctx context.Context, items openresponses.Items, repo
 	}
 	w.inbox = slices.DeleteFunc(w.inbox, func(in *inboxItem) bool { return slices.Contains(gone, in) })
 	if !reported {
-		for _, in := range gone {
-			w.dropsAhead = append(w.dropsAhead, in.item)
-		}
+		w.dropsAhead = append(w.dropsAhead, gone...)
 	}
 	return nil
 }
@@ -6646,6 +6644,15 @@ func (w *writer) handle(ctx context.Context, ev agentturn.Event) error {
 func (w *writer) queued(ctx context.Context, e *agentturn.Queued) error {
 	if e.Item == nil {
 		return nil
+	}
+	// A delivery under way had already taken the event of an input
+	// dropped since: it arrives after the drop was written, and before
+	// the drop's own report.
+	for _, in := range w.dropsAhead {
+		if in.awaiting && in.item == e.Item {
+			in.awaiting = false
+			return nil
+		}
 	}
 	for _, in := range w.inbox {
 		if in.awaiting && in.item == e.Item {

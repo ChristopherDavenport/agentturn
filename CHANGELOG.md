@@ -5,6 +5,14 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+### Fixed
+
+- `session`: an input dropped through `Recorder.Control`'s `DropQueued` while
+  its `queued` event was being delivered was written as queued again, so the
+  session owed it, and a resume handed it back to the agent.
+
 ## v0.0.70 - 2026-12-29
 
 - Added (`front/a2a`): `OpenFileStore`, a `ConversationStore` in files of one
