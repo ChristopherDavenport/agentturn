@@ -1029,9 +1029,12 @@ type Note struct {
 	// while it ran, and [InputResume] for a person's note on a Resume's
 	// output answer.
 	Mode InputMode
-	// Trigger is what its item_end carries: the trigger of the Resume
-	// that brought a note on an output answer, and none for a note on a
-	// call of a batch.
+	// Trigger is what its item_end carries, and what says that it is a
+	// person's words ([PersonMessages]): the trigger of the Resume that
+	// brought it, or, for one said while the run went on, the run's when
+	// that is the person's or a caller's, and [TriggerHuman] when the answer
+	// names a person on another run. A note on a call of a batch that a
+	// policy or another model said, a decision's among them, has none.
 	Trigger Trigger
 	// CallID is the call the note was said about, for a nested call or a
 	// tool's question the batch call it was made under. A note equal to

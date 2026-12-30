@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ChristopherDavenport/agenttool"
@@ -480,5 +482,128 @@ func TestAnEndedTasksAgentRunsNoMore(t *testing.T) {
 	}
 	if agent.State().Running || model.count() != 2 {
 		t.Errorf("running %v, the model asked %d times, want 2", agent.State().Running, model.count())
+	}
+}
+
+// TestACancelOfATaskThatHasAnswered: a cancel that comes once the task's run has
+// ended with an answer, recorded and stored, and before the task says completed,
+// finds nothing to stop. The task completes, and the caller is told that it is not
+// canceled, as one whose cancel came a moment later is.
+func TestACancelOfATaskThatHasAnswered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store, log := &MemoryStore{}, &runLog{}
+		var h a2asrv.RequestHandler
+		var id atomic.Value
+		canceled := make(chan error, 1)
+		h = New(agentturn.Config{Model: callsThenDone{}}, WithConversationStore(store),
+			WithRecorderFor(func(ctx context.Context, contextID string, a *agentturn.Agent) (context.Context, func(), error) {
+				rctx, detach, err := log.attach(ctx, contextID, a)
+				return rctx, func() {
+					// The run is over and stored. The cancel does all it can now.
+					go func() {
+						_, err := h.OnCancelTask(context.Background(), &a2a.TaskIDParams{ID: id.Load().(a2a.TaskID)})
+						canceled <- err
+					}()
+					synctest.Wait()
+					detach()
+				}, err
+			})).RequestHandler()
+		msg := userMessage("go")
+		msg.ContextID = "c1"
+		var last a2a.Event
+		for ev, err := range h.OnSendMessageStream(context.Background(), &a2a.MessageSendParams{Message: msg}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			id.Store(ev.TaskInfo().TaskID)
+			last = ev
+		}
+		if tr, _ := store.Load(context.Background(), "c1"); len(tr) == 0 || log.last().reason != agentturn.ReasonDone {
+			t.Fatalf("the conversation holds %d items after a run that ended %s, want the answer kept", len(tr), log.last().reason)
+		}
+		if st, ok := last.(*a2a.TaskStatusUpdateEvent); !ok || st.Status.State != a2a.TaskStateCompleted {
+			t.Errorf("the stream ended with %+v, want the task completed", last)
+		}
+		if err := <-canceled; !errors.Is(err, a2a.ErrTaskNotCancelable) {
+			t.Errorf("cancel = %v, want %v", err, a2a.ErrTaskNotCancelable)
+		}
+		if task, err := h.OnGetTask(context.Background(), &a2a.TaskQueryParams{ID: id.Load().(a2a.TaskID)}); err != nil || task.Status.State != a2a.TaskStateCompleted {
+			t.Errorf("the task afterwards = %+v, %v", task, err)
+		}
+	})
+}
+
+// saidStates are the states a run or a cancel wrote.
+func saidStates(q *capture) (out []a2a.TaskState) {
+	for _, ev := range q.events {
+		if st, ok := ev.(*a2a.TaskStatusUpdateEvent); ok {
+			out = append(out, st.Status.State)
+		}
+	}
+	return out
+}
+
+// TestACancelBeforeTheStatusOfATaskThatHasAnswered: the conversation is free
+// before the task says completed. A cancel between the two finds no run and
+// nothing to settle, and does not say canceled beside it.
+func TestACancelBeforeTheStatusOfATaskThatHasAnswered(t *testing.T) {
+	exec := New(agentturn.Config{Model: callsThenDone{}})
+	cq := &capture{}
+	q := &probe{at: func(ev a2a.Event) {
+		if st, ok := ev.(*a2a.TaskStatusUpdateEvent); ok && st.Status.State == a2a.TaskStateCompleted {
+			working := &a2a.Task{ID: "t1", ContextID: "c1", Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}
+			if err := exec.Cancel(context.Background(), &a2asrv.RequestContext{TaskID: "t1", ContextID: "c1", StoredTask: working}, cq); err != nil {
+				t.Error(err)
+			}
+		}
+	}}
+	if err := exec.Execute(context.Background(), &a2asrv.RequestContext{Message: userMessage("go"), TaskID: "t1", ContextID: "c1"}, q); err != nil {
+		t.Fatal(err)
+	}
+	want := []a2a.TaskState{a2a.TaskStateWorking, a2a.TaskStateCompleted}
+	if got := saidStates(&q.capture); !slices.Equal(got, want) || len(cq.events) != 0 {
+		t.Errorf("the run wrote %v and the cancel %v, want %v and nothing", got, saidStates(cq), want)
+	}
+	if len(exec.answered) != 0 {
+		t.Errorf("the executor still holds %d tasks that have ended", len(exec.answered))
+	}
+}
+
+// TestACancelAsTheTasksLastRunEnds: a cancel that finds the run once it is over,
+// and before the executor takes the task for ended, has said canceled. The task
+// says nothing else, here what its bound on handoffs would have it say.
+func TestACancelAsTheTasksLastRunEnds(t *testing.T) {
+	transfer := agenttool.NewFunc("transfer", "", nil, func(context.Context, agenttool.Call) (agenttool.Result, error) {
+		return agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "transferred"}, Terminate: true}, nil
+	})
+	cfg := agentturn.Config{Model: alwaysCalls{"transfer"}, Tools: []agenttool.Tool{transfer}}
+	store := &MemoryStore{}
+	canceled := make(chan error, 1)
+	ended := 0
+	var exec *Executor
+	exec = New(cfg, WithConversationStore(store), WithMaxHandoffs(1),
+		WithHandoff(func(context.Context, *agentturn.RunEnd, []*agentturn.ToolEnd) (agentturn.Config, bool) {
+			if ended++; ended == 2 {
+				said := make(chan struct{})
+				go func() {
+					q := &probe{at: func(a2a.Event) { close(said) }}
+					canceled <- exec.Cancel(context.Background(), &a2asrv.RequestContext{TaskID: "t1", ContextID: "c1"}, q)
+				}()
+				<-said
+			}
+			return cfg, true
+		}))
+	q := &capture{}
+	if err := exec.Execute(context.Background(), &a2asrv.RequestContext{Message: userMessage("go"), TaskID: "t1", ContextID: "c1"}, q); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-canceled; err != nil {
+		t.Error(err)
+	}
+	if got := saidStates(q); len(got) == 0 || got[len(got)-1] != a2a.TaskStateCanceled {
+		t.Errorf("the run wrote %v, want it to end with %v", got, a2a.TaskStateCanceled)
+	}
+	if tr, _ := store.Load(context.Background(), "c1"); len(tr) == 0 || len(unanswered(tr)) != 0 {
+		t.Errorf("the conversation holds %d items, %d of them unanswered calls", len(tr), len(unanswered(tr)))
 	}
 }

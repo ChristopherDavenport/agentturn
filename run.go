@@ -726,7 +726,7 @@ type runner struct {
 	// callNotes holds, by the batch's call, the notes said under it:
 	// an accept's note on a nested call it made, and what the user
 	// said answering a question its tool asked.
-	callNotes map[string]openresponses.Items
+	callNotes map[string][]Note
 	// noteKeys are the keys of callNotes in the order each first had a
 	// note, so notes no batch call takes are held in the order said.
 	noteKeys []string
@@ -949,6 +949,27 @@ func answerNoteItem(note, by string) openresponses.Item {
 	return openresponses.DeveloperText(note)
 }
 
+// saidUnder is the trigger the note of an answer by by, given while a run under
+// run goes on, is said under: what a person says is theirs, so a fold keeps it
+// ([PersonMessages]). It is run's when that is the person's, or the caller's of a
+// served agent with an answer that names nobody. A person named on any other run
+// is only known to be one. A policy's words, another model's, and those of nobody
+// named on a run no person began are under none.
+func saidUnder(by string, run Trigger) Trigger {
+	switch by {
+	case "":
+		if run.Kind == TriggerHuman || run.Kind == TriggerA2A {
+			return run
+		}
+	case agenttool.ByHuman:
+		if run.Kind == TriggerHuman {
+			return run
+		}
+		return Trigger{Kind: TriggerHuman}
+	}
+	return Trigger{}
+}
+
 // answerNote is the note on a Resume's output answer, for the call it
 // answers.
 type answerNote struct {
@@ -973,8 +994,9 @@ func (r *runner) holdNotesOf(p *callState) {
 	delete(r.callNotes, p.call.CallID)
 	r.noteKeys = slices.DeleteFunc(r.noteKeys, func(id string) bool { return id == p.call.CallID })
 	r.noteMu.Unlock()
-	for _, item := range said {
-		r.hold(Note{Item: item, Mode: InputTool, CallID: p.call.CallID})
+	for _, n := range said {
+		n.CallID = p.call.CallID
+		r.hold(n)
 	}
 }
 
@@ -1082,7 +1104,7 @@ func (r *runner) batchCall(id string) {
 // output: under the first of ids that is a call of a batch or one
 // nested under it, and when none is, under the first that names a call
 // at all, which the batch then holds as a stray ([runner.holdStrays]).
-func (r *runner) sayUnder(note openresponses.Item, ids ...string) {
+func (r *runner) sayUnder(note Note, ids ...string) {
 	r.noteMu.Lock()
 	defer r.noteMu.Unlock()
 	id := ""
@@ -1109,7 +1131,7 @@ func (r *runner) sayUnder(note openresponses.Item, ids ...string) {
 		id = "-"
 	}
 	if r.callNotes == nil {
-		r.callNotes = map[string]openresponses.Items{}
+		r.callNotes = map[string][]Note{}
 	}
 	if _, ok := r.callNotes[id]; !ok {
 		r.noteKeys = append(r.noteKeys, id)
@@ -1133,8 +1155,9 @@ func (r *runner) holdStrays() {
 		if callID == "-" {
 			callID = ""
 		}
-		for _, item := range stray[id] {
-			r.hold(Note{Item: item, Mode: InputTool, CallID: callID})
+		for _, n := range stray[id] {
+			n.CallID = callID
+			r.hold(n)
 		}
 	}
 }
@@ -1160,12 +1183,12 @@ type notedKey struct{}
 // parent's, so the note goes to the run whose tool asked: the
 // innermost run takes it, and the runs around it do not.
 func (r *runner) noteElicitor(elicit agenttool.Elicitor) agenttool.Elicitor {
-	return answerNoting(elicit, func(note openresponses.Item, callID string) { r.sayUnder(note, callID) })
+	return answerNoting(elicit, func(note Note, callID string) { r.sayUnder(note, callID) })
 }
 
 // answerNoting is [runner.noteElicitor] with say told of each note and the call
 // it was said under, for a question asked with no run to hold it.
-func answerNoting(elicit agenttool.Elicitor, say func(note openresponses.Item, callID string)) agenttool.Elicitor {
+func answerNoting(elicit agenttool.Elicitor, say func(note Note, callID string)) agenttool.Elicitor {
 	return func(ctx context.Context, q agenttool.Elicitation) (agenttool.Answer, error) {
 		mine := ctx.Value(notedKey{}) == nil
 		if mine {
@@ -1190,7 +1213,7 @@ func answerNoting(elicit agenttool.Elicitor, say func(note openresponses.Item, c
 			// The answerer's words, in their voice: a person's as a
 			// user message, a rule's or another model's as the
 			// harness's.
-			say(answerNoteItem(ans.Note, ans.By), call.ID)
+			say(Note{Item: answerNoteItem(ans.Note, ans.By), Mode: InputTool, Trigger: saidUnder(ans.By, TriggerFromContext(ctx))}, call.ID)
 		}
 		return ans, err
 	}
@@ -3668,7 +3691,12 @@ func (r *runner) approvedBatch(ctx context.Context, approved []approval) ([]agen
 			// The person's note comes first; a note the hook gives the
 			// call below, or the one the decision that held it gave,
 			// follows it.
-			p.notes = append(p.notes, Note{Item: answerNoteItem(ap.note, ap.by), Mode: InputTool})
+			n := Note{Item: answerNoteItem(ap.note, ap.by), Mode: InputTool}
+			if ap.by == "" || ap.by == agenttool.ByHuman {
+				// Whoever resumed the run said it.
+				n.Trigger = TriggerFromContext(ctx)
+			}
+			p.notes = append(p.notes, n)
 		}
 		if ap.held != "" {
 			// The policy's note on the call it held is said now the
@@ -4095,7 +4123,7 @@ func (r *runner) invoke(ctx context.Context, tools agenttool.Set, turn int, name
 				// as a model call's does: after the outputs of the
 				// batch the invoking call belongs to.
 				if decision.Note != "" {
-					r.sayUnder(openresponses.DeveloperText(decision.Note), parent)
+					r.sayUnder(Note{Item: openresponses.DeveloperText(decision.Note), Mode: InputTool}, parent)
 				}
 			}
 		}

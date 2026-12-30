@@ -111,11 +111,15 @@ func (s *taskStore) List(context.Context, *a2a.ListTasksRequest) (*a2a.ListTasks
 	return nil, a2a.ErrUnsupportedOperation
 }
 
-// peer serves exec over JSON-RPC under httptest, its tasks in tasks, and
-// returns a client sending token's bearer.
+// peer serves exec over JSON-RPC under httptest, its tasks in tasks (nil: where
+// the executor keeps them), and returns a client sending token's bearer.
 func peer(t *testing.T, exec *Executor, tasks a2asrv.TaskStore) func(token string) *a2aclient.Client {
 	t.Helper()
-	srv := httptest.NewServer(a2asrv.NewJSONRPCHandler(exec.RequestHandler(a2asrv.WithTaskStore(tasks))))
+	var opts []a2asrv.RequestHandlerOption
+	if tasks != nil {
+		opts = append(opts, a2asrv.WithTaskStore(tasks))
+	}
+	srv := httptest.NewServer(a2asrv.NewJSONRPCHandler(exec.RequestHandler(opts...)))
 	t.Cleanup(srv.Close)
 	card := exec.Secure(AgentCard(context.Background(), agentturn.Config{Name: "callee"}, srv.URL, "1"))
 	return func(token string) *a2aclient.Client {
@@ -626,6 +630,20 @@ func TestCancelOutlivesItsRequest(t *testing.T) {
 		t.Errorf("events = %+v, want the task canceled", q.events)
 	}
 	settledAs(t, store, task.ContextID, log, "alice", ids...)
+}
+
+// TestACancelsRequestLastsAsLongAsItSettles pins that the handler answers a
+// cancel whose caller hung up once the task is canceled in its store, so what
+// waits for the requests, a Server's Close, waits for that.
+func TestACancelsRequestLastsAsLongAsItSettles(t *testing.T) {
+	exec, tasks := New(agentturn.Config{Model: callsThenDone{"remote"}}, WithAuthenticator(tokenAuth(map[string]string{"a-token": "alice"})), WithCallerTools(remoteTool)), &taskStore{}
+	task := send(t, peer(t, exec, tasks)("a-token"), userMessage("go"))
+	ctx, hangUp := context.WithCancel(as("a-token"))
+	hangUp()
+	got, err := exec.RequestHandler(a2asrv.WithTaskStore(tasks)).OnCancelTask(ctx, &a2a.TaskIDParams{ID: task.ID})
+	if err != nil || got.Status.State != a2a.TaskStateCanceled {
+		t.Errorf("the cancel = %+v, %v, want the task canceled", got, err)
+	}
 }
 
 // alwaysCalls calls name on every request.

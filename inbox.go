@@ -643,12 +643,7 @@ func eventPayload(data json.RawMessage) string {
 // oneLine is s as text a header line holds: no control characters, at
 // most 128 bytes.
 func oneLine(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return ' '
-		}
-		return r
-	}, s)
+	s = flat(s)
 	if len(s) > 128 {
 		cut := 128
 		for cut > 0 && !utf8.RuneStart(s[cut]) {
@@ -1679,4 +1674,15 @@ func (a *Agent) dropSaves() {
 		default:
 		}
 	}
+}
+
+// flat is s with each control character and line or paragraph separator a
+// space.
+func flat(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
 }

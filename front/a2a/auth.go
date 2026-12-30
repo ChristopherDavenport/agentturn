@@ -181,8 +181,17 @@ func (e *Executor) Handler(next http.Handler) http.Handler {
 // [WithDeliverWhileBusy], and a cancel that comes as a run ends, which a
 // handler built with a2asrv.NewHandler can lose (see the package
 // documentation's section on cancel).
+//
+// The tasks are kept where opts say (a2asrv.WithTaskStore), else with the
+// conversations when their store has a method Tasks() a2asrv.TaskStore, as
+// [FileStore] does, else in memory.
 func (e *Executor) RequestHandler(opts ...a2asrv.RequestHandlerOption) a2asrv.RequestHandler {
-	h := a2asrv.NewHandler(e, append(opts, a2asrv.WithCallInterceptor(e.Interceptor()))...)
+	var all []a2asrv.RequestHandlerOption
+	if s, ok := e.store.(interface{ Tasks() a2asrv.TaskStore }); ok {
+		all = append(all, a2asrv.WithTaskStore(s.Tasks()))
+	}
+	all = append(append(all, opts...), a2asrv.WithCallInterceptor(e.Interceptor()))
+	h := a2asrv.NewHandler(e, all...)
 	if ih, ok := h.(*a2asrv.InterceptedHandler); ok {
 		ih.Handler = steering{RequestHandler: ih.Handler, e: e}
 	}

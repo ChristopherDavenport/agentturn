@@ -158,7 +158,8 @@ func Ask(ctx context.Context, call AskedCall) (*ToolDecision, bool) {
 				if c, ok := agenttool.CallFrom(ctx); ok {
 					asking = c.ID
 				}
-				r.sayUnder(answerNoteItem(ans.Note, by), call.CallID, call.Parent, asking)
+				note := Note{Item: answerNoteItem(ans.Note, by), Mode: InputTool, Trigger: saidUnder(ans.By, TriggerFromContext(ctx))}
+				r.sayUnder(note, call.CallID, call.Parent, asking)
 			} else {
 				// No run to hold it with, or the call is another
 				// agent's, whose caller sends the note on: the decision

@@ -2,9 +2,12 @@ package agentturn
 
 import (
 	"context"
+	"encoding/json"
+	"reflect"
 	"slices"
 	"testing"
 
+	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/openresponses"
 	"github.com/ChristopherDavenport/openresponses/echo"
 )
@@ -107,5 +110,144 @@ func TestAHostsPersonMessagesReachTheTransformAlone(t *testing.T) {
 	}
 	if hooked {
 		t.Error("a hook's context names the person's messages")
+	}
+}
+
+// notesOf collects, by its text, the trigger of each message's item_end, and in
+// *persons what the transform is last told the person wrote.
+func notesOf(cfg Config, persons *[]string) (Config, func(*Agent) map[string]Trigger) {
+	cfg.Transform = func(ctx context.Context, t Transcript) (Transcript, error) {
+		*persons = personTexts(ctx, t)
+		return t, nil
+	}
+	return cfg, func(a *Agent) map[string]Trigger {
+		ends := map[string]Trigger{}
+		a.Subscribe(func(_ context.Context, ev Event) error {
+			if end, ok := ev.(*ItemEnd); ok {
+				if m, ok := end.Item.(*openresponses.Message); ok {
+					ends[m.Text()] = end.Trigger
+				}
+			}
+			return nil
+		})
+		return ends
+	}
+}
+
+// TestAnApprovalsNoteIsThePersons: what a person says with an approval, or the
+// caller of a served agent, is theirs, so a fold keeps it. What a policy or another
+// model says with one is not, nor is what a hook says of the call, whoever resumes.
+func TestAnApprovalsNoteIsThePersons(t *testing.T) {
+	human, caller, timer := Trigger{Kind: TriggerHuman, Ref: "chris"}, Trigger{Kind: TriggerA2A, Ref: "alice"}, Trigger{Kind: "timer"}
+	for _, tc := range []struct {
+		name, by string
+		under    Trigger
+		trigger  Trigger
+		persons  bool
+	}{
+		{"nobody named, a person's resume", "", human, human, true},
+		{"a person", agenttool.ByHuman, human, human, true},
+		{"nobody named, a caller's resume", "", caller, caller, true},
+		{"nobody named, a timer's resume", "", timer, timer, false},
+		{"nobody named, no trigger", "", Trigger{}, Trigger{}, false},
+		{"a policy, on a person's resume", agenttool.ByPolicy, human, Trigger{}, false},
+		{"another model, on a person's resume", agenttool.ByAgent, human, Trigger{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var persons []string
+			cfg, watch := notesOf(Config{Model: &twoCalls{}, Tools: abTools(), BeforeToolCall: func(context.Context, ToolCallInfo) (*ToolDecision, error) {
+				return &ToolDecision{Action: Defer, Note: "it runs in the sandbox"}, nil
+			}}, &persons)
+			a := New(cfg)
+			ends := watch(a)
+			end, err := a.Prompt(context.Background(), openresponses.UserText("x"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var answers []Answer
+			for i, p := range end.Pending {
+				ans := Approve(p.Call.CallID).WithBy(tc.by)
+				if i == 0 {
+					ans = ans.WithNote("use ci/ instead")
+				}
+				answers = append(answers, ans)
+			}
+			if _, err := a.Resume(ContextWithTrigger(context.Background(), tc.under), answers...); err != nil {
+				t.Fatal(err)
+			}
+			if got := ends["use ci/ instead"]; !reflect.DeepEqual(got, tc.trigger) {
+				t.Errorf("the note's item_end has the trigger %+v, want %+v", got, tc.trigger)
+			}
+			if got := slices.Contains(persons, "use ci/ instead"); got != tc.persons {
+				t.Errorf("the person's messages are %q; the note among them: %v, want %v", persons, got, tc.persons)
+			}
+			if slices.Contains(persons, "it runs in the sandbox") || !ends["it runs in the sandbox"].IsZero() {
+				t.Errorf("the policy's note is under %+v, the person's messages are %q", ends["it runs in the sandbox"], persons)
+			}
+		})
+	}
+}
+
+// TestAnAnswerToAQuestionIsThePersons is TestAnApprovalsNoteIsThePersons for what is
+// said answering a question while the run goes on: [Ask]'s, about a call, and a
+// tool's own. A person named as the answerer is one whatever the run came from, and
+// is not the caller of a served agent; an answer that names nobody is under what
+// the run came from.
+func TestAnAnswerToAQuestionIsThePersons(t *testing.T) {
+	human, caller, timer := Trigger{Kind: TriggerHuman, Ref: "chris"}, Trigger{Kind: TriggerA2A, Ref: "alice"}, Trigger{Kind: "timer"}
+	read := agenttool.New("read", "", func(context.Context, echoArgs) (string, error) { return "contents", nil })
+	nested := agenttool.New("eval", "", func(ctx context.Context, _ echoArgs) (string, error) {
+		_, err := Invoke(ctx, "read", json.RawMessage(`{"text":"t"}`))
+		return "done", err
+	})
+	asks := agenttool.New("eval", "", func(ctx context.Context, _ echoArgs) (string, error) {
+		elicit, _ := agenttool.ElicitorFrom(ctx)
+		_, err := elicit(ctx, agenttool.Elicitation{Message: "which one?"})
+		return "done", err
+	})
+	for _, tc := range []struct {
+		name, by string
+		under    Trigger
+		trigger  Trigger
+		persons  bool
+	}{
+		{"nobody named, a person's run", "", human, human, true},
+		{"a person, on their run", agenttool.ByHuman, human, human, true},
+		{"nobody named, a caller's run", "", caller, caller, true},
+		{"a person, on a caller's run", agenttool.ByHuman, caller, Trigger{Kind: TriggerHuman}, true},
+		{"a person, on a timer's run", agenttool.ByHuman, timer, Trigger{Kind: TriggerHuman}, true},
+		{"nobody named, a timer's run", "", timer, Trigger{}, false},
+		{"a policy, on a person's run", agenttool.ByPolicy, human, Trigger{}, false},
+		{"another model, on a person's run", agenttool.ByAgent, human, Trigger{}, false},
+	} {
+		for what, eval := range map[string]agenttool.Tool{"asked about a call": nested, "a tool's question": asks} {
+			t.Run(tc.name+", "+what, func(t *testing.T) {
+				var persons []string
+				cfg, watch := notesOf(Config{Model: callsNamed{names: []string{"eval"}}, MaxTurns: 2, Tools: []agenttool.Tool{eval, read},
+					BeforeToolCall: func(_ context.Context, info ToolCallInfo) (*ToolDecision, error) {
+						if info.Call.Name == "read" {
+							return &ToolDecision{Action: Defer, Note: "it runs in the sandbox"}, nil
+						}
+						return nil, nil
+					},
+					ToolElicitor: func(context.Context, agenttool.Elicitation) (agenttool.Answer, error) {
+						return agenttool.Answer{Action: agenttool.ActionAccept, Note: "only go.mod", By: tc.by}, nil
+					}}, &persons)
+				a := New(cfg)
+				ends := watch(a)
+				if _, err := a.Prompt(ContextWithTrigger(context.Background(), tc.under), openresponses.DeveloperText("x")); err != nil {
+					t.Fatal(err)
+				}
+				if got, said := ends["only go.mod"]; !said || !reflect.DeepEqual(got, tc.trigger) {
+					t.Errorf("the note's item_end (%v) has the trigger %+v, want %+v", said, got, tc.trigger)
+				}
+				if got := slices.Contains(persons, "only go.mod"); got != tc.persons {
+					t.Errorf("the person's messages are %q; the note among them: %v, want %v", persons, got, tc.persons)
+				}
+				if slices.Contains(persons, "it runs in the sandbox") {
+					t.Error("the policy's note is among the person's messages")
+				}
+			})
+		}
 	}
 }

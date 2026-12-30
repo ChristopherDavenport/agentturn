@@ -5,6 +5,78 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Added (`front/a2a`): `OpenFileStore`, a `ConversationStore` in files of one
+  directory for a program that serves again after it stopped. A conversation
+  whose file a disk left empty or cut short begins anew, the file kept beside,
+  its name ending `.unreadable` (`.unreadable-2` and so on after it: none is
+  written over). It keeps the
+  transcripts, the calls put to a caller, the task each conversation waits on,
+  the owners, the ID of the session that records each (`Session`, `SetSession`)
+  and the tasks, so that a caller finds its task, and can answer it, after a
+  restart. A task that was under way is then served as failed, and `Recover` has
+  its conversation go on from the turn that was cut, as the session's record has
+  it. One store at a time holds a directory, by a Unix file lock. It opens the
+  directories dax v0.0.118 wrote.
+- Added (`front/a2a`): `Server`, an executor served until a program stops:
+  `NewServer`, `Mount` of the endpoint (`ServerPath`) and the card, both behind
+  the authenticator it requires, and `Close`, which refuses new work, ends the
+  runs with the cause `ErrServerClosed` and returns once their records are let go
+  of and their tasks' last statuses are saved, so that the stores can be closed.
+  `Executor` has the method `Cleanup`, which a2a-go calls, for that. The card names the origin a request reached, or `ServerOptions.URL`, which
+  `CheckURL` checks.
+- Added (`session`): the package `a2arecord`. Its `Recover`, called before a
+  `front/a2a` server over a `FileStore` serves, has a conversation whose turn
+  was cut by a kill go on from what its session's record has of it, each call
+  that was cut answered with `CutText`. Nothing is taken from a session that
+  holds a run which is not its caller's, a person's who resumed it say, ended
+  or not: the error names the conversation. The `session` module requires
+  `front/a2a` for it; a program that imports `session` alone builds nothing of
+  A2A.
+- Changed (`front/a2a`): `Executor.RequestHandler` keeps the tasks with the
+  conversations when their store has a method `Tasks() a2asrv.TaskStore`. An
+  `a2asrv.WithTaskStore` among its options goes before that.
+- Changed (`front/a2a`): `Executor.RequestHandler`'s handler answers a cancel once
+  the task is canceled, also when the caller has hung up. The cancel took effect
+  before too.
+- Fixed (`front/a2a`): an `Escalated` read back from JSON had the arguments
+  `null` when the decision had not rewritten them, and the call, once approved,
+  ran with those.
+- Fixed: what a person says with an approval, or answering a question while a run
+  goes on, was not known as theirs, so a compaction could drop it. Such a note
+  now carries a trigger (`Note.Trigger`, its `item_end`): the `Resume`'s, or the
+  run's when that is the person's or an A2A caller's, or `human` when the answer
+  names a person on another run. What a policy or another model says has none, as
+  before.
+- Fixed: the late result of a task cancelled by an abort or by the host gave the
+  reason alone (`aborted`) and dropped what the task's owner said of its end, that
+  some of its work goes on, say. It gives both now, `aborted: <the owner's words>`,
+  in the late output, its frame and the ended record. The owner's words are
+  made one line and cut at 300 bytes.
+- Fixed (`front/a2a`): a cancel that came between a task's answer, already on the
+  record and in the conversation, and the task's `completed` said that the task
+  was canceled. The task completes, and the caller gets
+  `a2a.ErrTaskNotCancelable`, as one whose cancel comes a moment later does.
+  One that finds the run just before stands: the task says canceled and nothing
+  after it, where it could go on to say `completed` or `failed`.
+- Fixed: under `Config.AskTaskQuestions`, an answer that ended its task could
+  be cut off by that end before its own reply was in, and the model was told that
+  it "did not reach the task: the question was withdrawn", what the person said
+  with it included, though the task had taken it. An answer on its way when its
+  task ends has half a second more.
+- Added: the started record of a task of another owner, an MCP server's say, has
+  the task's ref (`agenttool.TaskRef`), as that of the agent's own tasks had. A
+  session resumed after its harness was killed gives it back to the call's tool
+  (`Agent.ResumeTask`), which can then end the process that was left running.
+- Added: the package `tools/tasks`: the tools `tasks`, `task_output` and
+  `task_cancel`, with which a model lists, reads and stops the tasks its calls
+  handed back. `Tools` takes a function that gives the tasks: `Of(agent)`, or a
+  harness's own list, with other agents' tasks and those that ended. With it, the
+  words that tell a model how to wait for a task (`Started`), and those that write
+  what a task's owner chose into a model's text (`ID`, `Short`, `Work`, `Status`).
+  Experimental, as tasks are.
+
 ## v0.0.69 - 2026-12-30
 
 - Added: `Config.BeforeRelease`, which reads the answers to calls that waited on

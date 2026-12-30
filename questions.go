@@ -40,6 +40,10 @@ const askRearm = 10 * time.Minute
 // notes of its answers go with the late result.
 const askSettle = time.Second
 
+// answerGrace is how long an answer on its way may still be taken once its
+// task has ended. It is under askSettle, which waits for it.
+const answerGrace = askSettle / 2
+
 // TaskQuestion is a held task's question put to the elicitor after the
 // call that started the task returned ([Config.AskTaskQuestions]). The
 // call is on the elicitor's context as agenttool.CallFrom too, as for a
@@ -131,7 +135,7 @@ type askedQuestion struct {
 	// answer is the answer the task has not taken, to be sent again, and
 	// note what was said with it, for the model once the task has it.
 	answer *agenttool.Answer
-	note   openresponses.Item
+	note   Note
 	// permission is set for a question that asks for one, whose answer
 	// nothing tells the model of.
 	permission bool
@@ -177,8 +181,8 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 	notifier, _ := lt.task.(agenttool.TaskNotifier)
 	// What the answerer says with an answer is kept until the task has the
 	// answer, then held with the task for its late result.
-	var said openresponses.Item
-	elicit := answerNoting(lt.elicit, func(note openresponses.Item, _ string) { said = note })
+	var said Note
+	elicit := answerNoting(lt.elicit, func(note Note, _ string) { said = note })
 	ctx = agenttool.ContextWithElicitor(ctx, elicit)
 	first, most := ts.askRetry()
 	asked := map[string]*askedQuestion{}
@@ -186,9 +190,9 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 	lost := func(q *askedQuestion, why string) {
 		if q.answer != nil {
 			if !q.permission {
-				lt.hold(lostAnswerNote(lt, *q.answer, why))
+				lt.hold(Note{Item: lostAnswerNote(lt, *q.answer, why), Mode: InputTool})
 			}
-			q.answer, q.note = nil, nil
+			q.answer, q.note = nil, Note{}
 		}
 	}
 	// why is why an answer given now would not reach the task.
@@ -286,7 +290,7 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 				}
 				if q.answer == nil {
 					qctx := context.WithValue(ctx, taskQuestionKey{}, TaskQuestion{CallID: lt.callID, Tool: lt.tool, TaskID: lt.task.ID(), Key: key})
-					said = nil
+					said = Note{}
 					if p, ok := lt.task.(PermissionTask); ok {
 						if call, ok := p.Permission(key); ok {
 							q.permission = true
@@ -298,7 +302,7 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 						// The task no longer asks it. An answer given all
 						// the same reaches nothing.
 						if err == nil && ans.Action != agenttool.ActionCancel && !q.permission {
-							lt.hold(lostAnswerNote(lt, ans, why()))
+							lt.hold(Note{Item: lostAnswerNote(lt, ans, why()), Mode: InputTool})
 						}
 						delete(asked, key)
 						continue
@@ -325,11 +329,11 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 					failures = 0
 					q.answer, q.note, q.wait = &ans, said, 0
 				}
-				err := answerer.Answer(ctx, key, *q.answer)
+				err := ts.answer(ctx, lt, answerer, key, *q.answer)
 				switch {
 				case err == nil:
 					lt.hold(q.note)
-					q.done, q.answer, q.note = true, nil, nil
+					q.done, q.answer, q.note = true, nil, Note{}
 				case ctx.Err() != nil:
 					return
 				case q.failed >= answerRetries:
@@ -375,6 +379,25 @@ func (ts *agentTasks) ask(ctx context.Context, lt *liveTask) {
 	}
 }
 
+// answer gives lt's task the answer to its question key, under ctx. An end of
+// the task does not cut it off at once: that is often the answer's own doing,
+// and a poll may read it before the answer's reply is in.
+func (ts *agentTasks) answer(ctx context.Context, lt *liveTask, to agenttool.TaskAnswerer, key string, ans agenttool.Answer) error {
+	actx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	defer context.AfterFunc(ctx, func() {
+		if lt.ended() {
+			select {
+			case <-time.After(answerGrace):
+			case <-ts.closed.Done():
+			case <-actx.Done():
+			}
+		}
+		cancel()
+	})()
+	return to.Answer(actx, key, ans)
+}
+
 // askStall is how long after the asking stops it is tried again.
 func (ts *agentTasks) askStall() time.Duration {
 	if ts.rearmAfter > 0 {
@@ -414,8 +437,8 @@ func lostAnswerNote(lt *liveTask, ans agenttool.Answer, why string) openresponse
 }
 
 // hold keeps a note of one of the task's answers for its late result.
-func (lt *liveTask) hold(note openresponses.Item) {
-	if note == nil {
+func (lt *liveTask) hold(note Note) {
+	if note.Item == nil {
 		return
 	}
 	lt.mu.Lock()
@@ -426,7 +449,7 @@ func (lt *liveTask) hold(note openresponses.Item) {
 // lateNotes are the notes held for the late output of one call's task.
 type lateNotes struct {
 	task  string
-	items []openresponses.Item
+	notes []Note
 }
 
 // keepTaskNotes hands the notes held on lt to its late result, after its
@@ -440,10 +463,10 @@ func (ts *agentTasks) keepTaskNotes(lt *liveTask) {
 	case <-time.After(askSettle):
 	}
 	lt.mu.Lock()
-	items := lt.notes
+	notes := lt.notes
 	lt.notes = nil
 	lt.mu.Unlock()
-	if len(items) == 0 {
+	if len(notes) == 0 {
 		return
 	}
 	ts.mu.Lock()
@@ -454,12 +477,12 @@ func (ts *agentTasks) keepTaskNotes(lt *liveTask) {
 	if ts.notes == nil {
 		ts.notes = map[string]lateNotes{}
 	}
-	ts.notes[lt.callID] = lateNotes{task: lt.task.ID(), items: items}
+	ts.notes[lt.callID] = lateNotes{task: lt.task.ID(), notes: notes}
 }
 
 // takeNotes removes and returns the notes held for the late output of the
 // call callID's task.
-func (ts *agentTasks) takeNotes(callID, task string) []openresponses.Item {
+func (ts *agentTasks) takeNotes(callID, task string) []Note {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	n, ok := ts.notes[callID]
@@ -467,7 +490,7 @@ func (ts *agentTasks) takeNotes(callID, task string) []openresponses.Item {
 		return nil
 	}
 	delete(ts.notes, callID)
-	return n.items
+	return n.notes
 }
 
 // sayAfterLate appends, after the late output item, the notes of the
@@ -490,14 +513,14 @@ func (r *runner) sayAfterLate(item openresponses.Item) error {
 	}) {
 		return nil
 	}
-	for _, note := range notes {
-		n := Note{Item: note, Mode: InputTool, CallID: out.CallID}
+	for _, n := range notes {
+		n.CallID = out.CallID
 		r.hold(n)
 		if err := r.notesHeld(); err != nil {
 			return err
 		}
 		before := len(r.transcript)
-		err := r.appendOne(n.Item, n.Mode, Trigger{}, Trigger{})
+		err := r.appendOne(n.Item, n.Mode, Trigger{}, n.Trigger)
 		if len(r.transcript) > before {
 			r.notes = slices.DeleteFunc(r.notes, func(h Note) bool { return sameNote(h, n) })
 		}

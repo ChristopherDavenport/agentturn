@@ -416,6 +416,10 @@ client sends what the `http.Client` it is given adds. `front/a2a` is the
 same: the program authenticates, and states the scheme its card
 declares.
 
+An agent with `Config.Tasks` gives its model the tools over what runs on after
+a call with `tools/tasks`: `tasks.Tools(func(context.Context) []tasks.Task {
+return tasks.Of(agent) })`.
+
 `Config.Name` and `Config.Description` are the single source for how an
 agent presents itself in every one of these.
 
@@ -423,10 +427,10 @@ agent presents itself in every one of these.
 
 | path | module | depends on |
 |---|---|---|
-| `.` (`agentturn`), `front/responses`, `front/control`, `compact`, `tools/agent` | root | `openresponses`, `agenttool` |
+| `.` (`agentturn`), `front/responses`, `front/control`, `compact`, `tools/agent`, `tools/tasks` | root | `openresponses`, `agenttool` |
 | `front/a2a` | nested | `github.com/a2aproject/a2a-go` |
 | `tools/a2a` | nested, Go 1.26 | `github.com/a2aproject/a2a-go` |
-| `session` | nested | `github.com/ChristopherDavenport/agentsession` |
+| `session` | nested | `github.com/ChristopherDavenport/agentsession`, and `front/a2a` for `session/a2arecord` |
 
 Every module shares the root's version and is tagged at the same
 commit, the nested ones with their directory as the prefix
@@ -497,6 +501,10 @@ specialist := agent.New(childCfg,
 	agent.WithRunContext(rec.ChildContext))
 c := compact.NewLocal(model, compact.WithOnFold(rec.Fold))
 ```
+
+For an agent served over A2A from a `front/a2a` `FileStore`,
+`session/a2arecord`'s `Recover`, called before serving, has a conversation
+whose turn was cut with the program go on from what its session holds.
 
 A child session inherits its parent's working directory, so a store
 that buckets by directory files it with its parent, and `ChildContext`

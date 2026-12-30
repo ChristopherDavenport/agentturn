@@ -352,10 +352,14 @@ type steering struct {
 // time a message must have begun another run, so a few are enough: past them
 // the caller is told that the task still waits. A task that such a run found
 // canceled is canceled, though a2a-go fails to say so on the run's closed queue.
+//
+// A cancel settles though its caller hangs up ([Executor.Cancel]), and the
+// request lasts as long, for a [Server]'s Close to wait for.
 func (h steering) OnCancelTask(ctx context.Context, params *a2a.TaskIDParams) (*a2a.Task, error) {
+	ctx = context.WithoutCancel(ctx)
 	for tries := 1; ; tries++ {
 		task, err := h.RequestHandler.OnCancelTask(ctx, params)
-		if !errors.Is(err, a2a.ErrTaskNotCancelable) && !errors.Is(err, eventqueue.ErrQueueClosed) || ctx.Err() != nil {
+		if !errors.Is(err, a2a.ErrTaskNotCancelable) && !errors.Is(err, eventqueue.ErrQueueClosed) {
 			return task, err
 		}
 		now, getErr := h.OnGetTask(ctx, &a2a.TaskQueryParams{ID: params.ID})

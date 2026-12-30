@@ -79,6 +79,19 @@
 //	mux.Handle("/invoke", a2asrv.NewJSONRPCHandler(handler))
 //	mux.Handle(a2asrv.WellKnownAgentCardPath, a2asrv.NewStaticAgentCardHandler(a2a.AgentCard(ctx, cfg, url, version)))
 //
+// A program that serves until it is stopped takes a [Server] instead, over a
+// [FileStore] when it serves the same conversations again: the endpoint and the
+// card behind the program's [Authenticator], and a Close that ends the runs and
+// waits for their records.
+//
+//	store, err := a2a.OpenFileStore(dir)
+//	srv, err := a2a.NewServer(cfg, a2a.ServerOptions{Version: version},
+//		a2a.WithConversationStore(store), a2a.WithAuthenticator(auth), a2a.WithRecorderFor(record))
+//	srv.Mount(mux)
+//	// and when the program stops
+//	err = srv.Close(ctx)
+//	err = store.Close()
+//
 // The card declares the metadata this package adds to A2A as an
 // extension ([ExtensionURI]) the agent does not require.
 //
@@ -149,7 +162,9 @@
 // transcript still comes from the [ConversationStore], which drops
 // the calls an aborted or failed run left unanswered while the session
 // keeps them as cut off, so the store is the conversation's source and
-// the session its record.
+// the session its record. After a kill, Recover of package
+// agentturn/session/a2arecord puts the turn that was cut back into a
+// [FileStore] from its conversation's session.
 //
 // # Authentication
 //
@@ -249,7 +264,11 @@
 // the status reaches the SDK settles too, since the conversation waits
 // on the task by then. One that comes earlier still, once the run stopped
 // for the caller's answer and before it let go, marks the task canceled,
-// waits for the run and settles what it left. a2a-go v0.3.15 hands a cancel
+// waits for the run and settles what it left. Once the run has ended with an
+// answer the task completes, though it may not say so yet: the cancel comes
+// too late, and its caller gets a2a.ErrTaskNotCancelable. One that came as the
+// run was answering stands: the task is canceled, and the answer, which the
+// record has, stays in the conversation. a2a-go v0.3.15 hands a cancel
 // that arrives while it holds the finished execution to that execution, whose
 // result is already input-required (the TODO in its local manager's
 // handleCancelWithConcurrentRun), and answers a2a.ErrTaskNotCancelable for a
@@ -401,8 +420,8 @@
 //
 // # Durability
 //
-// What the caller says is to the agent what a person's words are to the one
-// they talk to: a fold keeps it word for word, under compact's bound and
+// What the caller says, with an approval too, is to the agent what a person's
+// words are to the one they talk to: a fold keeps it word for word, under compact's bound and
 // total for a person's (agentturn.PersonMessages), over the tasks of the
 // conversation and through a hand-off. The executor marks the messages itself
 // and remembers them by hash while it lives, so what it holds grows with the
@@ -411,13 +430,15 @@
 // and a [RecorderFor] that records another way gives the agent what
 // session.TranscriptMarks reads (Agent.SetPersonMessages).
 //
-// Two stores keep what a conversation needs, and both are the host's.
+// Two stores keep what a conversation needs, and both are the host's;
+// [OpenFileStore] opens one that is both, in files of one directory.
 // The [ConversationStore] holds the transcript, with the calls the last
 // task left pending, and the executor loads it for every message; the
 // default, [MemoryStore], ends with the process. The SDK's task store
 // holds the tasks themselves, their status and history, and is given
 // with the request handler: RequestHandler(a2asrv.WithTaskStore(s));
-// without one the SDK keeps them in memory. A durable task store lets a caller
+// without one the SDK keeps them in memory, unless the conversations' store
+// has one, as [FileStore] does. A durable task store lets a caller
 // answer or cancel an input-required task after a restart, as it
 // would before. A2A asks for no durability: Get Task may answer
 // TaskNotFound for a task that is invalid, expired, or completed and

@@ -310,7 +310,7 @@ func TestAskTaskQuestionsNotes(t *testing.T) {
 		want string
 	}{
 		{"taken", func(t *testing.T, task *questionTask, s *scripted) {
-			s.replies <- reply{ans: agenttool.Answer{Action: agenttool.ActionAccept, Note: "make it quick"}}
+			s.replies <- reply{ans: agenttool.Answer{Action: agenttool.ActionAccept, By: agenttool.ByHuman, Note: "make it quick"}}
 			eventually(t, "the answer", func() bool { return len(task.log()) == 1 })
 		}, "make it quick"},
 		{"refused", func(t *testing.T, task *questionTask, s *scripted) {
@@ -339,6 +339,58 @@ func TestAskTaskQuestionsNotes(t *testing.T) {
 			}
 			got := notesIn(a)
 			if len(got) != 1 || !strings.Contains(got[0], tc.want) || tc.name == "taken" && got[0] != tc.want {
+				t.Errorf("notes after the late output = %q, want %q", got, tc.want)
+			}
+			// What the person said is theirs, and what the harness says of it is not.
+			if n := len(a.PersonMessages()); (n == 1) != (tc.name == "taken") {
+				t.Errorf("%d messages are the person's", n)
+			}
+		})
+	}
+}
+
+// endingTask is a task an answer ends, which is seen before Answer returns.
+type endingTask struct {
+	notifyingTask
+	replies time.Duration
+}
+
+func (t endingTask) Answer(ctx context.Context, key string, a agenttool.Answer) error {
+	_ = t.notifyingTask.Answer(ctx, key, a)
+	t.finish()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(t.replies):
+		return nil
+	}
+}
+
+// TestAskTaskQuestionsAnswerThatEndsTheTask: the model is not told that an
+// answer the task took did not reach it, and an answer nobody confirms does
+// not hold the late result up.
+func TestAskTaskQuestionsAnswerThatEndsTheTask(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replies time.Duration
+		want    string
+	}{
+		{"confirmed after the end", 50 * time.Millisecond, "make it quick"},
+		{"never confirmed", time.Hour, lostWithdrawn + ". The user said: make it quick"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, s := newQuestionTask(), newScripted()
+			a := askAgent(t, endingTask{notifyingTask{task}, tc.replies}, Config{AskTaskQuestions: true, ToolElicitor: s.elicit})
+			task.askFor("k")
+			s.next(t)
+			s.replies <- reply{ans: agenttool.Answer{Action: agenttool.ActionAccept, Note: "make it quick"}}
+			<-task.done
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := a.WaitForTasks(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := notesIn(a); len(got) != 1 || !strings.HasSuffix(got[0], tc.want) || tc.replies < time.Hour && got[0] != tc.want {
 				t.Errorf("notes after the late output = %q, want %q", got, tc.want)
 			}
 		})

@@ -30,7 +30,9 @@ import (
 // (agenttool.ContextWithCancelReason). agenttool's LocalTasks puts the
 // reason in the cancelled state's message and in the ended record's
 // reason, "cancelled: aborted" and "cancelled: session closed", and the
-// agent writes the same for a task of another owner.
+// agent writes the same for a task of another owner, with what that owner
+// says of the end after it: "cancelled: aborted: the deploy goes on", its
+// words made one line and cut at 300 bytes.
 //
 // Experimental: agenttool RFC 0002.
 const (
@@ -46,6 +48,10 @@ const (
 // agent keeps, for a host's tool that reads a task's output while it
 // runs (agenttool RFC 0002, Output while it runs).
 const taskOutputKeep = 64 << 10
+
+// maxSaid is how many bytes are kept of what another owner says of the end of a
+// task the agent cancelled.
+const maxSaid = 300
 
 // heldRetry is how long the agent waits before delivering a late result
 // again when [Agent.WhileIdle] held the agent.
@@ -230,7 +236,7 @@ type liveTask struct {
 	// task an abort cancelled, whose end starting a run would undo the
 	// abort, and a task a resume found lost.
 	quiet bool
-	notes []openresponses.Item
+	notes []Note
 }
 
 // cancel cancels lt's task for why. An error is its owner's, who did not take
@@ -359,8 +365,10 @@ func (ts *agentTasks) returned(runCtx context.Context, runID string, p *callStat
 		// LocalTasks wrote the started record of its own task before
 		// the work ran; a task of another owner is recorded here, on
 		// seeing its handle. Its id beside the call is what tells a
-		// resumed session that the call's work began.
-		_ = agenttool.BackgroundStart(rec, agenttool.BackgroundKindTask, p.task.ID())
+		// resumed session that the call's work began, and its ref what lets
+		// the tool find that work, or end it, then.
+		_ = agenttool.WriteRecord(rec, agenttool.Background{Phase: agenttool.BackgroundStarted, Kind: agenttool.BackgroundKindTask,
+			ID: p.task.ID(), At: time.Now().UTC(), Ref: agenttool.TaskRefOf(p.task)})
 	}
 	lt := &liveTask{
 		callID:  p.call.CallID,
@@ -577,7 +585,14 @@ func (ts *agentTasks) end(lt *liveTask) {
 	why, quiet := lt.why, lt.quiet
 	lt.mu.Unlock()
 	if why != "" && st.Status == agenttool.TaskCancelled {
-		st.Message = why
+		// What another owner says of the end, of work that goes on say, is kept.
+		// Its words are its own, a remote agent's or a server's, and go to
+		// the record and the model: one line, and no more than maxSaid.
+		if said := st.Message; said == "" || said == why {
+			st.Message = why
+		} else {
+			st.Message = why + ": " + clip(flat(said), maxSaid)
+		}
 	}
 	if st.Result != nil {
 		// What the task returned beside its output, which no late output

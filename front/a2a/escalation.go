@@ -122,6 +122,20 @@ type Escalated struct {
 	Decision *agentturn.ToolDecision     `json:"decision,omitempty"`
 }
 
+// UnmarshalJSON reads back a decision that rewrites nothing as one: its Args are
+// written as null, which would otherwise be read as the arguments to run the
+// call with.
+func (e *Escalated) UnmarshalJSON(data []byte) error {
+	type plain Escalated
+	if err := json.Unmarshal(data, (*plain)(e)); err != nil {
+		return err
+	}
+	if d := e.Decision; d != nil && string(d.Args) == "null" {
+		d.Args = nil
+	}
+	return nil
+}
+
 // EscalationStore keeps the calls each conversation's last task put to
 // its caller, beside the transcript, so an approval after a restart
 // runs the call as the policy decided. A [ConversationStore] that
