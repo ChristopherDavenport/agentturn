@@ -5,7 +5,7 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
-## Unreleased
+## v0.0.69 - 2026-12-30
 
 - Added: `Config.BeforeRelease`, which reads the answers to calls that waited on
   someone before the calls run and returns the ones to go on with, so a harness
