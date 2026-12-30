@@ -454,7 +454,9 @@ type Config struct {
 	// that ended on its own, or whose Unwatch or CloseEvents stopped
 	// waiting, failing to write, and a cursor failing to save. id is the
 	// source's. It is also told of a task's question the agent gave up
-	// answering ([Config.AskTaskQuestions]), with the task's id.
+	// answering ([Config.AskTaskQuestions]), with the task's id, and of
+	// a task found again after it was cancelled that did not take the
+	// cancel ([Agent.ResumeTask]).
 	//
 	// Experimental: agenttool RFC 0002.
 	OnWatchError func(id string, err error)

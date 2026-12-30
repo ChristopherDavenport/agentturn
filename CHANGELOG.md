@@ -5,6 +5,21 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+- Fixed: `Agent.ResumeTask` recorded a task as lost on any error of the tool, so
+  one failed connection as a session was resumed ended a task that was still
+  working. Only an error wrapping `agenttool.ErrTaskLost`, a tool that does not
+  resume tasks and a tool the agent no longer has lose it at once now.
+- Changed (experimental): after any other error, `agenttool.ErrTaskDetached`
+  too, `ResumeTask` returns as before, lists the task as working, and asks the
+  tool for it again in the background, after a second and then twice as long
+  each time, at most 30 seconds apart, for five minutes. Found, it is the task
+  it was. Not found in that time, it is lost, saying that its owner could not be
+  reached and that it may still run there. `Agent.WaitForTasks` waits for it, so
+  it may take those five minutes. A tool may be asked for one task more than
+  once.
+
 ## v0.0.70 - 2026-12-29
 
 - Added (`front/a2a`): `OpenFileStore`, a `ConversationStore` in files of one
