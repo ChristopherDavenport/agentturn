@@ -7,11 +7,9 @@ versions may break the API.
 
 ## Unreleased
 
-- Fixed: `Agent.ResumeTask` recorded a task as lost on any error of the tool, so
-  one failed connection as a session was resumed ended a task that was still
-  working. Only an error wrapping `agenttool.ErrTaskLost`, a tool that does not
-  resume tasks and a tool the agent no longer has lose it at once now.
-- Changed (experimental): after any other error, `agenttool.ErrTaskDetached`
+### Changed
+
+- Experimental: after any other error, `agenttool.ErrTaskDetached`
   too, `ResumeTask` returns as before, lists the task as working, and asks the
   tool for it again in the background, after a second and then twice as long
   each time, at most 30 seconds apart, for five minutes. Found, it is the task
@@ -22,7 +20,80 @@ versions may break the API.
   it as cancelled when `ends` says so, though its owner was not told. A tool may
   be asked for one task more than once, and should write its started record only
   once it has the task.
-- Fixed (`tools/a2a`): the tool's `ResumeTask` returned
+
+### Fixed
+
+- `session`: a process that stopped between a response's items and its
+  `response` entry left a record with no entry for that response. `Resume`, and
+  `ChildRecord` for a child's session, now write the failed `response` entry a
+  live failure of the call leaves, before the run's end, with no request hash,
+  its error saying why. The transcript and the pending calls are as they were.
+  A session an earlier release closed stays as it is.
+  The docs no longer say the context algorithm strips a failed response's items:
+  they are left out of that response's own request context only.
+- `session`: a process that stopped between a run's end and the queued
+  entries written again after it lost those inputs, and the record read as if
+  they had been declined. The end now names them, and `Resume`, and
+  `ChildRecord` for a child's session, write the missing ones. A record an
+  earlier release left this way stays as it is.
+- `session`: an input dropped through `Recorder.Control`'s `DropQueued` while
+  its `queued` event was being delivered was written as queued again, so the
+  session owed it, and a resume handed it back to the agent.
+- `session`: a task's result is no longer lost without a word when the
+  process dies after the task's ended record and before its late output was
+  written, between the two writes or while the output waited in memory:
+  the record read the task as over, so no resume looked for it.
+  `Resume` now queues, once, a late output for the call saying that the task
+  ended, with the record's reason, and that its result did not reach the
+  conversation. It claims no cause, its late status is the one the reason
+  names, and it starts no run: `Requeue` counts it and does not set `deliver`
+  for it. A session that already holds such a gap is told of it once, at its
+  next resume; one recorded before v0.0.56 only of its calls that have no
+  output.
+
+  The record cannot tell some cases from a death, so these are **reported
+  though nothing died**, once each:
+  - a task whose owner answered the close's cancel as failed or lost;
+  - a result dropped with `DropQueued` while it waited after a terminating
+    result, where nothing had written it;
+  - a task a host ended with a record of its own, as one telling another agent
+    of the result does.
+- An input the agent accepts while it is idle with calls pending, as while
+  an approval waits, is reported as `queued` at once and not at the next
+  run's start, so a recording host has it on record: a background task's
+  result, a message steered or delivered to the agent itself, an event. A
+  process that died during an approval lost them; a task's result came
+  back as one that "did not reach this conversation". An idle agent with
+  nothing pending, or with no subscriber, is as before.
+
+  **A host has to check this:** `WaitForTasks`, and `WaitForWatches`
+  through it, may now return an error that is not its context's, the one a
+  `queued` report failed with. It does not mean that work is still running.
+
+  What a subscriber sees while the agent waits:
+  - `queued` with no run ID, under the values of the last run's context,
+    not the accept's, and under a background context before the first run;
+  - a run it starts from it with `Prompt`, `Continue` or `Resume` blocks
+    for ever, as from any event that comes while the agent is idle;
+  - a report it fails ends the next run at its first event, with
+    `run_end`, no `run_start` and the calls still pending. The error is
+    forgotten when no call is pending or the subscriber unsubscribes;
+  - `WaitForTasks` returns once the reports are made, so it may wait on a
+    subscriber, and returns the error of one that failed. Called from a
+    subscriber with a context of its own it waits on itself.
+- A subscriber that fails on a `queued` report no longer costs the reports
+  behind it, which were dropped, their items then taken by a run with no
+  entry on record. They are made now, and only the one that failed is not
+  made again: the agent does not report it again, but `session`'s recorder
+  writes it with its next queued write. `run_end` is delivered when a report ahead of it fails, where
+  no subscriber got it; a report that fails after a run's last turn, with
+  calls pending, ends the next run rather than being dropped. An item
+  `DropQueued` takes while earlier reports are made is not reported.
+- `Agent.ResumeTask` recorded a task as lost on any error of the tool, so
+  one failed connection as a session was resumed ended a task that was still
+  working. Only an error wrapping `agenttool.ErrTaskLost`, a tool that does not
+  resume tasks and a tool the agent no longer has lose it at once now.
+- `tools/a2a`: the tool's `ResumeTask` returned
   `agenttool.ErrTaskLost` for any failure to read the task, such as an agent
   that could not be reached. It does so now only when the agent answers that it
   does not have the task, or the record names none; any other error comes back

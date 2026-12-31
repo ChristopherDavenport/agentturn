@@ -482,8 +482,8 @@ func (a *Agent) eventContext() context.Context {
 // not, the holder runs this as it lets go, so no owed event is left
 // behind. The caller holds a.emitMu.
 //
-// It reports, too, the items a run in flight accepted while the barrier
-// was held ([Agent.reportQueued]): every pass while an accept from
+// It reports, too, the items accepted while the barrier was held that
+// are owed outside a run's events ([Agent.queuedOwed]): every pass while an accept from
 // outside the agent's subscribers is owed, and otherwise one. An item a
 // subscriber accepts while those are reported, with the context it was
 // handed or by Steer or FollowUp, which carry none, waits for the run's

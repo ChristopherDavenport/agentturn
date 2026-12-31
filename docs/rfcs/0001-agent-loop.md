@@ -1581,13 +1581,27 @@ event. Reports made right after an event MUST stop after a bounded
 number of passes, whoever's accepts are owed, so that a subscriber
 whose accepts read as from elsewhere, queued on every report under a
 context of its own, cannot stall the run; what is left is reported at
-the run's next event. An idle agent reports it at the start
-of the next run. A host that must not lose an input therefore writes
-it before queueing it rather than from the event, and a subscriber's
-error cannot refuse the item; an error on a report delivered between
+the run's next event. An idle agent with calls pending reports
+it at once, since no run takes it before they are answered, under the
+values of the last run's context. A subscriber's error on that report
+ends the next run at its first event, with the calls still pending, so
+that run has a `run_end` and no `run_start`; what is accepted later is
+still reported, and the first error is the one kept, until no call is
+pending or the subscriber that returned it is gone. A run started from
+inside that report, as from any event delivered while no run is going,
+waits on it for ever. An idle agent with nothing
+pending reports it at the start of the next run. The report follows
+the accept, so a host that must not lose an input writes it before
+queueing it rather than from the event, and a subscriber's error
+cannot refuse the item; an error on a report delivered between
 the run's events ends the run at its next event, as one on a report
-delivered ahead of that event does, unless that event is the run's
-end, when nothing is left to end and the error is dropped.
+delivered ahead of that event does. A report that failed is not made
+again, though the reference's recorder keeps an input whose write
+failed and writes it with its next queued write. The reports behind it
+are still made. A run's `run_end` is
+delivered whatever failed ahead of it, and an error no event before it
+ended the run on is kept for the next run when calls are pending, and
+dropped when none is.
 
 A run that stops after a turn, on its turn limit, a stop hook, a
 terminating result or a call that needs input, decides so before it
@@ -2280,8 +2294,21 @@ else, as agentsession RFC 0001 has it: on resuming a session a crash
 cut off, with `error` and a `ref` naming the cut; on a rewind into the
 run, and on a fork whose base is inside it, with `interrupted` and a
 `ref` naming the rewind or the fork. The inputs the closed run owed are
-queued again after its end. The loop is not involved: a run it is
-running is never open to anyone else.
+queued again after its end. A run end closes a queued entry and the
+copy is written after it, so a recorder names the entries it is about to
+repeat on the end, `agentturn:owed`, and each copy names the one it
+repeats, `agentturn:requeues`; an input the agent declined or dropped is
+not named, except that a recorder closing a run a crash cut off names
+every input waiting, since the record does not say which were declined.
+An input the last run end on the path names, not in a fork's prefix,
+that nothing in the session copies or appends is still owed: a recorder
+that resumes the session writes its copy first. Inputs are matched by
+those entry IDs, never by their content. Both members are interim, until
+the format defines this. A crash between a response's items and its
+`response` entry is closed as a live failure of the call would have
+been: the failed `response` entry first, with no request hash, its error
+saying why. The loop is not involved: a run it is running is never open
+to anyone else.
 
 A **rewind** of a recorded agent moves the record's leaf to an entry
 and replaces the agent's transcript, pending calls, owed notes and

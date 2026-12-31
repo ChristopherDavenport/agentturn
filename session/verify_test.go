@@ -124,8 +124,8 @@ func (messageThenCut) CreateStream(ctx context.Context, req openresponses.Reques
 
 // TestFailedResponseNamesTheResponseInFlight checks that a stream cut
 // after an item completed is written as a failed response carrying the
-// response ID the writer saw, so the context algorithm strips that item
-// rather than reading it as the call's own input.
+// response ID the writer saw, so that item reads as the call's output
+// rather than as its own input. Later requests hold it.
 func TestFailedResponseNamesTheResponseInFlight(t *testing.T) {
 	store := agentsession.NewMemoryStore()
 	rec, s, err := Start(context.Background(), store, agentsession.Header{})
@@ -161,8 +161,8 @@ func TestFailedResponseNamesTheResponseInFlight(t *testing.T) {
 	if failed.RequestHash == "" {
 		t.Error("the failed response carries no request hash")
 	}
-	// The item the cut call produced is stripped, so the rebuilt
-	// request is the one that was sent.
+	// The item the cut call produced is left out of that call's own
+	// request context, so the rebuilt request is the one that was sent.
 	if n := verifyAll(t, s); n != 1 {
 		t.Errorf("responses = %d", n)
 	}

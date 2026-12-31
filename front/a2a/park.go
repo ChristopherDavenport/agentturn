@@ -2,6 +2,7 @@ package a2a
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"reflect"
 	"slices"
@@ -321,7 +322,9 @@ func (e *Executor) inMotion(ctx context.Context, agent *agentturn.Agent, context
 	// motion. An agent at rest, its calls pending or not, answers at once.
 	ctx, stop := context.WithTimeout(context.WithoutCancel(ctx), restWait)
 	defer stop()
-	if agent.WaitForTasks(ctx) != nil {
+	// Only a wait that ran out says so: a report that failed is returned
+	// by a wait that is over.
+	if err := agent.WaitForTasks(ctx); err != nil && errors.Is(err, ctx.Err()) {
 		return true
 	}
 	st := agent.State()
