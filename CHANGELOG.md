@@ -23,6 +23,12 @@ versions may break the API.
 
 ### Fixed
 
+- `session`: a recorder that resumed or rewound a session whose fold left no
+  `config` entry in the context wrote the whole configuration again on its
+  first run, the instructions and every tool definition, though nothing had
+  changed. It looked for a config entry in the context rather than on the
+  path. A change made just then is now written as a delta, and a switch of
+  model records `reasoning: other_models` where it listed the items left out.
 - `session`: with a `Config.Filter` that keeps `function_call` items from the
   model, a process that stopped before a call's output, or a call held for
   approval, left a session that could not go on: the agent seeded with
