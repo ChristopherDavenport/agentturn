@@ -22,6 +22,9 @@ versions may break the API.
   they had been declined. The end now names them, and `Resume`, and
   `ChildRecord` for a child's session, write the missing ones. A record an
   earlier release left this way stays as it is.
+- `session`: an input dropped through `Recorder.Control`'s `DropQueued` while
+  its `queued` event was being delivered was written as queued again, so the
+  session owed it, and a resume handed it back to the agent.
 
 ## v0.0.70 - 2026-12-29
 
