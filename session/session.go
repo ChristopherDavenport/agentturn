@@ -2588,8 +2588,9 @@ func Resume(ctx context.Context, store agentsession.Store, sessionID string, opt
 // and says once a note an answer brings again.
 //
 // A call a filter kept from the model, which the recorder writes as a
-// custom entry, is pending while the path holds no output for it, and a
-// call whose output was kept is not. The record holds no dispatch and no
+// custom entry, is pending while the path holds no output for it and no
+// compaction has folded it out of the transcript, and a call whose
+// output was kept is not. The record holds no dispatch and no
 // decision of a kept call, since each names a function_call item, so a
 // kept call is [agentturn.PendingUnknown]: it may have run, and one that
 // was held for a person reads no differently.
@@ -2857,26 +2858,46 @@ func pendingCalls(s *agentsession.Session, opts []ReadOption) ([]agentturn.Pendi
 // unansweredAt returns the calls on path, the session's path to its leaf,
 // that have no output, as an agent holding its transcript reads it: the
 // function_call items the format reads as pending, less those whose
-// output the filter kept from the model, and the calls it kept. The
-// format has neither a call nor an output in a custom entry, so it reads
-// a kept call as no call and a kept output as none.
+// output the filter kept from the model, and the calls it kept that the
+// transcript still holds, a compaction folding them away as it does any
+// item. The format has neither a call nor an output in a custom entry, so
+// it reads a kept call as no call and a kept output as none.
 func unansweredAt(s *agentsession.Session, path []agentsession.Entry) (calls []*agentsession.Call, kept []*openresponses.FunctionCall, err error) {
 	if calls, err = s.PendingCalls(s.Leaf()); err != nil {
 		return nil, nil, fmt.Errorf("session: pending calls at leaf: %w", err)
 	}
+	// An output answers the last call of its ID before it, and no later
+	// one: the ID of a kept call a compaction folded away is not
+	// reserved, so a call made after it may take it.
+	last := map[string]string{} // the entry of each ID's last call
 	answered := map[string]bool{}
+	var keptAt []agentsession.Entry
 	for _, e := range path {
 		switch v := itemAt(e).(type) {
-		case *openresponses.FunctionCallOutput:
-			answered[v.CallID] = true
 		case *openresponses.FunctionCall:
+			last[v.CallID] = e.Base().ID
 			if _, ok := e.(*agentsession.CustomEntry); ok {
-				kept = append(kept, v)
+				keptAt = append(keptAt, e)
 			}
+		case *openresponses.FunctionCallOutput:
+			answered[last[v.CallID]] = true
 		}
 	}
-	calls = slices.DeleteFunc(calls, func(c *agentsession.Call) bool { return answered[c.Call.CallID] })
-	kept = slices.DeleteFunc(kept, func(c *openresponses.FunctionCall) bool { return answered[c.CallID] })
+	calls = slices.DeleteFunc(calls, func(c *agentsession.Call) bool { return answered[c.Entry.ID] })
+	keptAt = slices.DeleteFunc(keptAt, func(e agentsession.Entry) bool { return answered[e.Base().ID] })
+	if len(keptAt) == 0 {
+		return calls, nil, nil
+	}
+	cx, err := s.Context()
+	if err != nil {
+		return nil, nil, fmt.Errorf("session: context at leaf: %w", err)
+	}
+	_, held := agentTranscriptOf(cx)
+	for _, e := range keptAt {
+		if slices.Contains(held, e.Base().ID) {
+			kept = append(kept, itemAt(e).(*openresponses.FunctionCall))
+		}
+	}
 	return calls, kept, nil
 }
 
