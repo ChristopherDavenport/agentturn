@@ -39,7 +39,8 @@
 // and [OpenTasks] lists the tasks the path leaves open, which the host
 // resumes or ends as lost. A host that records passes
 // [Recorder.Redeliver] as the agent's Config.RedeliverLate, so a task's
-// end queued for a later run is written before the agent holds it.
+// end queued for a later run is written before the agent holds it. A task
+// the record ends whose result it does not hold is told of by [Resume].
 //
 // An event the agent takes in (agenttool RFC 0002, Part II) is an item
 // entry of type agenttool:event, and a gap in the events one of type
@@ -1395,6 +1396,9 @@ type inboxItem struct {
 	// entry carries as deliver, so one owed after a restart is handed
 	// back as one.
 	deliver bool
+	// noRun is set for a lost result [Resume] queued, a delivery Requeue
+	// does not report as one a run is owed for.
+	noRun bool
 	// entry is the ID of the queued entry holding the input on the
 	// current path, "" when a run end or a rewind has closed the one
 	// that did.
@@ -2490,6 +2494,25 @@ func (r *Recorder) CompactOptions() []compact.Option {
 // them; [Recorder.Requeue] hands them to the agent. Resume is for the
 // one process continuing the session: a second one writing it while the
 // first still runs would close a run that is not cut off.
+//
+// A task's ended record is written before its result, which a process that
+// dies between the two, or while the result waits to be taken, never
+// writes. For each such task of a call on the path, Resume queues, once, a
+// late output saying that the task ended, with the record's reason, and
+// that its result did not reach the conversation; its late status is the
+// one the reason names. It is queued as a delivery that starts no run.
+// The record says no more, so it is queued too where nothing died: for a
+// result the host dropped before it was ever written, for a task whose
+// owner answered the close's cancel as failed or lost, and for one a host
+// ended with a record of its own. It is not for a task the close cancelled
+// ("cancelled: session closed"), for one whose result the call's output
+// holds or a late output does, anywhere in the session, or for one that
+// ended in the session a fork was made from. It reads sessions recorded
+// since agentturn v0.0.56, whose interim outputs name their task, and of an
+// older one only the calls that have no output.
+//
+// Experimental: part of agenttool RFC 0002 (tasks and events), which is
+// a draft; it may change in any release.
 func Resume(ctx context.Context, store agentsession.Store, sessionID string, opts ...Option) (*Recorder, *agentsession.Session, error) {
 	s, err := store.Open(ctx, sessionID)
 	if err != nil {
@@ -3666,6 +3689,12 @@ func resume(ctx context.Context, s *agentsession.Session, store agentsession.Sto
 	if err := r.root.seed(ctx, s, true); err != nil {
 		return nil, nil, err
 	}
+	if err := r.root.queueLostResults(ctx, s); err != nil {
+		return nil, nil, fmt.Errorf("session: queue lost results: %w", err)
+	}
+	if s, err = r.held(ctx, s); err != nil {
+		return nil, nil, err
+	}
 	if err := r.seedCompact(s); err != nil {
 		return nil, nil, err
 	}
@@ -4403,8 +4432,11 @@ func decline(ins []*inboxItem) {
 // An owed delivery must reach the model: when deliver is true and
 // nothing else starts a run, the host starts the one that takes it with
 // agentturn.Agent.Continue, which runs on queued steered input; while
-// calls are pending the resume takes it after its batch. An owed steer
-// waits for the next input. The path already holds
+// calls are pending the resume takes it after its batch. A lost result
+// [Resume] has just queued is handed back as a delivery and counted, but
+// does not set deliver: it starts no run, and the next one takes it. One a
+// process handed back and no run took is an owed delivery to the next, as
+// any is. An owed steer waits for the next input. The path already holds
 // each, so their queued events write nothing and the item that drains
 // each names its entry. Call it after Resume and before the agent's
 // first run: an input nobody has taken up when a run ends is closed by
@@ -4437,7 +4469,7 @@ func (r *Recorder) Requeue(ctx context.Context, a *agentturn.Agent) (n int, deli
 		// does not refuse it.
 		if in.deliver {
 			_ = a.Redeliver(qctx, in.marked())
-			deliver = true
+			deliver = deliver || !in.noRun
 			continue
 		}
 		// Handed back marked as it was queued, so the item that

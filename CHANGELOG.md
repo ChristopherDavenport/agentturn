@@ -25,6 +25,24 @@ versions may break the API.
 - `session`: an input dropped through `Recorder.Control`'s `DropQueued` while
   its `queued` event was being delivered was written as queued again, so the
   session owed it, and a resume handed it back to the agent.
+- `session`: a task's result is no longer lost without a word when the
+  process dies after the task's ended record and before its late output was
+  written, between the two writes or while the output waited behind an
+  approval: the record read the task as over, so no resume looked for it.
+  `Resume` now queues, once, a late output for the call saying that the task
+  ended, with the record's reason, and that its result did not reach the
+  conversation. It claims no cause, its late status is the one the reason
+  names, and it starts no run: `Requeue` counts it and does not set `deliver`
+  for it. A session that already holds such a gap is told of it once, at its
+  next resume; one recorded before v0.0.56 only of its calls that have no
+  output.
+
+  The record cannot tell some cases from a death, so these are **reported
+  though nothing died**, once each:
+  - a task whose owner answered the close's cancel as failed or lost;
+  - a result dropped with `DropQueued` before anything wrote it;
+  - a task a host ended with a record of its own, as one telling another agent
+    of the result does.
 
 ## v0.0.70 - 2026-12-29
 
