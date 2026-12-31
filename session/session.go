@@ -1416,6 +1416,11 @@ type inboxItem struct {
 	// awaiting is set while an input Requeue handed back waits for its
 	// queued event, which then writes nothing: the path holds it.
 	awaiting bool
+	// requeued is set once Requeue has handed the input to holder: what
+	// the path held is then holder's, so [Recorder.Redeliver] of it to
+	// holder queues nothing, whether or not holder has reported it yet,
+	// which an agent waiting on an approval does at once.
+	requeued bool
 	// holder is the agent Requeue or Redeliver handed the input to,
 	// nil when nothing did.
 	holder *agentturn.Agent
@@ -4403,11 +4408,11 @@ func (r *Recorder) Redeliver(ctx context.Context, a *agentturn.Agent, items ...o
 
 // owedDelivery is the input of the inbox the path owes as a delivery
 // of item under trigger: one nobody has taken up, or one Requeue
-// handed back that the agent holds and has not reported yet; nil when
-// there is none.
+// handed back that the agent holds, reported or not; nil when there is
+// none.
 func (w *writer) owedDelivery(item openresponses.Item, trigger *agentsession.Trigger) *inboxItem {
 	for _, in := range w.inbox {
-		if in.declined || in.entry == "" || !in.deliver || in.mode != agentsession.ModeSteer || in.held && !in.awaiting {
+		if in.declined || in.entry == "" || !in.deliver || in.mode != agentsession.ModeSteer || in.held && !in.awaiting && !in.requeued {
 			continue
 		}
 		// An input read back from a sidecar session's path holds its
@@ -4580,7 +4585,7 @@ func (r *Recorder) Requeue(ctx context.Context, a *agentturn.Agent) (n int, deli
 	var owed []*inboxItem
 	for _, in := range r.root.inbox {
 		if !in.held && !in.declined && in.entry != "" {
-			in.held, in.awaiting, in.holder = true, true, a
+			in.held, in.awaiting, in.requeued, in.holder = true, true, true, a
 			owed = append(owed, in)
 		}
 	}

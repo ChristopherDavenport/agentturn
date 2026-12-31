@@ -361,54 +361,89 @@ func TestARedeliveredSteerIsWrittenFirst(t *testing.T) {
 // Recorder.Redeliver: an owed steer the host has already handed back
 // with Requeue, which the agent holds, is not written or queued again
 // when the front hands the same steer over; the agent holds it once.
+// An agent that waits on an approval reports the steer Requeue handed
+// back before any run, and the steer is still the one it holds.
 func TestARequeuedSteerIsNotRedeliveredTwice(t *testing.T) {
-	ctx := agentturn.ContextWithTrigger(context.Background(), agentturn.Trigger{Kind: "a2a", Ref: "alice", Extra: map[string]any{"message": "m1"}})
-	store := agentsession.NewMemoryStore()
-	rec, s, err := Start(ctx, store, agentsession.Header{})
-	if err != nil {
-		t.Fatal(err)
+	hold := func(context.Context, agentturn.ToolCallInfo) (*agentturn.ToolDecision, error) {
+		return &agentturn.ToolDecision{Action: agentturn.Defer, Reason: "ask"}, nil
 	}
-	cfg := agentturn.Config{Model: allCalls{}, ModelName: "m", MaxTurns: 1}
-	a := agentturn.New(cfg)
-	unsub := rec.Attach(a)
-	if _, err := a.Prompt(context.Background(), openresponses.UserText("hello")); err != nil {
-		t.Fatal(err)
-	}
-	if err := rec.Redeliver(ctx, a, openresponses.UserText("also check the cache")); err != nil {
-		t.Fatal(err)
-	}
-	unsub()
+	tools := []agenttool.Tool{agenttool.New("deploy", "", func(context.Context, echoArgs) (string, error) { return "deployed", nil })}
+	for _, tc := range []struct {
+		name  string
+		cfg   agentturn.Config
+		waits bool
+	}{
+		{"no call waits", agentturn.Config{Model: allCalls{}, ModelName: "m", MaxTurns: 1}, false},
+		{"an approval waits", agentturn.Config{Model: allCalls{}, ModelName: "m", MaxTurns: 1, Tools: tools, BeforeToolCall: hold}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := agentturn.ContextWithTrigger(context.Background(), agentturn.Trigger{Kind: "a2a", Ref: "alice", Extra: map[string]any{"message": "m1"}})
+			store := agentsession.NewMemoryStore()
+			rec, s, err := Start(ctx, store, agentsession.Header{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := agentturn.New(tc.cfg)
+			unsub := rec.Attach(a)
+			if _, err := a.Prompt(context.Background(), openresponses.UserText("hello")); err != nil {
+				t.Fatal(err)
+			}
+			if err := rec.Redeliver(ctx, a, openresponses.UserText("also check the cache")); err != nil {
+				t.Fatal(err)
+			}
+			unsub()
 
-	rec, s, err = Resume(context.Background(), store, s.ID())
-	if err != nil {
-		t.Fatal(err)
+			rec, s, err = Resume(context.Background(), store, s.ID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			opts, err := AgentOptions(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := agentturn.New(tc.cfg, opts...)
+			defer rec.Attach(b)()
+			// Subscribed after the recorder, so it has the report first.
+			reported := make(chan struct{}, 1)
+			b.Subscribe(func(_ context.Context, ev agentturn.Event) error {
+				if _, ok := ev.(*agentturn.Queued); ok {
+					select {
+					case reported <- struct{}{}:
+					default:
+					}
+				}
+				return nil
+			})
+			if n, _ := rec.Requeue(context.Background(), b); n != 1 {
+				t.Fatalf("requeued %d, want the steer", n)
+			}
+			if tc.waits {
+				<-reported
+			}
+			if err := rec.Redeliver(ctx, b, openresponses.UserText("also check the cache")); err != nil {
+				t.Fatal(err)
+			}
+			if st := b.State(); st.Steering != 1 {
+				t.Errorf("the agent holds %d steers, want the one Requeue handed back", st.Steering)
+			}
+			if tc.waits {
+				_, err = b.Resume(context.Background(), agentturn.Approve(b.State().Pending[0].Call.CallID))
+			} else {
+				_, err = b.Continue(context.Background())
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err = store.Open(context.Background(), s.ID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := queuedCount(s, "also check the cache"); n != 1 {
+				t.Errorf("the steer has %d queued entries, want one", n)
+			}
+			verifyAll(t, s)
+		})
 	}
-	opts, err := AgentOptions(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	b := agentturn.New(cfg, opts...)
-	defer rec.Attach(b)()
-	if n, _ := rec.Requeue(context.Background(), b); n != 1 {
-		t.Fatalf("requeued %d, want the steer", n)
-	}
-	if err := rec.Redeliver(ctx, b, openresponses.UserText("also check the cache")); err != nil {
-		t.Fatal(err)
-	}
-	if st := b.State(); st.Steering != 1 {
-		t.Errorf("the agent holds %d steers, want the one Requeue handed back", st.Steering)
-	}
-	if _, err := b.Continue(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	s, err = store.Open(context.Background(), s.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n := queuedCount(s, "also check the cache"); n != 1 {
-		t.Errorf("the steer has %d queued entries, want one", n)
-	}
-	verifyAll(t, s)
 }
 
 // TestARequeuedSteerIsSkippedOnlyForItsHolder pins the round-three
