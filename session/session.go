@@ -5153,7 +5153,10 @@ func (w *writer) seed(ctx context.Context, s *agentsession.Session, owed bool) e
 		return fmt.Errorf("session: context at leaf: %w", err)
 	}
 	w.settings = cx.Settings
-	w.wroteConfig = hasConfig(cx.Entries)
+	// The path says whether a config is on record, not the context: a
+	// fold leaves the config entries before it out of the context, and
+	// cx.Settings has what they set from the fold's checkpoint.
+	w.wroteConfig = hasConfig(s.Path(s.Leaf()))
 	var folded []bool
 	w.values, w.items, w.custom, folded = transcriptOf(cx)
 	produced := producedModels(s.Path(s.Leaf()))
