@@ -495,9 +495,13 @@ func (r *remote) tasked(ctx context.Context, call agenttool.Call, msg *a2a.Messa
 // follows it with tasks/get every [WithPollInterval] until it is final.
 // A question it waits on ends it as failed, saying what it waits on,
 // unless it asks a permission the task carries ([WithTaskPermissions]).
-// A task the remote agent no longer has is lost (agenttool.ErrTaskLost),
-// as is one that cannot be read for an hour while it is followed, which is
-// not cancelled.
+// A task the remote agent answers it does not have is lost
+// (agenttool.ErrTaskLost), as is one the record names no ID of. Any other
+// error of the first tasks/get, an agent that cannot be reached among them,
+// is returned without ErrTaskLost: the task may still run there, and the
+// caller may try again, as agentturn's Agent.ResumeTask does. A task that
+// was found and then cannot be read for an hour while it is followed is
+// lost, and not cancelled.
 func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (agenttool.Task, error) {
 	id := a2a.TaskID(started.ID)
 	if id == "" {
@@ -505,7 +509,11 @@ func (r *remote) ResumeTask(ctx context.Context, started agenttool.Background) (
 	}
 	first, err := r.client.GetTask(ctx, taskQuery(id))
 	if err != nil {
-		return nil, fmt.Errorf("%w: task %q could not be found again: %w", agenttool.ErrTaskLost, id, r.plain(ctx, err))
+		err = fmt.Errorf("task %q could not be found again: %w", id, r.plain(ctx, err))
+		if errors.Is(err, a2a.ErrTaskNotFound) {
+			err = fmt.Errorf("%w: %w", agenttool.ErrTaskLost, err)
+		}
+		return nil, err
 	}
 	pctx, cut := context.WithCancelCause(context.WithoutCancel(ctx))
 	t := newRemoteTask(id, cut, "")

@@ -7,6 +7,20 @@ versions may break the API.
 
 ## Unreleased
 
+### Changed
+
+- Experimental: after any other error, `agenttool.ErrTaskDetached`
+  too, `ResumeTask` returns as before, lists the task as working, and asks the
+  tool for it again in the background, after a second and then twice as long
+  each time, at most 30 seconds apart, for five minutes. Found, it is the task
+  it was. Not found in that time, it is lost, saying that it could not be found
+  again and may still be running at its owner. Its state's message carries the
+  latest error. `Agent.WaitForTasks` waits for it, so it may take those five
+  minutes. `CloseTasks` leaves it for the next resume; `CloseTasksFunc` records
+  it as cancelled when `ends` says so, though its owner was not told. A tool may
+  be asked for one task more than once, and should write its started record only
+  once it has the task.
+
 ### Fixed
 
 - `session`: a process that stopped between a response's items and its
@@ -75,6 +89,15 @@ versions may break the API.
   no subscriber got it; a report that fails after a run's last turn, with
   calls pending, ends the next run rather than being dropped. An item
   `DropQueued` takes while earlier reports are made is not reported.
+- `Agent.ResumeTask` recorded a task as lost on any error of the tool, so
+  one failed connection as a session was resumed ended a task that was still
+  working. Only an error wrapping `agenttool.ErrTaskLost`, a tool that does not
+  resume tasks and a tool the agent no longer has lose it at once now.
+- `tools/a2a`: the tool's `ResumeTask` returned
+  `agenttool.ErrTaskLost` for any failure to read the task, such as an agent
+  that could not be reached. It does so now only when the agent answers that it
+  does not have the task, or the record names none; any other error comes back
+  without it, in the same words.
 
 ## v0.0.70 - 2026-12-29
 
