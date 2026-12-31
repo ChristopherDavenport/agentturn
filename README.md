@@ -241,10 +241,17 @@ after a restart too:
 cfg.ToolRecorder, cfg.RedeliverLate, cfg.PresentRequest = rec.RecordFunc(), rec.Redeliver, rec.PresentRequest
 ```
 
-The task's ended record comes before its late output, which a process
-that dies in between never writes. `session.Resume` tells the model of
-such a task once, with a late output saying that it ended and that its
-result did not reach the conversation; it starts no run.
+The ended record of a task whose tool resumes tasks is written once its
+late output is on the record. A process that dies before that leaves the
+task open, to be found again and its result delivered; one that dies
+between the two leaves the output held, and `session.Resume` writes the
+ended record. So the result arrives once.
+
+A task no resume could ask after, the agent's own among them, has its
+ended record first, and a process that dies in between never writes the
+output. `session.Resume` tells the model of such a task once, with a late
+output saying that it ended and that its result did not reach the
+conversation; it starts no run.
 
 A live agent moved to another branch of the session keeps what it
 knew of a call pending in both, and learns the rest from the record:

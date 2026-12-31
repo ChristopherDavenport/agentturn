@@ -227,6 +227,10 @@ type liveTask struct {
 	// remote server's, or one a resume found. The agent writes its
 	// records, and CloseTasks leaves it running, unless CloseTasksFunc says.
 	foreign bool
+	// resumes is set when the call's tool finds its tasks again: a resume
+	// can ask after this one, so its ended record waits for its late result
+	// to be on the record.
+	resumes bool
 	// rec is the call's context for the records: the call and the
 	// recorder, without cancellation.
 	rec context.Context
@@ -401,6 +405,7 @@ func (ts *agentTasks) returned(runCtx context.Context, runID string, p *callStat
 		task:    p.task,
 		runID:   runID,
 		foreign: !owned,
+		resumes: !owned && agenttool.IsTaskResumer(p.tool),
 		rec:     rec,
 	}
 	if inbox := p.inbox; inbox != nil {
@@ -679,15 +684,30 @@ func (ts *agentTasks) end(lt *liveTask) {
 	if s, ok := lt.task.(*soughtTask); ok {
 		s.flush()
 	}
+	// ended, when set, writes the ended record once the late result is on
+	// the record, so that a process that dies before then leaves the task
+	// to be found again. It is nil when there is no record to write later:
+	// LocalTasks writes that of its own tasks, and that of a task whose tool
+	// does not resume tasks is written now, since a resume could only call it
+	// lost, as is one of an agent nothing records the items of.
+	var ended func()
 	if lt.foreign {
-		// LocalTasks writes the ended record of its own tasks.
-		_ = agenttool.BackgroundEnd(lt.rec, agenttool.BackgroundKindTask, lt.task.ID(), endReason(st))
+		id, reason := lt.task.ID(), endReason(st)
+		write := func() { _ = agenttool.BackgroundEnd(lt.rec, agenttool.BackgroundKindTask, id, reason) }
+		if lt.resumes && ts.a.recordsItems() {
+			ended = sync.OnceFunc(write)
+		} else {
+			write()
+		}
 	}
 	ts.mu.Lock()
 	closed := ts.isClosed
 	ts.mu.Unlock()
 	if closed && why == CancelReasonSessionClosed && st.Status != agenttool.TaskCompleted {
 		// The close ended it, and tells nobody (step 6).
+		if ended != nil {
+			ended()
+		}
 		return
 	}
 	late := LateResult{CallID: lt.callID, Tool: lt.tool, State: st, Trigger: lateTrigger(lt.callID, lt.tool, st.ID, lateStatus(st)), Trust: lt.trust.clone()}
@@ -700,14 +720,17 @@ func (ts *agentTasks) end(lt *liveTask) {
 	if closed {
 		// The close did not end it. Queued, it starts no run, and is on a
 		// recording host's record for the resumed session.
-		ts.report(late, nil, ts.queue(ctx, late))
+		ts.report(late, nil, ts.queue(ctx, late, ended))
 		return
 	}
 	ts.keepTaskNotes(lt)
 	if quiet {
 		// Queued for the next run, starting none.
-		ts.report(late, nil, ts.queue(ctx, late))
+		ts.report(late, nil, ts.queue(ctx, late, ended))
 		return
+	}
+	if ended != nil {
+		ts.a.whenReported(late.Item, ended)
 	}
 	for {
 		d, err := ts.a.Accept(ctx, late.Item)
@@ -717,7 +740,7 @@ func (ts *agentTasks) end(lt *liveTask) {
 			case <-time.After(heldRetry):
 				continue
 			case <-ts.closed.Done():
-				ts.report(late, nil, ts.queue(ctx, late))
+				ts.report(late, nil, ts.queue(ctx, late, ended))
 				return
 			}
 		}
@@ -740,15 +763,22 @@ func (ts *agentTasks) end(lt *liveTask) {
 }
 
 // queue queues late for the next run and starts none, by [Config.RedeliverLate]
-// when it is set.
-func (ts *agentTasks) queue(ctx context.Context, late LateResult) error {
+// when it is set. ended, when not nil, is called once the result is on the
+// record: when RedeliverLate has returned, which a host that records does
+// after writing it, and otherwise when the item's queued report is taken.
+func (ts *agentTasks) queue(ctx context.Context, late LateResult, ended func()) error {
 	ts.a.mu.Lock()
 	redeliver := ts.a.cfg.RedeliverLate
 	ts.a.mu.Unlock()
 	var err error
 	if redeliver != nil {
-		err = redeliver(ctx, ts.a, late.Item)
+		if err = redeliver(ctx, ts.a, late.Item); err == nil && ended != nil {
+			ended()
+		}
 	} else {
+		if ended != nil {
+			ts.a.whenReported(late.Item, ended)
+		}
 		err = ts.a.Redeliver(ctx, late.Item)
 	}
 	if err != nil {
@@ -1387,7 +1417,8 @@ func (a *Agent) resumeTask(ctx context.Context, callID, name string, tool agentt
 		ctx = agenttool.ContextWithRecorder(ctx, stampConsentFor(fn, "", ""))
 	}
 	rec := context.WithoutCancel(ctx)
-	lt := &liveTask{callID: callID, tool: name, trust: flowTrust(tool), foreign: true, rec: rec}
+	lt := &liveTask{callID: callID, tool: name, trust: flowTrust(tool), foreign: true, rec: rec,
+		resumes: tool != nil && agenttool.IsTaskResumer(tool)}
 	questionsOf(lt, cfg, ctx)
 	if events {
 		// The resumed work emits into an inbox bound to the call and

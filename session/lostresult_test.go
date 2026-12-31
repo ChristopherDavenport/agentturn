@@ -95,7 +95,7 @@ func (m callsModel) CreateStream(_ context.Context, req openresponses.Request, s
 		return err
 	}
 	var items openresponses.Items
-	if len(req.Input) == 1 {
+	if len(req.Input) == 1 && len(m) > 0 {
 		for _, name := range m {
 			items = append(items, &openresponses.FunctionCall{ID: "fc_" + name, CallID: "call_" + name, Name: name, Arguments: "{}", Status: openresponses.StatusCompleted})
 		}
@@ -107,6 +107,30 @@ func (m callsModel) CreateStream(_ context.Context, req openresponses.Request, s
 		if err := em.Item(item); err != nil {
 			return err
 		}
+	}
+	return em.Complete()
+}
+
+// stepModel makes the named calls, one a turn, then says ok.
+type stepModel []string
+
+func (m stepModel) CreateStream(ctx context.Context, req openresponses.Request, sink openresponses.EventSink) error {
+	made := 0
+	for _, item := range req.Input {
+		if _, ok := item.(*openresponses.FunctionCall); ok {
+			made++
+		}
+	}
+	if made >= len(m) {
+		return callsModel(nil).CreateStream(ctx, req, sink)
+	}
+	em := openresponses.NewEmitter(sink, openresponses.NewResponse(req))
+	if err := em.Start(); err != nil {
+		return err
+	}
+	name := m[made]
+	if err := em.Item(&openresponses.FunctionCall{ID: "fc_" + name, CallID: "call_" + name, Name: name, Arguments: "{}", Status: openresponses.StatusCompleted}); err != nil {
+		return err
 	}
 	return em.Complete()
 }
@@ -129,6 +153,12 @@ type lostRig struct {
 	lost bool
 	// watch, when set, hears each event before the recorder does.
 	watch func(context.Context, agentturn.Event) error
+	// extra are tools beside the rig's own.
+	extra []agenttool.Tool
+	// steps, when set, is the model in place of calls: one call a turn.
+	steps stepModel
+	// noResume has work's tool not resume its tasks.
+	noResume bool
 }
 
 func newLostRig(t *testing.T, mode string) *lostRig {
@@ -150,6 +180,15 @@ func (r *lostRig) next() *agentsession.MemoryStore { return r.store.MemoryStore 
 
 func (r *lostRig) tools() []agenttool.Tool {
 	params := json.RawMessage(`{"type":"object"}`)
+	var resumes []agenttool.Option
+	if !r.noResume {
+		resumes = append(resumes, agenttool.WithTaskResumer(func(context.Context, agenttool.Background) (agenttool.Task, error) {
+			if r.lost {
+				return nil, agenttool.ErrTaskLost
+			}
+			return r.far, nil
+		}))
+	}
 	work := agenttool.NewFunc("work", "work", params, func(ctx context.Context, _ agenttool.Call) (agenttool.Result, error) {
 		res := agenttool.Text("started")
 		if r.mode == "far" {
@@ -174,12 +213,7 @@ func (r *lostRig) tools() []agenttool.Tool {
 		}
 		<-own.Done()
 		return agenttool.Text("the answer"), nil
-	}, agenttool.WithTaskResumer(func(context.Context, agenttool.Background) (agenttool.Task, error) {
-		if r.lost {
-			return nil, agenttool.ErrTaskLost
-		}
-		return r.far, nil
-	}))
+	}, resumes...)
 	gate := agenttool.NewFunc("gate", "gate", params, func(context.Context, agenttool.Call) (agenttool.Result, error) {
 		return agenttool.Text("through"), nil
 	})
@@ -188,18 +222,22 @@ func (r *lostRig) tools() []agenttool.Tool {
 		res.Terminate = true
 		return res, nil
 	})
-	return []agenttool.Tool{work, gate, stop}
+	return append([]agenttool.Tool{work, gate, stop}, r.extra...)
 }
 
 func (r *lostRig) agent(rec *session.Recorder, opts ...agentturn.Option) *agentturn.Agent {
-	a := agentturn.New(agentturn.Config{ModelName: "m", Model: r.calls, Tools: r.tools(), Tasks: true,
+	cfg := agentturn.Config{ModelName: "m", Model: r.calls, Tools: r.tools(), Tasks: true,
 		ToolRecorder: rec.RecordFunc(), RedeliverLate: rec.Redeliver,
 		BeforeToolCall: func(_ context.Context, in agentturn.ToolCallInfo) (*agentturn.ToolDecision, error) {
 			if in.Call.Name == "gate" {
 				return &agentturn.ToolDecision{Action: agentturn.Defer}, nil
 			}
 			return nil, nil
-		}}, opts...)
+		}}
+	if r.steps != nil {
+		cfg.Model = r.steps
+	}
+	a := agentturn.New(cfg, opts...)
 	if r.watch != nil {
 		a.Subscribe(r.watch)
 	}
@@ -323,11 +361,13 @@ func (r *lostRig) toldOnce(n resumed, status, text string) {
 }
 
 // TestALateResultSurvivesADeathAfterTheEndedRecord ends a task and the
-// process between its ended record and its late result.
+// process between its ended record and its late result, where the record
+// comes first: the agent's own task, and one no resume could ask after.
 func TestALateResultSurvivesADeathAfterTheEndedRecord(t *testing.T) {
 	for _, mode := range []string{"far", "own"} {
 		t.Run(mode, func(t *testing.T) {
 			r := newLostRig(t, mode)
+			r.noResume = mode == "far"
 			_, first := r.start()
 			r.store.armed.Store(true)
 			r.far.complete()
@@ -352,6 +392,7 @@ func TestALateResultSurvivesADeathAfterTheEndedRecord(t *testing.T) {
 // owed as any delivery, and queued once.
 func TestALostResultQueuedAndNotTakenIsNotQueuedAgain(t *testing.T) {
 	r := newLostRig(t, "far")
+	r.noResume = true
 	_, first := r.start()
 	r.store.armed.Store(true)
 	r.far.complete()
@@ -384,6 +425,7 @@ func TestALostResultIsToldThoughNothingDied(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		calls        callsModel
+		noResume     bool
 		run          func(*lostRig)
 		status, text string
 	}{
@@ -402,8 +444,9 @@ func TestALostResultIsToldThoughNothingDied(t *testing.T) {
 		{
 			// The result waits in memory after a terminating result, for the
 			// host's next run, and is dropped before anything wrote it.
-			name:  "a result dropped before it was written",
-			calls: callsModel{"work", "stop"},
+			name:     "a result dropped before it was written",
+			calls:    callsModel{"work", "stop"},
+			noResume: true,
 			run: func(r *lostRig) {
 				rec, a := r.start()
 				r.far.complete()
@@ -439,6 +482,7 @@ func TestALostResultIsToldThoughNothingDied(t *testing.T) {
 			if tc.calls != nil {
 				r.calls = tc.calls
 			}
+			r.noResume = tc.noResume
 			tc.run(r)
 			r.toldOnce(r.resume(), tc.status, tc.text)
 		})
@@ -527,6 +571,9 @@ func TestNoLostResultWhereNoneIsOwed(t *testing.T) {
 		name string
 		mode string
 		run  func(*lostRig)
+		// noResume has the ended record come before the late result, as
+		// the fork taken between them needs.
+		noResume bool
 	}{
 		{name: "dropped as an approval waited", mode: "far", run: droppedWaiting(func(rec *session.Recorder, a *agentturn.Agent) (openresponses.Items, error) {
 			return rec.Control(a).DropQueued(context.Background())
@@ -578,7 +625,7 @@ func TestNoLostResultWhereNoneIsOwed(t *testing.T) {
 			_, err := r.next().Append(r.ctx, r.id, &agentsession.CompactionEntry{FirstKept: s.Leaf(), Summary: openresponses.UserText("summary")})
 			r.must(err)
 		}},
-		{name: "the task ended in the session forked from", mode: "far", run: func(r *lostRig) {
+		{name: "the task ended in the session forked from", mode: "far", noResume: true, run: func(r *lostRig) {
 			delivered(r)
 			s := r.read()
 			ended := entry(r, s, func(e agentsession.Entry) bool {
@@ -643,6 +690,7 @@ func TestNoLostResultWhereNoneIsOwed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newLostRig(t, tc.mode)
+			r.noResume = tc.noResume
 			tc.run(r)
 			before := len(r.read().Entries())
 			n := r.resume()

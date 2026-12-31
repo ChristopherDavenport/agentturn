@@ -234,9 +234,14 @@ type Config struct {
 	// 0002): the agent puts an agenttool.Tasks on each call's context,
 	// so a tool that uses agenttool.RunAsTask answers at once and goes
 	// on as a task. The call's output is that immediate result; the
-	// agent waits on the task, off the run, writes its ended record and
-	// delivers its end as the call's late result, an input naming the
-	// call, as [Agent.Accept] delivers ([InputDeliver]): the call's late
+	// agent waits on the task, off the run, delivers its end as the call's
+	// late result, an input naming the call, as [Agent.Accept] delivers
+	// ([InputDeliver]), and writes its ended record: at once, or, for a
+	// task of another owner whose tool resumes tasks, once the late result
+	// is on the record, when every subscriber has taken its [Queued] report
+	// or [Config.RedeliverLate] has returned. A result that never gets
+	// there, dropped or refused, leaves the task open on the record, to be
+	// found again by a resume. The late result is the call's late
 	// output ([LateOutput]), a function_call_output naming the call
 	// whose output is what the task returned, unframed, marked late
 	// ([openresponses.MarkLate]) with how the task ended. The call's own
@@ -353,7 +358,9 @@ type Config struct {
 	// resume found lost, in place of [Agent.Redeliver]: a host that
 	// records the session writes the input before the agent holds it,
 	// as the RFC requires of a delivery. agentturn/session's
-	// Recorder.Redeliver is one.
+	// Recorder.Redeliver is one. The agent takes a nil error to mean the
+	// input is written, and then writes the ended record of a task whose
+	// tool resumes tasks; an error leaves that task open on the record.
 	//
 	// Experimental: agenttool RFC 0002, Part III, The record.
 	RedeliverLate func(ctx context.Context, a *Agent, items ...openresponses.Item) error

@@ -39,6 +39,30 @@ versions may break the API.
 - `session`: an input dropped through `Recorder.Control`'s `DropQueued` while
   its `queued` event was being delivered was written as queued again, so the
   session owed it, and a resume handed it back to the agent.
+- A process that died between a task's two writes, its ended record and its
+  late output, or while the output waited in memory, lost a result that the
+  task's owner, an MCP server or a remote agent, still had: the record said
+  ended, so no resume asked for it. For a task of another owner whose tool
+  resumes tasks, the ended record is now written once the late output is on
+  the record: after every subscriber has taken its `queued` report, or after
+  `Config.RedeliverLate` has returned. A death before that leaves the task
+  open, to be found again; a death after it leaves the output held, and
+  `session.Resume` writes the ended record from it, without asking the owner
+  and without delivering twice. `OpenTasks` and `OpenOffPath` do not list
+  such a task.
+
+  **A host has to check this:**
+  - the ended record of such a task may follow its late output, so a reader
+    of records takes a held late output, too, to mean the task is over;
+  - while the output waits in memory, as after a terminating result, the
+    record reads the task as open, and a process that dies then finds it
+    again;
+  - a late result dropped before anything wrote it, or whose report a
+    subscriber failed, leaves the task open, so the next resume delivers it;
+  - a `RedeliverLate` that returns nil before the input is written loses the
+    order;
+  - without a subscriber or `RedeliverLate`, and for the agent's own tasks
+    and tools that resume none, the records are written as before.
 - `session`: a task's result is no longer lost without a word when the
   process dies after the task's ended record and before its late output was
   written, between the two writes or while the output waited in memory:
