@@ -5,6 +5,19 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+### Fixed
+
+- `session`: `Recorder.Redeliver` of a steer `Recorder.Requeue` had just
+  handed the same agent queued it a second time and wrote a second `queued`
+  entry, so the model read the message twice. It happened when the agent
+  waited on an approval, and so had already reported the steer: a message
+  sent into a `front/a2a` task that then asked for approval could reach the
+  model twice on the answer. A steer `Requeue` handed back is now the
+  agent's whether or not it has reported it. v0.0.71 introduced this, when
+  such an agent began to report queued input at once.
+
 ## v0.0.71 - 2026-12-31
 
 ### Changed
