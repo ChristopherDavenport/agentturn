@@ -5,8 +5,8 @@ go 1.26.0
 require (
 	github.com/ChristopherDavenport/agentsession v0.0.50
 	github.com/ChristopherDavenport/agenttool v0.0.53
-	github.com/ChristopherDavenport/agentturn v0.0.70
-	github.com/ChristopherDavenport/agentturn/front/a2a v0.0.70
+	github.com/ChristopherDavenport/agentturn v0.0.71
+	github.com/ChristopherDavenport/agentturn/front/a2a v0.0.71
 	github.com/ChristopherDavenport/openresponses v0.0.28
 	github.com/a2aproject/a2a-go v0.3.15
 )
