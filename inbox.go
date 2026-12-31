@@ -1169,10 +1169,15 @@ func (a *Agent) handOver(p *producer, item openresponses.Item, trig Trigger, cou
 		return a.reportQueued
 	}
 	if !start {
-		// It waits for the next run something else starts.
-		return func() {}
+		// It waits for the next run something else starts, reported now
+		// if the agent waits on calls.
+		return a.reportQueued
 	}
-	return a.startQueued(p)
+	after := a.startQueued(p)
+	return func() {
+		a.reportQueued()
+		after()
+	}
 }
 
 // startQueued starts the run that takes the events queued that may start

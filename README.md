@@ -122,8 +122,11 @@ run, in order:
 return; the goroutine that owns delivery reports it at its next event,
 before anything that item produces, so a host writing what it accepted
 tells an item it was handed from one a run made. A run in flight
-reports it at once, an idle agent at the start of the next run, so a
-gateway that must not lose an input writes it before it accepts it.
+reports it at once, as does an agent that waits idle on a pending call,
+so a task's result that arrives during an approval is recorded then. An
+idle agent with nothing pending reports it at the start of the next run.
+The report follows the accept, so a gateway that must not lose an input
+writes it before it accepts it.
 
 A question a call asks while it runs, a tool's own or a nested call its
 hook deferred, is an event too once the host installs

@@ -15,7 +15,7 @@ import (
 
 // A task's end is two writes, its ended record and its late output, and the
 // second may never be made: the process dies between them, or while the
-// output waits in the agent's memory to be taken. No resume looks for a task
+// output waits in the agent's memory, written nowhere. No resume looks for a task
 // the record ends, so [Resume] tells the model instead.
 
 // taskKey names one task of one call.

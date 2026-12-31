@@ -234,10 +234,12 @@ type Agent struct {
 	// under, which a queued report made outside its events is
 	// delivered under too.
 	events context.Context
-	// queuedErr is a subscriber's error on a queued report made
-	// outside the run's events, which the run's next event returns,
-	// ending the run as an error on a report ahead of it would.
-	queuedErr error
+	// queuedErr is a subscriber's error on a queued report that no run
+	// has been told of, which the next event of a run returns, ending
+	// the run as an error on a report ahead of it would ([Agent.holdReport]).
+	queuedErr reportError
+	// failed is the subscription that returned dispatch's last error.
+	failed int
 	// steered is closed by a steer and replaced when the steer queue is
 	// drained, so a tool's batch hears a steer made during it.
 	steered chan struct{}
@@ -537,6 +539,10 @@ func (a *Agent) SetTranscript(t Transcript) error {
 	// after the old transcript's outputs go with it.
 	keepNotes(a.pending, known)
 	a.notes = keepOwed(a.notes, a.transcript)
+	// A report's error is held for the run that answers the calls.
+	if len(a.pending) == 0 {
+		a.queuedErr = reportError{}
+	}
 	return nil
 }
 
@@ -1431,7 +1437,6 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 	// behind still has to be written.
 	subCtx := context.WithoutCancel(context.WithValue(ctx, inRunKey{a}, runID))
 	a.events = subCtx
-	a.queuedErr = nil
 
 	return func() (*RunEnd, error) {
 		ctx := context.WithValue(ctx, inRunKey{a}, runID)
@@ -1500,6 +1505,9 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 		}
 		a.mu.Unlock()
 		kick()
+		// What was accepted as the run ended, past its last report, is
+		// reported now if the agent waits on calls.
+		a.reportQueued()
 
 		if end.Reason == ReasonError {
 			return end, end.Err
@@ -1515,10 +1523,11 @@ func (a *Agent) start(ctx context.Context, prompts openresponses.Items, notes []
 // and [Agent.FollowUp] accepted since the last event are reported
 // first, so an item is always announced before anything it produces.
 //
-// Outside a run only a question delivers, asked by a call that
-// outlived its run or sent to a new subscriber, and neither from a
-// subscriber, so a subscriber never waits on a barrier it is itself
-// holding: steering from inside an event queues the item and returns.
+// Outside a run a question delivers, asked by a call that outlived its
+// run or sent to a new subscriber, and the queued reports of an agent
+// waiting on calls ([Agent.queuedOwed]), none from a subscriber, so a
+// subscriber never waits on a barrier it is itself holding: steering
+// from inside an event queues the item and returns.
 func (a *Agent) deliver(ctx context.Context, ev Event) (err error) {
 	a.emitMu.Lock()
 	defer func() {
@@ -1527,17 +1536,37 @@ func (a *Agent) deliver(ctx context.Context, ev Event) (err error) {
 		}
 	}()
 	a.mu.Lock()
-	qerr := a.queuedErr
-	a.queuedErr = nil
-	a.mu.Unlock()
-	if _, last := ev.(*RunEnd); qerr != nil && !last {
-		// A queued report made outside the run's events failed: the
-		// run ends before this event, as for a report ahead of it. On
-		// run_end there is nothing left to end.
-		return qerr
+	var held reportError
+	// An error of a report is a run's to tell: a question asked between
+	// runs leaves it.
+	running := a.running
+	if running {
+		held, a.queuedErr = a.queuedErr, reportError{}
 	}
-	if err := a.drainQueued(ctx); err != nil {
-		return err
+	a.mu.Unlock()
+	_, last := ev.(*RunEnd)
+	if held.err != nil && !last {
+		// A queued report made outside the run's events failed: the
+		// run ends before this event, as for a report ahead of it.
+		return held.err
+	}
+	ahead := a.drainQueued(ctx)
+	if ahead.err != nil && !last {
+		// A run ends on it. With none to end, the next is told.
+		if !running {
+			a.holdReport(ahead)
+		}
+		return ahead.err
+	}
+	// run_end is delivered whatever failed ahead of it, and what no run
+	// ended on is held for the one that answers the calls.
+	var behind reportError
+	if last {
+		defer func() {
+			a.holdReport(held)
+			a.holdReport(ahead)
+			a.holdReport(behind)
+		}()
 	}
 	if err := a.dispatch(ctx, ev); err != nil {
 		return err
@@ -1545,41 +1574,93 @@ func (a *Agent) deliver(ctx context.Context, ev Event) (err error) {
 	if err := a.flushQuarantine(ctx); err != nil {
 		return err
 	}
-	if _, last := ev.(*RunEnd); last {
+	if last {
 		// Nothing follows the run's end, so what a subscriber accepted
 		// while it was being delivered is reported now rather than
 		// waiting for a run that may never come.
-		return a.drainQueued(ctx)
+		behind = a.drainQueued(ctx)
+		return behind.err
 	}
 	return nil
+}
+
+// reportError is the error a subscriber returned for a queued report,
+// and its subscription. The zero value is none.
+type reportError struct {
+	err error
+	sub int
+}
+
+// holdReport keeps e for the next event of a run to return, when there is
+// a run to tell: one in flight, or the one that answers the calls
+// pending. The first held stays, and none is kept for a subscriber that
+// has gone.
+func (a *Agent) holdReport(e reportError) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	toTell := a.running && !a.runEnded || len(a.pending) > 0
+	if e.err == nil || a.queuedErr.err != nil || !toTell {
+		return
+	}
+	if slices.ContainsFunc(a.subs, func(s subscription) bool { return s.id == e.sub }) {
+		a.queuedErr = e
+	}
 }
 
 // drainQueued reports the items accepted since the last event, in the
-// order they were accepted. It is one pass: an item a subscriber
-// accepts while these are being delivered waits for the next event,
-// which is what keeps a subscriber that steers on every queued event
-// from spinning here.
-func (a *Agent) drainQueued(ctx context.Context) error {
+// order they were accepted, and returns the first error. It is one pass:
+// an item a subscriber accepts while these are being delivered waits for
+// the next event, which is what keeps a subscriber that steers on every
+// queued event from spinning here. A report stays in a.queued until it is
+// made, so an item dropped before its turn is not reported. An error in a
+// run ends the pass, and the rest stay owed: the run ends on it and
+// reports them. With no run to end the rest are reported now. The report
+// that failed is not made again, since another subscriber may have had
+// it.
+func (a *Agent) drainQueued(ctx context.Context) (first reportError) {
 	a.mu.Lock()
-	evs := a.queued
-	a.queued, a.queuedOutside = nil, 0
+	batch := slices.Clone(a.queued)
+	// Counts the accepts from here on: what a break in a run leaves is
+	// reported by the first pass of the barrier's release all the same.
+	a.queuedOutside = 0
 	a.mu.Unlock()
-	for _, ev := range evs {
-		if err := a.dispatch(ctx, ev); err != nil {
-			return err
+	for _, report := range batch {
+		a.mu.Lock()
+		// One that is no longer the next was dropped meanwhile.
+		next := len(a.queued) > 0 && a.queued[0] == report
+		if next {
+			a.queued = a.queued[1:]
+		}
+		a.mu.Unlock()
+		if !next {
+			continue
+		}
+		err := a.dispatch(ctx, report)
+		if err == nil {
+			continue
+		}
+		a.mu.Lock()
+		if first.err == nil {
+			first = reportError{err, a.failed}
+		}
+		inRun := a.running && !a.runEnded
+		a.mu.Unlock()
+		if inRun {
+			break
 		}
 	}
-	return nil
+	return first
 }
 
-// reportQueued reports the items accepted since the last event, for a
-// run in flight, when no event is being delivered: a quiet tool raises
-// none, and a host showing what it accepted would otherwise show a
-// steer typed while the tool runs only once it ends (#302). A delivery
-// under way reports them as it lets the barrier go ([Agent.unlockEmit]),
-// and a subscriber's own accept is always reported so, since its
-// delivery holds the barrier. An idle agent's wait for the next run's
-// start. Called with neither a.mu nor a.emitMu held.
+// reportQueued reports the items accepted since the last event, when
+// they are owed outside a run's events ([Agent.queuedOwed]) and no event
+// is being delivered: a quiet tool raises none, and a host showing what
+// it accepted would otherwise show a steer typed while the tool runs
+// only once it ends (#302), and an agent waiting on an approval none
+// until it is answered. A delivery under way reports them as it lets the
+// barrier go ([Agent.unlockEmit]), and a subscriber's own accept is
+// always reported so, since its delivery holds the barrier. Called with
+// neither a.mu nor a.emitMu held.
 //
 // The caller takes the barrier only when it is free, which a
 // subscriber's never is, and hands it to a goroutine that reports: the
@@ -1598,31 +1679,36 @@ func (a *Agent) reportQueued() {
 	}()
 }
 
-// flushQueued is one pass of drainQueued for a run in flight, under the
-// run's context, and reports whether it delivered anything. A
-// subscriber's error is kept for the run's next event. The caller holds
+// flushQueued is one pass of drainQueued outside a run's events, under
+// the run's context, or with no run in flight the context of an event
+// that belongs to none. A subscriber's error is kept for the run's next
+// event, the next run's first when none is in flight. The caller holds
 // a.emitMu.
-func (a *Agent) flushQueued() bool {
+func (a *Agent) flushQueued() {
 	a.mu.Lock()
-	ctx, owed := a.events, a.queuedOwed()
+	ctx, running, owed := a.events, a.running, a.queuedOwed()
 	a.mu.Unlock()
 	if !owed {
-		return false
+		return
 	}
-	if err := a.drainQueued(ctx); err != nil {
-		a.mu.Lock()
-		a.queuedErr = err
-		a.mu.Unlock()
+	if !running {
+		ctx = a.eventContext()
 	}
-	return true
+	a.holdReport(a.drainQueued(ctx))
 }
 
-// queuedOwed reports, with a.mu held, whether a run in flight has
-// accepts to report outside its events: none once its run_end is
-// delivered, whose own delivery reports what is left, and none after
-// a report failed, which the run's next event answers.
+// queuedOwed reports, with a.mu held, whether there are accepts to
+// report outside a run's events. A run in flight has them until its
+// run_end is delivered, whose own delivery reports what is left. An idle
+// agent waiting on pending calls has them while it has a subscriber to
+// tell: no run takes them before the calls are answered, and a host that
+// records must not hold them in memory until then. An idle agent with
+// nothing pending keeps them for the next run's start. A run has none
+// owed once a report of it failed, which its next event answers.
 func (a *Agent) queuedOwed() bool {
-	return a.running && !a.runEnded && len(a.queued) > 0 && a.queuedErr == nil && a.events != nil
+	inRun := a.running && !a.runEnded && a.events != nil && a.queuedErr.err == nil
+	waiting := !a.running && len(a.pending) > 0 && len(a.subs) > 0
+	return (inRun || waiting) && len(a.queued) > 0
 }
 
 // dispatch updates state from the event and calls every subscriber in
@@ -1669,12 +1755,19 @@ func (a *Agent) dispatch(ctx context.Context, ev Event) error {
 	a.mu.Unlock()
 	ctx = a.subscriberContext(ctx)
 	for _, s := range subs {
+		var err error
 		for _, q := range replays[s.id] {
-			if err := s.fn(ctx, q); err != nil {
-				return err
+			if err = s.fn(ctx, q); err != nil {
+				break
 			}
 		}
-		if err := s.fn(ctx, ev); err != nil {
+		if err == nil {
+			err = s.fn(ctx, ev)
+		}
+		if err != nil {
+			a.mu.Lock()
+			a.failed = s.id
+			a.mu.Unlock()
 			return err
 		}
 	}
@@ -1722,6 +1815,15 @@ func (a *Agent) takeReplays(subs []subscription) map[int][]*Question {
 // context it was handed and queues with it later, after its event, is
 // still taken for a subscriber: its item is reported at the run's next
 // event, not at once.
+//
+// fn does not start a run from inside an event, since a run delivers its
+// events one at a time behind the one fn holds. While a run goes,
+// [Agent.Prompt] and its like return [ErrRunning]. From any event that
+// comes while the agent is idle, a [Queued] report, a [QueueDropped], a
+// [QuarantineAdded] or a question asked between runs, a run fn starts
+// with Prompt, Continue or Resume blocks for ever, whatever its context.
+// A goroutine fn starts can start one: it waits for the event to be
+// delivered.
 func (a *Agent) Subscribe(fn func(context.Context, Event) error) (unsubscribe func()) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1739,6 +1841,9 @@ func (a *Agent) Subscribe(fn func(context.Context, Event) error) (unsubscribe fu
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		delete(a.replays, id)
+		if a.queuedErr.sub == id {
+			a.queuedErr = reportError{}
+		}
 		for i, s := range a.subs {
 			if s.id == id {
 				// The three-index slice forces a fresh array, so a
@@ -1789,9 +1894,12 @@ func (a *Agent) flushReplay(id int, fn func(context.Context, Event) error) {
 // subscriber's call from another's, so a steer made from elsewhere
 // while a report is delivered waits so too: a host whose input must be
 // reported at once queues it with [Agent.Queue], whose context tells
-// it from a subscriber's, the one it was handed. An idle agent reports it at the start of
-// the next run, so a host that must not lose an input writes it before
-// calling here rather than from the event. A run in flight takes it unless it is past its last drain,
+// it from a subscriber's, the one it was handed. An agent idle with
+// calls pending reports it at once too, since no run takes it before
+// they are answered; one idle with nothing pending reports it at the
+// start of the next run. The report follows the accept, so a host that
+// must not lose an input writes it before calling here rather than from
+// the event. A run in flight takes it unless it is past its last drain,
 // after its final turn_end or once it has decided to stop, when it
 // waits for the next run like an item steered into an idle agent; a
 // host whose input arrives on its own time and must reach the model
@@ -2381,8 +2489,8 @@ func (a *Agent) drainFollowUp() []TurnInput {
 //
 // A [Agent.Deliver] or [Delivery] waiting on dropped items is settled
 // with [ErrDropped] and starts no run. An item whose [Queued] report
-// has not been delivered yet, one queued into an idle agent, is never
-// reported. When anything was dropped, a [QueueDropped] event carrying
+// has not been delivered yet, one queued into an idle agent with nothing
+// pending among them, is never reported. When anything was dropped, a [QueueDropped] event carrying
 // it is delivered to the subscribers, at once or, from inside a
 // delivery, right after the event being delivered, as
 // [QuarantineAdded] is, so a view showing the queue clears it; an error

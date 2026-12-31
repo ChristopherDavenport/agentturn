@@ -27,8 +27,8 @@ versions may break the API.
   session owed it, and a resume handed it back to the agent.
 - `session`: a task's result is no longer lost without a word when the
   process dies after the task's ended record and before its late output was
-  written, between the two writes or while the output waited behind an
-  approval: the record read the task as over, so no resume looked for it.
+  written, between the two writes or while the output waited in memory:
+  the record read the task as over, so no resume looked for it.
   `Resume` now queues, once, a late output for the call saying that the task
   ended, with the record's reason, and that its result did not reach the
   conversation. It claims no cause, its late status is the one the reason
@@ -40,9 +40,41 @@ versions may break the API.
   The record cannot tell some cases from a death, so these are **reported
   though nothing died**, once each:
   - a task whose owner answered the close's cancel as failed or lost;
-  - a result dropped with `DropQueued` before anything wrote it;
+  - a result dropped with `DropQueued` while it waited after a terminating
+    result, where nothing had written it;
   - a task a host ended with a record of its own, as one telling another agent
     of the result does.
+- An input the agent accepts while it is idle with calls pending, as while
+  an approval waits, is reported as `queued` at once and not at the next
+  run's start, so a recording host has it on record: a background task's
+  result, a message steered or delivered to the agent itself, an event. A
+  process that died during an approval lost them; a task's result came
+  back as one that "did not reach this conversation". An idle agent with
+  nothing pending, or with no subscriber, is as before.
+
+  **A host has to check this:** `WaitForTasks`, and `WaitForWatches`
+  through it, may now return an error that is not its context's, the one a
+  `queued` report failed with. It does not mean that work is still running.
+
+  What a subscriber sees while the agent waits:
+  - `queued` with no run ID, under the values of the last run's context,
+    not the accept's, and under a background context before the first run;
+  - a run it starts from it with `Prompt`, `Continue` or `Resume` blocks
+    for ever, as from any event that comes while the agent is idle;
+  - a report it fails ends the next run at its first event, with
+    `run_end`, no `run_start` and the calls still pending. The error is
+    forgotten when no call is pending or the subscriber unsubscribes;
+  - `WaitForTasks` returns once the reports are made, so it may wait on a
+    subscriber, and returns the error of one that failed. Called from a
+    subscriber with a context of its own it waits on itself.
+- A subscriber that fails on a `queued` report no longer costs the reports
+  behind it, which were dropped, their items then taken by a run with no
+  entry on record. They are made now, and only the one that failed is not
+  made again: the agent does not report it again, but `session`'s recorder
+  writes it with its next queued write. `run_end` is delivered when a report ahead of it fails, where
+  no subscriber got it; a report that fails after a run's last turn, with
+  calls pending, ends the next run rather than being dropped. An item
+  `DropQueued` takes while earlier reports are made is not reported.
 
 ## v0.0.70 - 2026-12-29
 

@@ -262,9 +262,10 @@
 //     an input nobody takes up is closed by the next run end, which is
 //     how a host declines one. A rewind or a fork into a run leaves
 //     what that run owed behind. An input the agent accepted while idle
-//     is reported, and so written, at the start of the next run; a
-//     host that must not lose one between runs queues it through
-//     [Recorder.Queue], which writes it first. An
+//     with calls pending is reported, and so written, at once, and one
+//     accepted with nothing pending at the start of the next run; a
+//     host that must not lose one, or that wants the write's error,
+//     queues it through [Recorder.Queue], which writes it first. An
 //     input the filter keeps from the model is a custom entry, which
 //     cannot name its queued entry; the run's end closes that one.
 //   - a fold reported through [Recorder.Fold]: a compaction entry whose
@@ -2496,14 +2497,14 @@ func (r *Recorder) CompactOptions() []compact.Option {
 // first still runs would close a run that is not cut off.
 //
 // A task's ended record is written before its result, which a process that
-// dies between the two, or while the result waits to be taken, never
-// writes. For each such task of a call on the path, Resume queues, once, a
+// dies between the two never writes, nor one that dies while the result
+// waits in memory, as it does after a terminating result. For each such task of a call on the path, Resume queues, once, a
 // late output saying that the task ended, with the record's reason, and
 // that its result did not reach the conversation; its late status is the
 // one the reason names. It is queued as a delivery that starts no run.
 // The record says no more, so it is queued too where nothing died: for a
-// result the host dropped before it was ever written, for a task whose
-// owner answered the close's cancel as failed or lost, and for one a host
+// result the host dropped before it was ever written, which one waiting
+// on a pending call is not, for a task whose owner answered the close's cancel as failed or lost, and for one a host
 // ended with a record of its own. It is not for a task the close cancelled
 // ("cancelled: session closed"), for one whose result the call's output
 // holds or a late output does, anywhere in the session, or for one that
@@ -4058,9 +4059,9 @@ func (w *writer) requeue(ctx context.Context) error {
 // Queue queues items into a's queue in mode, as agentturn.Agent.Queue
 // does with ctx's trigger, after writing each as a queued entry at the
 // session's leaf, durably, before it returns: the way to accept an
-// input that must not be lost while the agent is idle, whose queued
-// event would otherwise wait for the next run. The event then writes
-// nothing. An item whose entry cannot be written is not queued, and
+// input that must not be lost, whose queued event follows the accept,
+// at once while calls are pending and otherwise, with the agent idle, at
+// the next run's start. The event then writes nothing. An item whose entry cannot be written is not queued, and
 // the error says so; the items before it are.
 func (r *Recorder) Queue(ctx context.Context, a *agentturn.Agent, mode agentturn.QueueMode, items ...openresponses.Item) error {
 	trigger, err := sessionTrigger(agentturn.TriggerFromContext(ctx))
@@ -4110,7 +4111,7 @@ func (r *Recorder) Queue(ctx context.Context, a *agentturn.Agent, mode agentturn
 // at the session's leaf, durably, before the agent accepts it: the way
 // to take a background task's result that must not be lost, one that
 // arrives while the agent waits on an approval among them, whose
-// queued event would otherwise wait for the next run. The event then
+// queued event would be written only after the accept. The event then
 // writes nothing. An item whose entry cannot be written is not
 // delivered, and the error says so; nothing is delivered then. It
 // returns what Deliver returns.
