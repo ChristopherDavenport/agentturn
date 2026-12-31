@@ -23,6 +23,18 @@ versions may break the API.
 
 ### Fixed
 
+- `session`: with a `Config.Filter` that keeps `function_call` items from the
+  model, a process that stopped before a call's output, or a call held for
+  approval, left a session that could not go on: the agent seeded with
+  `AgentOptions` held the call as pending, `Pending` and `ReplayAnswers` did
+  not list it, and `Resume`, `Prompt` and `Continue` all refused. They list it
+  now, as unknown, and `ReplayAnswers` answers it with the outcome unknown
+  and never runs it again, whatever its tool says of replay: the record holds
+  no dispatch and no decision of a kept call, since each names a
+  `function_call` item. So after a restart a person is not asked again about a
+  kept call that was held for them, and the model reads that its outcome is
+  unknown. `Pending` no longer lists a call whose output the filter kept, and
+  `OwedNotes` reads the same calls as `Pending`.
 - `session`: a process that stopped between a response's items and its
   `response` entry left a record with no entry for that response. `Resume`, and
   `ChildRecord` for a child's session, now write the failed `response` entry a
