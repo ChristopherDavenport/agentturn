@@ -451,8 +451,15 @@ func closedChan() chan struct{} {
 	return ch
 }
 
-// Config returns the agent's configuration.
-func (a *Agent) Config() Config { return a.cfg }
+// Config returns the agent's configuration. It is safe to call from any
+// goroutine, a hook's and a subscriber's among them. The value is a copy
+// of the struct whose slices and maps are the agent's own: treat them as
+// read-only, and change the configuration with [Agent.SetConfig].
+func (a *Agent) Config() Config {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cfg
+}
 
 // SetConfig replaces the configuration for the next run: model,
 // instructions, reasoning, tools, hooks, all of it. It returns
