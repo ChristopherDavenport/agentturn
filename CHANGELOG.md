@@ -17,6 +17,11 @@ versions may break the API.
   A session an earlier release closed stays as it is.
   The docs no longer say the context algorithm strips a failed response's items:
   they are left out of that response's own request context only.
+- `session`: a process that stopped between a run's end and the queued
+  entries written again after it lost those inputs, and the record read as if
+  they had been declined. The end now names them, and `Resume`, and
+  `ChildRecord` for a child's session, write the missing ones. A record an
+  earlier release left this way stays as it is.
 
 ## v0.0.70 - 2026-12-29
 

@@ -1399,6 +1399,9 @@ type inboxItem struct {
 	// current path, "" when a run end or a rewind has closed the one
 	// that did.
 	entry string
+	// repeats is the ID of the entry a run end or a rewind closed, which
+	// the next one written for the input names ([requeuesMember]).
+	repeats string
 	// held says the agent holds the input: its queued event was seen,
 	// or Requeue handed it back. An input the path owes and nobody has
 	// taken up is not held, and the next run end drops it, since the
@@ -1838,16 +1841,117 @@ type Dropped struct {
 	Queued []string `json:"queued"`
 }
 
-// pendingQueued returns the queued entries on the path to s's leaf
+// owedMember is the member a run end carries, a JSON array of entry
+// IDs, naming the queued entries of the inputs the run had not appended
+// that the recorder writes again after it. The end closes a queued
+// entry, so a process that stops between the end and the copy would
+// otherwise leave the input looking declined. [owedQueued] reads the
+// ones missing and [Resume] writes them. A declined or dropped input is
+// not named, and the member is absent when there is none. A run closed for
+// a process that stopped inside it names every input waiting then,
+// since the record does not say which an agent declined. It is interim,
+// as [DroppedNS] is, until the format defines this.
+const owedMember = "agentturn:owed"
+
+// requeuesMember is the member a queued entry carries, a JSON string,
+// when it repeats one a run end or a rewind closed: the ID of that
+// entry, so the two are known to be one input. Inputs are matched by
+// it, never by their content. It is interim, as [DroppedNS] is.
+const requeuesMember = "agentturn:requeues"
+
+// owedQueued returns the queued entries holding the inputs s owes at its
+// leaf, in the order they were accepted. It is
+// agentsession.Session.PendingQueued, less the inputs a [DroppedNS]
+// entry withdraws, and with the ones the last run end on the path names
+// in [owedMember] whose copy was never written: the process stopped
+// between the two. Those are the closed entries, so an item draining one
+// would follow the end that closed it; [Resume] writes their copies
+// first. Only the last run end is read, an older one having been passed
+// over, and not one in a fork's prefix, whose inputs are its origin's. An
+// entry copied or appended anywhere in the session, on a branch a rewind
+// left too, is not missing.
+func owedQueued(s *agentsession.Session) ([]*agentsession.QueuedEntry, error) {
+	if s.Leaf() == "" {
+		return nil, nil
+	}
+	waiting, err := queuedWaiting(s)
+	if err != nil {
+		return nil, err
+	}
+	lost := lostQueued(s)
+	if len(lost) == 0 {
+		return waiting, nil
+	}
+	// The copies written before the process stopped come first, then the
+	// ones missing, then anything accepted since.
+	n := 0
+	for n < len(waiting) && waiting[n].Unknown[requeuesMember] != nil {
+		n++
+	}
+	return slices.Concat(waiting[:n], lost, waiting[n:]), nil
+}
+
+// lostQueued returns the entries the last run end on the path to s's
+// leaf names in [owedMember] that nothing in the session copies or
+// appends, less the dropped ones.
+func lostQueued(s *agentsession.Session) []*agentsession.QueuedEntry {
+	path := s.Path(s.Leaf())
+	var end *agentsession.RunEntry
+	for i := len(path) - 1; i >= 0 && end == nil; i-- {
+		if r, ok := path[i].(*agentsession.RunEntry); ok && r.IsEnd() {
+			end = r
+		}
+	}
+	if end == nil || s.Prefix(end.ID) {
+		return nil
+	}
+	var ids []string
+	if json.Unmarshal(end.Unknown[owedMember], &ids) != nil || len(ids) == 0 {
+		return nil
+	}
+	gone := droppedQueued(path)
+	for _, e := range s.Entries() {
+		switch v := e.(type) {
+		case *agentsession.ItemEntry:
+			gone[v.QueuedFrom] = true
+		case *agentsession.QueuedEntry:
+			var id string
+			if json.Unmarshal(v.Unknown[requeuesMember], &id) == nil {
+				gone[id] = true
+			}
+		}
+	}
+	var out []*agentsession.QueuedEntry
+	for _, id := range ids {
+		if gone[id] {
+			continue
+		}
+		if e, ok := s.Entry(id); ok {
+			if q, ok := e.(*agentsession.QueuedEntry); ok {
+				out = append(out, q)
+			}
+		}
+	}
+	return out
+}
+
+// queuedWaiting returns the queued entries on the path to s's leaf
 // still waiting, as agentsession.Session.PendingQueued does, less the
 // ones a [DroppedNS] entry on the path withdraws.
-func pendingQueued(s *agentsession.Session) ([]*agentsession.QueuedEntry, error) {
+func queuedWaiting(s *agentsession.Session) ([]*agentsession.QueuedEntry, error) {
 	owed, err := s.PendingQueued(s.Leaf())
 	if err != nil || len(owed) == 0 {
 		return owed, err
 	}
-	var dropped map[string]bool
-	for _, e := range s.Path(s.Leaf()) {
+	dropped := droppedQueued(s.Path(s.Leaf()))
+	return slices.DeleteFunc(owed, func(q *agentsession.QueuedEntry) bool { return dropped[q.ID] }), nil
+}
+
+// droppedQueued returns the IDs of the queued entries the [DroppedNS]
+// entries on path withdraw.
+func droppedQueued(path []agentsession.Entry) map[string]bool {
+	dropped := map[string]bool{}
+	for _, e := range path {
 		c, ok := e.(*agentsession.CustomEntry)
 		if !ok || c.NS != DroppedNS {
 			continue
@@ -1857,16 +1961,53 @@ func pendingQueued(s *agentsession.Session) ([]*agentsession.QueuedEntry, error)
 			continue
 		}
 		for _, id := range d.Queued {
-			if dropped == nil {
-				dropped = map[string]bool{}
-			}
 			dropped[id] = true
 		}
 	}
-	if dropped == nil {
-		return owed, nil
+	return dropped
+}
+
+// repeatQueued writes the input of q again, as it was: a delivery stays
+// one, and its ref, its marks and the members the format does not define
+// go with it; marks agentturn v0.0.37 kept in interim members are
+// written in format 0.21's ([VisibleMember]). The copy names q in
+// [requeuesMember].
+func (w *writer) repeatQueued(ctx context.Context, q *agentsession.QueuedEntry) error {
+	again := q.Requeue()
+	upgradeQueuedMarks(again)
+	again.Parents = q.Parents
+	setRequeues(again, q.ID)
+	_, err := w.append(ctx, again)
+	return err
+}
+
+// repeatOwed writes the copies a process stopped before writing, after a
+// run end that names them ([owedMember]).
+func (w *writer) repeatOwed(ctx context.Context, s *agentsession.Session) error {
+	if s.Leaf() == "" {
+		return nil
 	}
-	return slices.DeleteFunc(owed, func(q *agentsession.QueuedEntry) bool { return dropped[q.ID] }), nil
+	for _, q := range lostQueued(s) {
+		if err := w.repeatQueued(ctx, q); err != nil {
+			return fmt.Errorf("session: queue again %s: %w", q.ID, err)
+		}
+	}
+	return nil
+}
+
+// setRequeues names the entry q repeats.
+func setRequeues(q *agentsession.QueuedEntry, id string) {
+	raw, _ := json.Marshal(id)
+	setMember(&q.EntryBase, requeuesMember, raw)
+}
+
+// setOwed names on a run end the queued entries written again after it.
+func setOwed(end *agentsession.RunEntry, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	raw, _ := json.Marshal(ids)
+	setMember(&end.EntryBase, owedMember, raw)
 }
 
 // HeldNotes is the data of a [HeldNotesNS] custom entry.
@@ -3516,6 +3657,12 @@ func resume(ctx context.Context, s *agentsession.Session, store agentsession.Sto
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := r.root.repeatOwed(ctx, s); err != nil {
+		return nil, nil, err
+	}
+	if s, err = r.held(ctx, s); err != nil {
+		return nil, nil, err
+	}
 	if err := r.root.seed(ctx, s, true); err != nil {
 		return nil, nil, err
 	}
@@ -3533,7 +3680,9 @@ func resume(ctx context.Context, s *agentsession.Session, store agentsession.Sto
 // a call that fails while the process lives. The end closes the queued
 // entries of the inputs the run had not appended; a cut's were accepted
 // and never answered, so they are written again after it, and a
-// rewind's or a fork's are left behind with the rest of the branch.
+// rewind's or a fork's are left behind with the rest of the branch,
+// those the agent holds excepted, which [Recorder.Rebase] writes again.
+// The end names the ones to be written again ([owedMember]).
 func (w *writer) closeOpenRun(ctx context.Context, s *agentsession.Session, reason, ref string, cut bool) error {
 	if s.Leaf() == "" {
 		return nil
@@ -3545,14 +3694,28 @@ func (w *writer) closeOpenRun(ctx context.Context, s *agentsession.Session, reas
 	if run == nil {
 		return nil
 	}
-	owed, err := pendingQueued(s)
-	if err != nil {
-		return fmt.Errorf("session: queued inputs at leaf: %w", err)
+	// What is written again after the end: a cut's inputs, by this
+	// writer, which is new to the session, and what the agent holds
+	// across a rewind, by [Recorder.Rebase].
+	var owed []*agentsession.QueuedEntry
+	var holds []*inboxItem
+	var again []string
+	if cut {
+		if owed, err = owedQueued(s); err != nil {
+			return fmt.Errorf("session: queued inputs at leaf: %w", err)
+		}
+		for _, q := range owed {
+			again = append(again, q.ID)
+		}
+	} else {
+		holds = w.holds()
+		again = queuedIDs(holds)
 	}
 	end, err := s.EndRun(reason, ref)
 	if err != nil {
 		return fmt.Errorf("session: close run %s: %w", run.RunID(), err)
 	}
+	setOwed(end, again)
 	if cut {
 		if id := unrecordedResponse(s.Path(s.Leaf())); id != "" {
 			// What the request held is not known here, so the entry
@@ -3571,22 +3734,36 @@ func (w *writer) closeOpenRun(ctx context.Context, s *agentsession.Session, reas
 	if _, err := w.append(ctx, end); err != nil {
 		return err
 	}
-	if !cut {
-		return nil
+	for _, in := range holds {
+		in.repeats = in.entry
 	}
 	for _, q := range owed {
-		// Queued again as it was: a delivery stays one, and its ref,
-		// its marks and the members the format does not define go
-		// with it; marks agentturn v0.0.37 kept in interim members
-		// are written in format 0.21's ([VisibleMember]).
-		again := q.Requeue()
-		upgradeQueuedMarks(again)
-		again.Parents = q.Parents
-		if _, err := w.append(ctx, again); err != nil {
+		if err := w.repeatQueued(ctx, q); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// holds returns the inputs of the inbox the agent holds that a queued
+// entry records.
+func (w *writer) holds() []*inboxItem {
+	var out []*inboxItem
+	for _, in := range w.inbox {
+		if in.held && in.entry != "" {
+			out = append(out, in)
+		}
+	}
+	return out
+}
+
+// queuedIDs returns the IDs of the queued entries of ins.
+func queuedIDs(ins []*inboxItem) []string {
+	var out []string
+	for _, in := range ins {
+		out = append(out, in.entry)
+	}
+	return out
 }
 
 // unrecordedResponse returns the ID of the response whose items end the
@@ -3715,7 +3892,7 @@ func (r *Recorder) Rebase(s *agentsession.Session, entryID string) error {
 	if s, err = r.held(ctx, s); err != nil {
 		return err
 	}
-	owed, err := pendingQueued(s)
+	owed, err := queuedWaiting(s)
 	if err != nil {
 		return fmt.Errorf("session: queued inputs at leaf: %w", err)
 	}
@@ -3741,7 +3918,7 @@ func (r *Recorder) Rebase(s *agentsession.Session, entryID string) error {
 		rec := w.recordForm(in.item)
 		for _, q := range owed {
 			if !claimed[q.ID] && q.Mode == in.mode && q.Deliver == in.deliver && equalJSON(q.Trigger, in.trigger) && equalJSON(q.Item, rec) {
-				in.entry, claimed[q.ID] = q.ID, true
+				in.entry, in.repeats, claimed[q.ID] = q.ID, "", true
 				break
 			}
 		}
@@ -3837,11 +4014,14 @@ func (w *writer) requeue(ctx context.Context) error {
 			}
 			q.Trust = e.Trust
 		}
+		if in.repeats != "" {
+			setRequeues(q, in.repeats)
+		}
 		id, err := w.append(ctx, q)
 		if err != nil {
 			return err
 		}
-		in.entry = id
+		in.entry, in.repeats = id, ""
 	}
 	return nil
 }
@@ -4854,7 +5034,7 @@ func (w *writer) seed(ctx context.Context, s *agentsession.Session, owed bool) e
 	if owed {
 		// The inputs the path still owes, for a recorder new to it:
 		// Requeue hands them to the agent.
-		queued, err := pendingQueued(s)
+		queued, err := owedQueued(s)
 		if err != nil {
 			return fmt.Errorf("session: queued inputs at leaf: %w", err)
 		}
@@ -5131,11 +5311,12 @@ const cutOffRef = "cut off: closed on resume"
 // parent's session is opened, which the recorder holds already, and the
 // child's is read without a hold when the store is an
 // agentsession.Reader, and opened, taking the hold, only to close a run
-// the process cut. A store that guards sessions against a second
-// writing process, as agentsession's jsonl, cas and remote stores do,
-// refuses that open with agentsession.ErrSessionLocked while another
-// process holds the child, and the call fails with the error rather
-// than run again.
+// the process cut or to queue again an input a run end names as written
+// again after it, whose copy the process did not write. A store that
+// guards sessions against a second writing process, as agentsession's
+// jsonl, cas and remote stores do, refuses that open with
+// agentsession.ErrSessionLocked while another process holds the child,
+// and the call fails with the error rather than run again.
 func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg agentturn.Config) (*agent.Record, error) {
 	if call.ID == "" || call.IdempotencyKey == "" {
 		return nil, nil
@@ -5215,6 +5396,18 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 		if cs, err = r.store.Open(bg, childID); err != nil {
 			return nil, fmt.Errorf("session: open the child session %s: %w", childID, err)
 		}
+	} else if len(lostQueued(cs)) > 0 {
+		// The process stopped between the run's end and the copies of
+		// the inputs it names, which are written as Resume writes them.
+		if cs, err = r.store.Open(bg, childID); err != nil {
+			return nil, fmt.Errorf("session: open the child session %s: %w", childID, err)
+		}
+		if err := newWriter(r, childID).repeatOwed(bg, cs); err != nil {
+			return nil, err
+		}
+		if cs, err = r.store.Open(bg, childID); err != nil {
+			return nil, fmt.Errorf("session: open the child session %s: %w", childID, err)
+		}
 	}
 	opts := append(r.ReadOptions(), WithContext(ctx))
 	pending, err := Pending(cs, opts...)
@@ -5262,7 +5455,7 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 // child's reports of them write nothing: the path holds each, closed
 // and queued again by the end that closed the cut run.
 func handBack(cs *agentsession.Session, opts []ReadOption) ([]agent.QueuedInput, []*inboxItem, error) {
-	owed, err := pendingQueued(cs)
+	owed, err := owedQueued(cs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("session: queued inputs of %s: %w", cs.ID(), err)
 	}
@@ -8652,12 +8845,18 @@ func (w *writer) runEnd(ctx context.Context, e *agentturn.RunEnd) error {
 	}
 	reason, ref := w.endReason(e)
 	entry := agentsession.NewRunEnd(w.run, reason, ref, append([]string(nil), w.open...))
+	// The end closes the queued entries of the inputs the run did not
+	// append; the ones the agent still holds are written again, and the
+	// end names them in case the process stops before they are.
+	holds := w.holds()
+	setOwed(entry, queuedIDs(holds))
 	w.run, w.open = "", nil
 	if _, err := w.append(ctx, entry); err != nil {
 		return err
 	}
-	// The end closes the queued entries of the inputs the run did not
-	// append; the ones the agent still holds are written again.
+	for _, in := range holds {
+		in.repeats = in.entry
+	}
 	return w.endInbox(ctx)
 }
 
