@@ -233,9 +233,10 @@
 //     the response the stream had named,
 //     when a call was still in flight because the model failed or the
 //     run was aborted before the stream produced a response; the ID
-//     names the response the call was cut out of and lets the context
-//     algorithm strip the items it appended, rather than read them as
-//     its input; then the run entry with
+//     names the response the call was cut out of, so the items it
+//     appended are that entry's output and not part of its own request,
+//     while the requests after it hold them as the agent's transcript
+//     does; then the run entry with
 //     phase end, the reason in the
 //     format's terms and the IDs of the run's calls left without an
 //     output, an earlier run's call this run wrote a decision or a
@@ -921,8 +922,10 @@ const ForkBaseMember = "agentturn:fork_base"
 // has the cause it names; a recorder seeded from a path, by [Resume] or
 // [Recorder.Rebase], takes up the cause the path last named. A
 // response whose stream never named it, whose items then read as its
-// input, gets one too, with a reason of its own. It never contributes
-// an item, and Session.Verify never reads it.
+// input, gets one too, with a reason of its own. The failed response
+// written for one a process died recording has no hash and no such
+// entry: its error says why. The entry never contributes an item, and
+// Session.Verify never reads it.
 const UnhashedNS = "agentturn:unhashed"
 
 // Unhashed is the data of an [UnhashedNS] custom entry.
@@ -954,6 +957,10 @@ const unhashedReason = "the request's input differs from the input the recorded 
 // unnamedReason is the reason of an [Unhashed] for a response whose
 // stream never named it, so its items read as its input.
 const unnamedReason = "the response named no ID, so the items it produced read as its input"
+
+// cutResponseError is the error of the failed response entry written
+// for a response whose process stopped before recording it.
+const cutResponseError = "the process ended while the response was being recorded"
 
 // ResponseIDMember is the member of a custom entry, beside the item
 // that is its data, that marks an item of the agent's transcript the
@@ -2333,7 +2340,11 @@ func (r *Recorder) CompactOptions() []compact.Option {
 // it, since a recorder that is running one holds it. The recorder owns
 // that run now, and closes it before it returns, as the format has it:
 // a run end with reason error and a ref naming the cut, whose pending
-// list is the segment's. The inputs queued on the path and not yet
+// list is the segment's. A response whose items the run holds with no
+// response entry after them, the process having stopped between the
+// two, first gets the failed one a live failure leaves, with no request
+// hash; its items stay in the transcript and its calls pending. The
+// inputs queued on the path and not yet
 // appended are queued again after it, so the run end does not close
 // them; [Recorder.Requeue] hands them to the agent. Resume is for the
 // one process continuing the session: a second one writing it while the
@@ -3515,12 +3526,15 @@ func resume(ctx context.Context, s *agentsession.Session, store agentsession.Sto
 }
 
 // closeOpenRun ends the run open at the session's leaf, if there is
-// one, with reason and ref, as the writer that continues the path. The
-// end closes the queued entries of the inputs the run had not
-// appended; keepOwed writes them again after it, for a cut, whose
-// inputs were accepted and never answered, and not for a rewind or a
-// fork, which leaves them behind with the rest of the branch.
-func (w *writer) closeOpenRun(ctx context.Context, s *agentsession.Session, reason, ref string, keepOwed bool) error {
+// one, with reason and ref, as the writer that continues the path. cut
+// says the run's process stopped inside it, rather than that a rewind
+// or a fork left the run behind. A cut run whose last items no response
+// entry envelopes first gets the failed one [writer.runEnd] writes for
+// a call that fails while the process lives. The end closes the queued
+// entries of the inputs the run had not appended; a cut's were accepted
+// and never answered, so they are written again after it, and a
+// rewind's or a fork's are left behind with the rest of the branch.
+func (w *writer) closeOpenRun(ctx context.Context, s *agentsession.Session, reason, ref string, cut bool) error {
 	if s.Leaf() == "" {
 		return nil
 	}
@@ -3539,10 +3553,25 @@ func (w *writer) closeOpenRun(ctx context.Context, s *agentsession.Session, reas
 	if err != nil {
 		return fmt.Errorf("session: close run %s: %w", run.RunID(), err)
 	}
+	if cut {
+		if id := unrecordedResponse(s.Path(s.Leaf())); id != "" {
+			// What the request held is not known here, so the entry
+			// carries no hash; its error says why, so no [UnhashedNS]
+			// entry does.
+			entry := &agentsession.ResponseEntry{
+				ResponseID: id,
+				Status:     openresponses.ResponseStatusFailed,
+				Error:      errorPayload(errors.New(cutResponseError)),
+			}
+			if _, err := w.append(ctx, entry); err != nil {
+				return err
+			}
+		}
+	}
 	if _, err := w.append(ctx, end); err != nil {
 		return err
 	}
-	if !keepOwed {
+	if !cut {
 		return nil
 	}
 	for _, q := range owed {
@@ -3558,6 +3587,28 @@ func (w *writer) closeOpenRun(ctx context.Context, s *agentsession.Session, reas
 		}
 	}
 	return nil
+}
+
+// unrecordedResponse returns the ID of the response whose items end the
+// open run of path with no response entry after them, or "" for none.
+// The items of a response that never named itself cannot be told from
+// input, and a call that completed no item left nothing to find.
+func unrecordedResponse(path []agentsession.Entry) string {
+	for i := len(path) - 1; i >= 0; i-- {
+		switch e := path[i].(type) {
+		case *agentsession.ResponseEntry, *agentsession.RunEntry:
+			return ""
+		case *agentsession.ItemEntry:
+			if e.ResponseID != "" {
+				return e.ResponseID
+			}
+		case *agentsession.CustomEntry:
+			if _, id, ok := MarkedItem(e); ok && id != "" {
+				return id
+			}
+		}
+	}
+	return ""
 }
 
 // Rebase moves the session's leaf to entryID and reseeds the recorder
@@ -8570,8 +8621,8 @@ func (w *writer) response(ctx context.Context, e *agentturn.ResponseEnd) error {
 // the run was aborted mid-stream, is written first as a failed
 // response with the error, the request hash and the ID of the response
 // the stream had already named, so the record shows the call was made
-// and why it ended and the context algorithm strips the items it
-// produced rather than reading them as its input; the in-flight state is cleared
+// and why it ended, and the items it produced read as its output rather
+// than as its own request's input; the in-flight state is cleared
 // either way, so a writer reused for a later run cannot attribute its
 // first response to this call. A response an OutputGuard withheld a
 // message of has had its response_end, written incomplete. Then the
@@ -8644,9 +8695,10 @@ func (w *writer) holdNotes(ctx context.Context, notes []agentturn.Note) error {
 // endInFlight writes the response entry of the call in flight, if any,
 // which ended without its response, and clears the in-flight state.
 // The entry names the call by its request hash and the response ID the
-// stream named, written failed with cause, and the context algorithm
-// strips the items it produced. A response an OutputGuard withheld a
-// message of is not one of these: the loop raises its response_end.
+// stream named, written failed with cause. The items it produced are
+// left out of its own request context only: later requests hold them.
+// A response an OutputGuard withheld a message of is not one of these:
+// the loop raises its response_end.
 func (w *writer) endInFlight(ctx context.Context, cause error) error {
 	hash, inFlight, responseID, unhashed := w.pending, w.inFlight, w.inFlightID, w.unhashed
 	latency, attempts := w.latency(), w.attempts()
