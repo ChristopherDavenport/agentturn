@@ -2280,8 +2280,21 @@ else, as agentsession RFC 0001 has it: on resuming a session a crash
 cut off, with `error` and a `ref` naming the cut; on a rewind into the
 run, and on a fork whose base is inside it, with `interrupted` and a
 `ref` naming the rewind or the fork. The inputs the closed run owed are
-queued again after its end. The loop is not involved: a run it is
-running is never open to anyone else.
+queued again after its end. A run end closes a queued entry and the
+copy is written after it, so a recorder names the entries it is about to
+repeat on the end, `agentturn:owed`, and each copy names the one it
+repeats, `agentturn:requeues`; an input the agent declined or dropped is
+not named, except that a recorder closing a run a crash cut off names
+every input waiting, since the record does not say which were declined.
+An input the last run end on the path names, not in a fork's prefix,
+that nothing in the session copies or appends is still owed: a recorder
+that resumes the session writes its copy first. Inputs are matched by
+those entry IDs, never by their content. Both members are interim, until
+the format defines this. A crash between a response's items and its
+`response` entry is closed as a live failure of the call would have
+been: the failed `response` entry first, with no request hash, its error
+saying why. The loop is not involved: a run it is running is never open
+to anyone else.
 
 A **rewind** of a recorded agent moves the record's leaf to an entry
 and replaces the agent's transcript, pending calls, owed notes and
