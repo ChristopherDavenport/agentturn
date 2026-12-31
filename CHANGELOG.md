@@ -17,6 +17,10 @@ versions may break the API.
   model twice on the answer. A steer `Requeue` handed back is now the
   agent's whether or not it has reported it. v0.0.71 introduced this, when
   such an agent began to report queued input at once.
+- `Agent.Config` read the configuration without the lock `Agent.SetConfig`
+  writes it under, a data race when a host read it on one goroutine while
+  another changed it between runs. It is now safe to call from any
+  goroutine.
 
 ## v0.0.71 - 2026-12-31
 

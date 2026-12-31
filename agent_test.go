@@ -459,6 +459,28 @@ func TestAgentPromptReturnsRunEnd(t *testing.T) {
 	}
 }
 
+// A host reads the configuration on one goroutine, a served caller's run,
+// while another switches it between runs: -race fails an unguarded read.
+func TestConfigBesideSetConfig(t *testing.T) {
+	a := New(Config{Model: &echo.Adapter{}, ModelName: "one"})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			if err := a.SetConfig(Config{Model: &echo.Adapter{}, ModelName: "two"}); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	for range 100 {
+		if name := a.Config().ModelName; name != "one" && name != "two" {
+			t.Errorf("model = %q", name)
+		}
+	}
+	wg.Wait()
+}
+
 func TestAgentSetConfigAndSetTranscript(t *testing.T) {
 	a := New(Config{Model: &echo.Adapter{}, ModelName: "one"})
 	var models []string
