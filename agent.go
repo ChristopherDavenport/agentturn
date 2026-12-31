@@ -225,6 +225,9 @@ type Agent struct {
 	// no event is being delivered and otherwise the delivery under way
 	// as it lets the barrier go (reportQueued, #302).
 	queued []*Queued
+	// onReport holds, by item, what to call once that item's queued report
+	// has been taken ([Agent.whenReported]).
+	onReport map[openresponses.Item]func()
 	// queuedOutside counts the accepts among queued that came from
 	// outside the agent's subscribers, which a delivery under way keeps
 	// reporting as it lets the barrier go; a subscriber's own waits for
@@ -1637,6 +1640,7 @@ func (a *Agent) drainQueued(ctx context.Context) (first reportError) {
 		}
 		err := a.dispatch(ctx, report)
 		if err == nil {
+			a.reported(report.Item)
 			continue
 		}
 		a.mu.Lock()
@@ -1650,6 +1654,41 @@ func (a *Agent) drainQueued(ctx context.Context) (first reportError) {
 		}
 	}
 	return first
+}
+
+// recordsItems reports whether anything could put an item on a record: a
+// subscriber, or the host's RedeliverLate. With neither, nothing is to be
+// waited for.
+func (a *Agent) recordsItems() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.subs) > 0 || a.cfg.RedeliverLate != nil
+}
+
+// whenReported has fn called, once, when the queued report of item has
+// reached every subscriber and none failed: a recorder among them has the
+// item from then on. fn is never called for an item dropped first, one whose
+// report a subscriber failed, or one that no run or pending call comes to
+// report. Call it before queueing item.
+func (a *Agent) whenReported(item openresponses.Item, fn func()) {
+	base, _, _ := marks(item)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.onReport == nil {
+		a.onReport = map[openresponses.Item]func(){}
+	}
+	a.onReport[base] = fn
+}
+
+// reported calls what waits on the queued report of item.
+func (a *Agent) reported(item openresponses.Item) {
+	a.mu.Lock()
+	fn := a.onReport[item]
+	delete(a.onReport, item)
+	a.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // reportQueued reports the items accepted since the last event, when
@@ -2534,6 +2573,7 @@ func (a *Agent) DropQueued(ctx context.Context) (openresponses.Items, error) {
 	for i, e := range q {
 		items[i] = e.item
 		gone[e.report] = e.outside
+		delete(a.onReport, e.report.Item)
 		if e.drop != nil {
 			e.drop.dropped = true
 		}

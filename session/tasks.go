@@ -40,7 +40,9 @@ type OpenTask struct {
 // [agenttool.BackgroundKindTask] naming its call in call_id; an ended
 // one of the same call on the path closes it, whatever its task ID, and
 // one of the same call and task ID anywhere in the session, on any
-// branch, closes it too. The calls are the path's alone; work started on
+// branch, closes it too, as does the task's late output held anywhere in
+// the session, whose ended record [Resume] writes. The calls are the
+// path's alone; work started on
 // a branch the person left is [OpenOffPath]'s. opts are the [ReadOption] values the
 // session's other readers take, so a host passes [Recorder.ReadOptions]
 // to each alike, and none of them changes what it reads.
@@ -56,6 +58,9 @@ func OpenTasks(s *agentsession.Session, opts ...ReadOption) ([]OpenTask, error) 
 	if len(open) == 0 {
 		return nil, nil
 	}
+	// So does its late output: the process stopped before the ended record
+	// that follows it, and [Resume] writes that.
+	held := lateHeld(s)
 	// An ended record anywhere in the session closes the task it names,
 	// on whatever branch it was written: a task is the session's, and
 	// one that ended is not resumed, nor ended again as lost.
@@ -71,7 +76,7 @@ func OpenTasks(s *agentsession.Session, opts ...ReadOption) ([]OpenTask, error) 
 			continue
 		}
 		b := latest(path, id)
-		if ended[[2]string{id, b.ID}] {
+		if _, have := held[taskKey{id, b.ID}]; have || ended[[2]string{id, b.ID}] {
 			continue
 		}
 		out = append(out, OpenTask{CallID: id, Started: b})
@@ -105,7 +110,8 @@ func callNames(entries []agentsession.Entry) map[string]string {
 // list it, since a task is resumed with its call, which only the path
 // answers; a host's resume sweep ends it as lost instead, writing the
 // ended record beside its call. Each is listed once, by call, kind and
-// ID, in the order of its first started record, with its latest started
+// ID, in the order of its first started record, a task whose late output
+// the session holds not among them, with its latest started
 // record and its call's tool name, as the session's function_call item
 // names it. A call is on the path when its items, or a record other
 // than an ended Background one, on the path name it: the sweep's ended
@@ -172,9 +178,11 @@ func OpenOffPath(s *agentsession.Session, opts ...ReadOption) ([]OpenTask, error
 		}
 	}
 	names := callNames(entries)
+	held := lateHeld(s)
 	var out []OpenTask
 	for _, k := range order {
-		if b := last[k]; b.Phase == agenttool.BackgroundStarted {
+		_, have := held[taskKey{k.call, k.id}]
+		if b := last[k]; b.Phase == agenttool.BackgroundStarted && (k.kind != agenttool.BackgroundKindTask || !have) {
 			out = append(out, OpenTask{CallID: k.call, Tool: names[k.call], Started: b})
 		}
 	}

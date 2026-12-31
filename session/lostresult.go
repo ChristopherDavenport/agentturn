@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ChristopherDavenport/agentsession"
 	"github.com/ChristopherDavenport/agenttool"
@@ -13,10 +14,16 @@ import (
 	"github.com/ChristopherDavenport/openresponses"
 )
 
-// A task's end is two writes, its ended record and its late output, and the
-// second may never be made: the process dies between them, or while the
-// output waits in the agent's memory, written nowhere. No resume looks for a task
-// the record ends, so [Resume] tells the model instead.
+// A task's end is two writes, its late output and its ended record. For a
+// task another owner runs, one a resume can ask after, agentturn writes the
+// ended record second: a process that dies between them leaves the output held
+// and the task open, and [Resume] writes the ended record.
+//
+// For the agent's own tasks, those of a tool that does not resume them, and
+// records written before that order, the ended record comes first, and the
+// output may never be written: the process dies between them, or while the
+// output waits in the agent's memory, written nowhere. No resume looks for a
+// task the record ends, so [Resume] tells the model instead.
 
 // taskKey names one task of one call.
 type taskKey struct{ call, task string }
@@ -41,9 +48,11 @@ func taskEnds(s *agentsession.Session) map[taskKey]taskEnd {
 }
 
 // lateHeld returns the tasks whose late output s holds, on any branch:
-// appended, queued, or kept from the model as a custom entry.
-func lateHeld(s *agentsession.Session) map[taskKey]bool {
-	held := map[taskKey]bool{}
+// appended, queued, or kept from the model as a custom entry. The value is
+// the output's late status, so ask with the two-value form whether one is
+// held.
+func lateHeld(s *agentsession.Session) map[taskKey]string {
+	held := map[taskKey]string{}
 	for _, e := range s.Entries() {
 		var item openresponses.Item
 		switch e := e.(type) {
@@ -59,7 +68,7 @@ func lateHeld(s *agentsession.Session) map[taskKey]bool {
 			item = &out
 		}
 		if l, ok := agentsession.LateOf(item); ok {
-			held[taskKey{item.(*openresponses.FunctionCallOutput).CallID, l.Task}] = true
+			held[taskKey{item.(*openresponses.FunctionCallOutput).CallID, l.Task}] = l.Status
 		}
 	}
 	return held
@@ -109,7 +118,7 @@ func lostResults(s *agentsession.Session) ([]openresponses.Item, error) {
 		k := taskKey{c.ID(), task}
 		end, ended := ends[k]
 		// An end in a fork's prefix is the origin's, which delivers it.
-		if task == "" || !ended || held[k] || c.Copied() || s.Prefix(end.entry) || endedByClose(end.reason) {
+		if _, have := held[k]; task == "" || !ended || have || c.Copied() || s.Prefix(end.entry) || endedByClose(end.reason) {
 			continue
 		}
 		item, err := lostResult(c.ID(), c.Call.Name, task, end.reason, trust)
@@ -153,6 +162,38 @@ func lostResult(callID, tool, task, reason string, call *agentsession.Trust) (op
 		}
 	}
 	return agentturn.WithProvenance(out, agentturn.Provenance{Source: trigger, Trust: &agentturn.Trust{Reads: reads}})
+}
+
+// endDelivered writes the ended record of each task that s holds the late
+// output of and no record ends: the process stopped between the two. The
+// record's reason is the output's late status.
+func (w *writer) endDelivered(ctx context.Context, s *agentsession.Session) error {
+	held := lateHeld(s)
+	if len(held) == 0 {
+		return nil
+	}
+	ends := taskEnds(s)
+	for _, e := range s.Entries() {
+		c, b, ok := taskRecord(e)
+		if !ok || b.Phase != agenttool.BackgroundStarted {
+			continue
+		}
+		k := taskKey{c.CallID, b.ID}
+		status, have := held[k]
+		if _, ended := ends[k]; ended || !have {
+			continue
+		}
+		raw, err := json.Marshal(agenttool.Background{Phase: agenttool.BackgroundEnded, Kind: b.Kind, ID: b.ID, At: time.Now().UTC(), Reason: status})
+		if err != nil {
+			return err
+		}
+		if _, err := w.append(ctx, &agentsession.CustomEntry{NS: agenttool.BackgroundNS, Data: raw, CallID: k.call}); err != nil {
+			return err
+		}
+		// Once for a task that wrote its started record more than once.
+		ends[k] = taskEnd{}
+	}
+	return nil
 }
 
 // queueLostResults writes each of [lostResults] as a queued delivery, as a

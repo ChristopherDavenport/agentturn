@@ -2496,9 +2496,17 @@ func (r *Recorder) CompactOptions() []compact.Option {
 // one process continuing the session: a second one writing it while the
 // first still runs would close a run that is not cut off.
 //
-// A task's ended record is written before its result, which a process that
-// dies between the two never writes, nor one that dies while the result
-// waits in memory, as it does after a terminating result. For each such task of a call on the path, Resume queues, once, a
+// Of a task whose tool resumes tasks, the agent writes the ended record
+// once the late output is on the record. Where the session holds the
+// output and no record ends the task, the process having stopped between
+// the two, Resume writes the ended record, with the output's late status
+// as its reason; the output is not delivered again, and [OpenTasks] does
+// not list the task.
+//
+// Of any other task, the agent's own among them, the ended record comes
+// before the result, which a process that dies between the two never
+// writes, nor one that dies while the result waits in memory, as it does
+// after a terminating result. For each such task of a call on the path, Resume queues, once, a
 // late output saying that the task ended, with the record's reason, and
 // that its result did not reach the conversation; its late status is the
 // one the reason names. It is queued as a delivery that starts no run.
@@ -3688,6 +3696,12 @@ func resume(ctx context.Context, s *agentsession.Session, store agentsession.Sto
 		return nil, nil, err
 	}
 	if err := r.root.seed(ctx, s, true); err != nil {
+		return nil, nil, err
+	}
+	if err := r.root.endDelivered(context.WithoutCancel(ctx), s); err != nil {
+		return nil, nil, fmt.Errorf("session: end delivered tasks: %w", err)
+	}
+	if s, err = r.held(ctx, s); err != nil {
 		return nil, nil, err
 	}
 	if err := r.root.queueLostResults(ctx, s); err != nil {

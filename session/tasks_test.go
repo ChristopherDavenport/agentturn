@@ -178,6 +178,17 @@ func t1Record(phase, ref string) agenttool.Background {
 // fork entry, onPath on another, and leaves the leaf on the second.
 func branchedRecords(t *testing.T, onFork, onPath []agentsession.Entry) *agentsession.Session {
 	t.Helper()
+	store, id := branchedStore(t, onFork, onPath)
+	_, s, err := Resume(context.Background(), store, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// branchedStore is [branchedRecords] before anything resumes the session.
+func branchedStore(t *testing.T, onFork, onPath []agentsession.Entry) (*agentsession.MemoryStore, string) {
+	t.Helper()
 	ctx := context.Background()
 	store := agentsession.NewMemoryStore()
 	_, s, err := Start(ctx, store, agentsession.Header{})
@@ -208,11 +219,7 @@ func branchedRecords(t *testing.T, onFork, onPath []agentsession.Entry) *agentse
 	if err := store.SetHead(ctx, s.ID(), head, last); err != nil {
 		t.Fatal(err)
 	}
-	_, s, err = Resume(ctx, store, s.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
+	return store, s.ID()
 }
 
 func setParent(e agentsession.Entry, parent string) {
@@ -294,6 +301,66 @@ func TestOpenOffPath(t *testing.T) {
 	}
 	if len(onPath) != 1 || onPath[0].CallID != "c3" {
 		t.Errorf("OpenTasks = %+v, want c3's alone", onPath)
+	}
+}
+
+// TestATaskWhoseLateOutputIsHeldIsNotOpen: its ended record was never
+// written, the process stopping first, and the result has arrived all the
+// same, on the path or off it. A process of the call's is still listed.
+func TestATaskWhoseLateOutputIsHeldIsNotOpen(t *testing.T) {
+	started := func(kind, id string) agenttool.Background {
+		return agenttool.Background{Phase: agenttool.BackgroundStarted, Kind: kind, ID: id}
+	}
+	work := func(callID, task string) []agentsession.Entry {
+		return []agentsession.Entry{
+			&agentsession.ItemEntry{Item: &openresponses.FunctionCall{CallID: callID, Name: "slow", Arguments: "{}"}},
+			bgEntry(t, callID, started(agenttool.BackgroundKindTask, task)),
+			&agentsession.ItemEntry{Item: agentturn.LateOutput(agentturn.LateResult{CallID: callID, State: agenttool.TaskState{ID: task,
+				Status: agenttool.TaskCompleted, Result: &agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "done"}}}})},
+		}
+	}
+	// Read as it is: a resume would write the ended records.
+	store, id := branchedStore(t, append(work("c1", "t1"), bgEntry(t, "c1", started("process", "p1"))), work("c2", "t2"))
+	s, err := store.Read(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	onPath, err := OpenTasks(s)
+	if err != nil || len(onPath) != 0 {
+		t.Errorf("OpenTasks = %+v, %v; want none", onPath, err)
+	}
+	off, err := OpenOffPath(s)
+	if err != nil || len(off) != 1 || off[0].Started.ID != "p1" {
+		t.Errorf("OpenOffPath = %+v, %v; want the process alone", off, err)
+	}
+}
+
+// TestResumeEndsADeliveredTaskOnce: a task that wrote its started record more
+// than once, as one does that learns its Ref late, and whose late output is
+// held with no ended record, gets one.
+func TestResumeEndsADeliveredTaskOnce(t *testing.T) {
+	started := agenttool.Background{Phase: agenttool.BackgroundStarted, Kind: agenttool.BackgroundKindTask, ID: "t1"}
+	store, id := branchedStore(t, []agentsession.Entry{&agentsession.CustomEntry{NS: "test", Data: json.RawMessage(`{}`)}}, []agentsession.Entry{
+		&agentsession.ItemEntry{Item: &openresponses.FunctionCall{CallID: "c1", Name: "slow", Arguments: "{}"}},
+		bgEntry(t, "c1", started),
+		bgEntry(t, "c1", started),
+		&agentsession.ItemEntry{Item: agentturn.LateOutput(agentturn.LateResult{CallID: "c1", State: agenttool.TaskState{ID: "t1",
+			Status: agenttool.TaskCompleted, Result: &agenttool.Result{Output: openresponses.FunctionCallOutputData{Text: "done"}}}})},
+	})
+	for range 2 {
+		_, s, err := Resume(context.Background(), store, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ended := 0
+		for _, e := range s.Entries() {
+			if _, b, ok := taskRecord(e); ok && b.Phase == agenttool.BackgroundEnded {
+				ended++
+			}
+		}
+		if ended != 1 {
+			t.Errorf("%d ended records, want 1", ended)
+		}
 	}
 }
 
