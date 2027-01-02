@@ -5,6 +5,27 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+### Fixed
+
+- A response cut off part way, by a stream that failed, by the provider
+  ending it as failed, or by a process that died while it was being
+  written, was taken for the whole of it: the calls it had completed could
+  be run, and the model heard nothing of any it had not got to. The model
+  is now told once, after the outputs of those calls, that it may have
+  asked for more and to call again what is still needed.
+  `session.Resume` and `a2arecord.Recover` say it for a process that
+  died. An aborted response gets none. Neither does one cut after a
+  message and before its first call, nor, after a death, one whose stream
+  never named it: these are not covered. A session an earlier release
+  already resumed gets none.
+- What a record and a transcript hold changes with it: the note is a
+  developer message, held as any note is (`PendingCall.Notes`, a
+  `notes_held` event before the response's end), so a session has an
+  `agentturn:held_notes` custom entry before the failed `response` entry
+  and, once the calls have outputs, the message as an item.
+
 ## v0.0.72 - 2026-12-31
 
 ### Fixed

@@ -35,6 +35,9 @@ type model struct {
 	args  string
 	read  chan []string
 	let   chan struct{}
+	// hang, when set, is closed once the calls are streamed, and the
+	// response goes on until its request is given up.
+	hang chan struct{}
 }
 
 func newModel(calls ...string) model {
@@ -47,7 +50,7 @@ func (m model) CreateStream(ctx context.Context, req openresponses.Request, sink
 	for _, it := range req.Input {
 		switch it := it.(type) {
 		case *openresponses.Message:
-			if it.Role == openresponses.RoleUser {
+			if it.Role == openresponses.RoleUser || it.Role == openresponses.RoleDeveloper {
 				said = append(said, it.Text())
 			}
 		case *openresponses.FunctionCallOutput:
@@ -73,6 +76,16 @@ func (m model) CreateStream(ctx context.Context, req openresponses.Request, sink
 			if err := errors.Join(w.Arguments(m.args), w.Close()); err != nil {
 				return err
 			}
+		}
+		if m.hang != nil {
+			// Opening one more item returns once the calls before it
+			// have been taken: events are delivered one at a time.
+			if _, err := e.FunctionCall("call-late", "late"); err != nil {
+				return err
+			}
+			close(m.hang)
+			<-ctx.Done()
+			return ctx.Err()
 		}
 		return e.Complete()
 	}
@@ -250,6 +263,25 @@ func TestRecoverGoesOnFromATurnThatWasCut(t *testing.T) {
 		if got, err := next(t, p); err != nil || !slices.Equal(got, want) {
 			t.Errorf("the model reads %q, %v; want %q", got, err, want)
 		}
+	}
+}
+
+// A turn a kill cut while its response was being streamed: the model reads, after
+// the calls' outputs, that it may have asked for more.
+func TestRecoverSaysAResponseWasCutOff(t *testing.T) {
+	t.Parallel()
+	p := newPlace(t)
+	m := newModel("work", "more")
+	m.hang = make(chan struct{})
+	s := start(t, p, m)
+	s.send(say("c", "start"), false)
+	<-m.hang
+	left := p.asKilled(t)
+	s.stop()
+	const note = "The response that made these calls was cut off as it was being written. It may have asked for more calls than these; no such further call ran. Call again what is still needed."
+	want := []string{"start", a2arecord.CutText, a2arecord.CutText, note, "and now"}
+	if got, err := next(t, left); err != nil || !slices.Equal(got, want) {
+		t.Errorf("the model reads %q, %v; want %q", got, err, want)
 	}
 }
 
