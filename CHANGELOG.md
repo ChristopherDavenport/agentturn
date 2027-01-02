@@ -16,6 +16,11 @@ versions may break the API.
   asked. A run in progress is not ended for it: the agent's own fails at its
   next event and the next `Resume` closes it as cut, and a child's is not
   failed, so its tools can still run with nothing on the record.
+- `session`: `ReadLeft` gives what a record leaves to do at its leaf, for a
+  host that reads a session without resuming it: the last run and whether it
+  is open, was cut or had said all it had to, the pending calls, the inputs
+  owed and the tasks not over. A record with a run open reads as it will once
+  `Resume` has closed it.
 
 ### Fixed
 

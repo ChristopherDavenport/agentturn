@@ -429,7 +429,7 @@ func TestARewindsOwedInputs(t *testing.T) {
 // runs the call again writes it and hands the input to the child.
 func TestAChildsInputOwedAtAClosedRunIsHandedBack(t *testing.T) {
 	ctx := context.Background()
-	store := &deadStore{Store: agentsession.NewMemoryStore()}
+	store := &deadStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)

@@ -65,18 +65,24 @@ func owedCutNote(s *agentsession.Session) (agentturn.Note, bool) {
 	return agentturn.Note{}, false
 }
 
+// unheldCutNote is the note for the cut response id of path, and false when
+// it is owed none or the held notes have it already.
+func unheldCutNote(path []agentsession.Entry, id string) (agentturn.Note, bool) {
+	note, ok := cutNoteFor(path, id)
+	if !ok || slices.ContainsFunc(lastHeldNotes(path), func(n agentturn.Note) bool { return isCutNote(n) && n.CallID == note.CallID }) {
+		return agentturn.Note{}, false
+	}
+	return note, true
+}
+
 // holdCutNote writes the note for the cut response id of path beside the
 // notes already held, unless they hold it.
 func (w *writer) holdCutNote(ctx context.Context, path []agentsession.Entry, id string) error {
-	note, ok := cutNoteFor(path, id)
+	note, ok := unheldCutNote(path, id)
 	if !ok {
 		return nil
 	}
-	notes := lastHeldNotes(path)
-	if slices.ContainsFunc(notes, func(n agentturn.Note) bool { return isCutNote(n) && n.CallID == note.CallID }) {
-		return nil
-	}
-	data, err := heldNotesData(append(notes, note))
+	data, err := heldNotesData(append(lastHeldNotes(path), note))
 	if err != nil {
 		return err
 	}

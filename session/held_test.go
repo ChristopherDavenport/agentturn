@@ -22,7 +22,7 @@ import (
 // and the agent they seed.
 func TestAHeldCallIsMarkedAndReadBack(t *testing.T) {
 	ctx := context.Background()
-	store := agentsession.NewMemoryStore()
+	store := readStore(t)
 	rec, s, err := Start(ctx, store, agentsession.Header{Media: agentsession.MediaSidecar, Records: agentsession.AllRecords})
 	if err != nil {
 		t.Fatal(err)
