@@ -1137,6 +1137,41 @@ type Recorder struct {
 	// learned it: from a reopen, or from the Open a rebase checks its
 	// session against. nil until either.
 	current *agentsession.Session
+	// closed is set by [Recorder.Close], after which nothing is written.
+	closed bool
+}
+
+// ErrRecorderClosed is what every write through a recorder fails with once
+// [Recorder.Close] has been called.
+var ErrRecorderClosed = errors.New("session: the recorder is closed")
+
+// Close ends the recorder's writing, for a host that opens a recorder for a
+// turn and lets the session go after it: what kept the turn's context, a
+// task still at work among it, then writes no more into a session the host
+// no longer holds. After Close every write through the recorder, of its
+// session or a child's, fails with [ErrRecorderClosed] and nothing reaches
+// the store: an entry, a blob, a child session. A question put to its
+// [Recorder.Elicitor] is then not asked, since it cannot be recorded.
+//
+// A write under way finishes first, and Close waits for it: it takes no
+// context and gives up at no time, so a store that hangs on a write holds
+// Close for as long. Close writes nothing and does not release the store,
+// which is the host's to do after it; reading stays allowed. It is safe to
+// call again. It must not be called from a function the recorder calls while
+// it writes, which would wait on itself: [WithEnv]'s, [WithReopened]'s,
+// [agentturn.Config]'s Filter and the blob writer [WithMedia] gives among
+// them.
+//
+// A run in progress is not ended for it. The agent's own fails at its next
+// event, a tool not yet handed its call is not run, and the run's end is not
+// written, so the next [Resume] closes it as cut. A child's run is not
+// failed, since nothing observing a child can fail it: its tools can still
+// run with nothing on the record, as with a store that fails, so a host ends
+// its children before it closes.
+func (r *Recorder) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
 }
 
 // writer is the state of one session being written.
@@ -5499,10 +5534,12 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 		return nil, nil
 	}
 	// The recorder's lock is held only to read and write its own
-	// state: the store's reads and writes and the host's code, the
-	// child's ToolProvider and its tools' Replay, run without it, so
-	// neither stalls the recording of every other event nor deadlocks
-	// on a host that asks the recorder something.
+	// state, and around what closes a cut run or writes its owed
+	// inputs, so [Recorder.Close] waits for those writes or refuses
+	// them: the opening and reading of the child and the host's code,
+	// the child's ToolProvider and its tools' Replay, run without it,
+	// so neither stalls the recording of every other event nor
+	// deadlocks on a host that asks the recorder something.
 	r.mu.Lock()
 	parent := r.root
 	if p, ok := r.runs[agentturn.RunIDFromContext(ctx)]; ok {
@@ -5566,8 +5603,9 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 		if cs, err = r.store.Open(bg, childID); err != nil {
 			return nil, fmt.Errorf("session: open the child session %s: %w", childID, err)
 		}
-		w := newWriter(r, childID)
-		if err := w.closeOpenRun(bg, cs, agentsession.ReasonError, cutOffRef, true); err != nil {
+		if err := r.writeLocked(childID, func(w *writer) error {
+			return w.closeOpenRun(bg, cs, agentsession.ReasonError, cutOffRef, true)
+		}); err != nil {
 			return nil, err
 		}
 		if cs, err = r.store.Open(bg, childID); err != nil {
@@ -5579,7 +5617,7 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 		if cs, err = r.store.Open(bg, childID); err != nil {
 			return nil, fmt.Errorf("session: open the child session %s: %w", childID, err)
 		}
-		if err := newWriter(r, childID).repeatOwed(bg, cs); err != nil {
+		if err := r.writeLocked(childID, func(w *writer) error { return w.repeatOwed(bg, cs) }); err != nil {
 			return nil, err
 		}
 		if cs, err = r.store.Open(bg, childID); err != nil {
@@ -5624,6 +5662,14 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 		return nil, err
 	}
 	return out, nil
+}
+
+// writeLocked runs write with a new writer of the session id, under the
+// recorder's lock, as every write of the recorder is made.
+func (r *Recorder) writeLocked(id string, write func(*writer) error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return write(newWriter(r, id))
 }
 
 // handBack returns the inputs the child session cs owes at its leaf,
@@ -6111,6 +6157,9 @@ func (r *Recorder) forkHeader(w *writer, id, spawnID, at string) agentsession.He
 // at and closes the run the base left open on it, or opens the one a
 // stop left already made. The caller holds r.mu.
 func (r *Recorder) forkChild(ctx context.Context, w *writer, id, spawnID, at string) (*agentsession.Session, error) {
+	if r.closed {
+		return nil, fmt.Errorf("session: create forked child session: %w", ErrRecorderClosed)
+	}
 	cs, err := r.store.Create(ctx, r.forkHeader(w, id, spawnID, at))
 	if errors.Is(err, agentsession.ErrSessionExists) {
 		if cs, err = r.store.Open(ctx, id); err != nil {
@@ -6845,6 +6894,9 @@ func (r *Recorder) newChild(ctx context.Context, parent *writer, by childKey, li
 		if h.ID == "" {
 			h.ID = agentsession.SubsessionID(parent.id, by.call)
 		}
+	}
+	if r.closed {
+		return nil, fmt.Errorf("session: create child session: %w", ErrRecorderClosed)
 	}
 	s, err := r.store.Create(ctx, h)
 	if errors.Is(err, agentsession.ErrSessionExists) {
@@ -9567,6 +9619,9 @@ func isModelOutput(item openresponses.Item) bool {
 // sidecar media reference, and is the host's to supply; the append
 // stands.
 func (w *writer) append(ctx context.Context, e agentsession.Entry) (string, error) {
+	if w.rec.closed {
+		return "", fmt.Errorf("session: append %s: %w", e.EntryType(), ErrRecorderClosed)
+	}
 	if err := w.reopen(ctx); err != nil {
 		return "", fmt.Errorf("session: append %s: %w", e.EntryType(), err)
 	}
