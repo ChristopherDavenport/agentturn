@@ -53,7 +53,7 @@ func (s *gateStore) Append(ctx context.Context, id string, e agentsession.Entry)
 func cutFor(t *testing.T, owed bool) (store *gateStore, childCfg agentturn.Config, call agenttool.Call) {
 	t.Helper()
 	ctx := context.Background()
-	store = &gateStore{deadStore: &deadStore{Store: agentsession.NewMemoryStore()}}
+	store = &gateStore{deadStore: &deadStore{Store: readStore(t)}}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)

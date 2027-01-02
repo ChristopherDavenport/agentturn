@@ -27,7 +27,7 @@ func TestRefusedCallIsNotDispatched(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			store := &deadStore{Store: agentsession.NewMemoryStore(), die: func(_ string, e agentsession.Entry) bool {
+			store := &deadStore{Store: readStore(t), die: func(_ string, e agentsession.Entry) bool {
 				it, ok := e.(*agentsession.ItemEntry)
 				return ok && it.Item.ItemType() == "function_call_output"
 			}}

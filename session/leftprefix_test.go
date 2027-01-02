@@ -5,6 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -13,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/ChristopherDavenport/agentsession"
+	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/openresponses"
 )
 
@@ -55,6 +61,83 @@ func readStore(t *testing.T) *agentsession.MemoryStore {
 	return store
 }
 
+// killStores are the stores a test dies in, and whether each is built
+// around a memory store of its own, which its literal then takes from one
+// whose records are read.
+var killStores = map[string]bool{
+	"deadStore": true, "cutStore": true, "linkCutStore": true, "openCounter": true,
+	"endStore": true, "dyingStore": true, "gateStore": true,
+}
+
+// otherStores are the test stores with an Append of their own that no test
+// dies in: they fail one write, or hold it, and go on.
+var otherStores = map[string]bool{
+	"failingCustomStore": true, "failingStore": true, "queueFails": true,
+	"slowStore": true, "reopenStore": true, "moveStore": true,
+	"failingNotice": true, "ctxStore": true,
+}
+
+// Every kill test is held to the comparison without asking for it: the
+// records of each store a test dies in are [ReadsAsResumed]'s. A new store
+// with an Append of its own is named above, and a new kill store takes
+// readStore's memory.
+func TestEveryKillStoreIsReadAsResumed(t *testing.T) {
+	files, err := filepath.Glob("*_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := token.NewFileSet()
+	for _, name := range files {
+		file, err := parser.ParseFile(set, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			fn, isFunc := decl.(*ast.FuncDecl)
+			if isFunc && fn.Recv != nil && fn.Name.Name == "Append" {
+				store := strings.TrimPrefix(types.ExprString(fn.Recv.List[0].Type), "*")
+				if !killStores[store] && !otherStores[store] {
+					t.Errorf("%s: %s has an Append and is in neither killStores nor otherStores", set.Position(fn.Pos()), store)
+				}
+			}
+			// The memory stores this declaration has read.
+			read := map[string]bool{"readStore(t)": true, "r.next()": true}
+			ast.Inspect(decl, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok && len(call.Args) == 2 && strings.HasSuffix(types.ExprString(call.Fun), "ReadsAsResumed") {
+					read[types.ExprString(call.Args[1])] = true
+				}
+				return true
+			})
+			ast.Inspect(decl, func(n ast.Node) bool {
+				lit, ok := n.(*ast.CompositeLit)
+				if !ok || lit.Type == nil || !killStores[types.ExprString(lit.Type)] {
+					return true
+				}
+				for _, elt := range lit.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					key := types.ExprString(kv.Key)
+					if killStores[key] {
+						// Its store is the one it embeds, checked there.
+						return true
+					}
+					if key != "Store" && key != "MemoryStore" {
+						continue
+					}
+					if value := types.ExprString(kv.Value); !read[value] {
+						t.Errorf("%s: a %s over %s, whose records are not read: take readStore(t)", set.Position(lit.Pos()), types.ExprString(lit.Type), value)
+					}
+					return true
+				}
+				t.Errorf("%s: a %s with no store named", set.Position(lit.Pos()), types.ExprString(lit.Type))
+				return true
+			})
+		}
+	}
+}
+
 // ids are what differs between two records of the same shape.
 var ids = regexp.MustCompile(`\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)|[0-9a-fA-F]{8}[0-9a-fA-F-]*`)
 
@@ -93,32 +176,55 @@ func checkPrefixes(t *testing.T, s *agentsession.Session) {
 			t.Errorf("import the first %d entries: %v", n-1, err)
 			return
 		}
-		before, err := ReadLeft(cut)
-		if err != nil {
-			t.Errorf("read the first %d entries: %v\n%s", n-1, err, prefix)
-			return
-		}
-		_, resumed, err := Resume(ctx, store, cut.ID())
-		if err != nil {
-			t.Errorf("resume the first %d entries: %v\n%s", n-1, err, prefix)
-			return
-		}
-		after, err := ReadLeft(resumed)
-		if err != nil {
-			t.Errorf("read the first %d entries resumed: %v\n%s", n-1, err, prefix)
-			return
-		}
-		if why := disagree(before, after); why != "" {
+		if why := asResumed(ctx, store, cut); why != "" {
 			t.Errorf("the first %d entries: %s\n%s", n-1, why, prefix)
+			return
+		}
+		// A fork whose prefix is these entries and ends inside a run is
+		// the fork's to close.
+		if open, err := cut.OpenRun(cut.Leaf()); err != nil || open == nil {
+			continue
+		}
+		store = agentsession.NewMemoryStore()
+		if cut, err = store.Import(ctx, strings.NewReader(prefix), true); err != nil {
+			t.Errorf("import the first %d entries: %v", n-1, err)
+			return
+		}
+		fork, err := store.Create(ctx, agentsession.Header{Base: cut.Leaf(), ParentSession: cut.ID()})
+		if err != nil {
+			t.Errorf("fork after the first %d entries: %v\n%s", n-1, err, prefix)
+			return
+		}
+		if why := asResumed(ctx, store, fork); why != "" {
+			t.Errorf("a fork after the first %d entries: %s\n%s", n-1, why, prefix)
 			return
 		}
 	}
 }
 
+// asResumed says how s reads otherwise once [Resume] has resumed it from
+// store than it did before; "" when it reads as it said it would.
+func asResumed(ctx context.Context, store *agentsession.MemoryStore, s *agentsession.Session) string {
+	before, err := ReadLeft(s)
+	if err != nil {
+		return "read: " + err.Error()
+	}
+	_, resumed, err := Resume(ctx, store, s.ID())
+	if err != nil {
+		return "resume: " + err.Error()
+	}
+	after, err := ReadLeft(resumed)
+	if err != nil {
+		return "read resumed: " + err.Error()
+	}
+	return disagree(before, after, startedTasks(resumed.Path(resumed.Leaf())))
+}
+
 // disagree says how after, what a resumed record reads as, is not what
 // before, the record read before the resume, said it would be; "" when it
-// is.
-func disagree(before, after Left) string {
+// is. started are the tasks the resumed record's path says were started, by
+// call.
+func disagree(before, after Left, started map[string]agenttool.Background) string {
 	switch {
 	case (before.Run == nil) != (after.Run == nil):
 		return fmt.Sprintf("run %v, resumed %v", before.Run, after.Run)
@@ -136,10 +242,25 @@ func disagree(before, after Left) string {
 	var open []LeftTask
 	var ended []string
 	for _, task := range before.Tasks {
-		if task.Ended {
-			ended = append(ended, task.CallID)
-		} else {
+		if !task.Ended {
 			open = append(open, task)
+			continue
+		}
+		ended = append(ended, task.CallID)
+		// The late output queued in its place is the task's: the call's,
+		// the task's ID, its tool.
+		want := lateOf{task.CallID, task.Started.ID, task.Tool}
+		if !slices.ContainsFunc(after.Queued, func(q *agentsession.QueuedEntry) bool { return queuedLate(q) == want }) {
+			return fmt.Sprintf("ended task %s\nresumed %s", asJSON(task), asJSON(after.Queued))
+		}
+		// And Started is the record that started it, or one naming its ID
+		// alone where the path holds none.
+		record, ok := started[task.CallID]
+		if !ok || record.ID != task.Started.ID {
+			record = agenttool.Background{Kind: agenttool.BackgroundKindTask, ID: task.Started.ID}
+		}
+		if !reflect.DeepEqual(task.Started, record) {
+			return fmt.Sprintf("ended task %s: started %s, the path's %s", task.CallID, asJSON(task.Started), asJSON(record))
 		}
 	}
 	if !reflect.DeepEqual(open, after.Tasks) {
@@ -169,6 +290,19 @@ func disagree(before, after Left) string {
 		return fmt.Sprintf("queued %v, resumed %v", want, got)
 	}
 	return ""
+}
+
+// lateOf is what a queued late output says of the task it ends.
+type lateOf struct{ call, task, tool string }
+
+func queuedLate(q *agentsession.QueuedEntry) lateOf {
+	out, ok := q.Item.(*openresponses.FunctionCallOutput)
+	if !ok || q.Trigger == nil {
+		return lateOf{}
+	}
+	var task string
+	_ = json.Unmarshal(q.Trigger.Unknown["task"], &task)
+	return lateOf{out.CallID, task, q.Trigger.Source}
 }
 
 func asJSON(v any) string {

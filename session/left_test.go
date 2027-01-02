@@ -3,10 +3,12 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/ChristopherDavenport/agentsession"
+	"github.com/ChristopherDavenport/agenttool"
 	"github.com/ChristopherDavenport/openresponses"
 )
 
@@ -220,5 +222,49 @@ func TestReadLeftOfNothingAndOfAFork(t *testing.T) {
 				t.Fatalf("run = %+v, want an open one: %t", got.Run, tc.run)
 			}
 		})
+	}
+}
+
+// A task that ended with its result nowhere, and that no record on the path
+// started, as the call's interim output alone names it: Started names its ID.
+// Resume queues the late output for it.
+func TestReadLeftOfAnEndedTaskThePathDoesNotStart(t *testing.T) {
+	ctx := context.Background()
+	store := readStore(t)
+	s, err := store.Create(ctx, agentsession.Header{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended, err := json.Marshal(agenttool.Background{Kind: agenttool.BackgroundKindTask, ID: "t1", Phase: agenttool.BackgroundEnded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := agentsession.NewItemEntry(&openresponses.FunctionCall{CallID: "c1", Name: "upper", Arguments: "{}"})
+	call.ResponseID = "r1"
+	interim := &openresponses.FunctionCallOutput{CallID: "c1", Output: openresponses.FunctionCallOutputData{Text: "started"}}
+	agentsession.MarkInterim(interim, "t1")
+	for _, e := range []agentsession.Entry{
+		agentsession.NewRunStart("run_1", agentsession.SourceInput, ""),
+		agentsession.NewItemEntry(openresponses.UserText("go")),
+		call,
+		&agentsession.ResponseEntry{ResponseID: "r1", Status: openresponses.ResponseStatusCompleted},
+		agentsession.NewItemEntry(interim),
+		&agentsession.CustomEntry{NS: agenttool.BackgroundNS, CallID: "c1", Data: ended},
+		agentsession.NewRunEnd("run_1", agentsession.ReasonDone, "", nil),
+	} {
+		if _, err := store.Append(ctx, s.ID(), e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s, err = store.Open(ctx, s.ID()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadLeft(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := LeftTask{OpenTask: OpenTask{CallID: "c1", Tool: "upper", Started: agenttool.Background{Kind: agenttool.BackgroundKindTask, ID: "t1"}}, Ended: true}
+	if len(got.Tasks) != 1 || !reflect.DeepEqual(got.Tasks[0], want) {
+		t.Errorf("tasks = %+v, want %+v", got.Tasks, want)
 	}
 }

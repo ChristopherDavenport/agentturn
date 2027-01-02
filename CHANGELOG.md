@@ -20,7 +20,8 @@ versions may break the API.
   host that reads a session without resuming it: the last run and whether it
   is open, was cut or had said all it had to, the pending calls, the inputs
   owed and the tasks not over. A record with a run open reads as it will once
-  `Resume` has closed it.
+  `Resume` has closed it. `ReadLeft` and `Left` are experimental, as
+  `OpenTask` is: they carry the tasks of agenttool RFC 0002, a draft.
 
 ### Fixed
 

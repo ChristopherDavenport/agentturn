@@ -30,6 +30,9 @@ import (
 // already on the path ([OwedNotes]), which the next run appends, the work
 // started on a branch the path left ([OpenOffPath]), and the event sources
 // ([OpenSources]).
+//
+// Experimental: it holds the tasks of agenttool RFC 0002 (tasks and events),
+// which is a draft; it may change in any release.
 type Left struct {
 	// Run is the last run on the path, nil for none. In a fork, a run that
 	// ended in the fork's prefix is the origin's and is not here.
@@ -38,7 +41,8 @@ type Left struct {
 	Pending []agentturn.PendingCall
 	// Queued are the inputs accepted and not taken, in the order they were
 	// accepted. A late output that [Resume] queued starts no run by itself,
-	// and the record does not tell it from one that does.
+	// and the record does not tell it from one that does. The entries are the
+	// session's own: they are not to be changed.
 	Queued []*agentsession.QueuedEntry
 	// Tasks are the calls' tasks that are not over: the ones with no end,
 	// as [OpenTasks] lists them and in its order, then the ones that ended
@@ -77,6 +81,8 @@ type LeftTask struct {
 
 // ReadLeft reads what s leaves to do at its leaf. A session with no leaf
 // leaves nothing. opts are as [Pending] takes them.
+//
+// Experimental, as [Left] is.
 func ReadLeft(s *agentsession.Session, opts ...ReadOption) (Left, error) {
 	var out Left
 	if s.Leaf() == "" {

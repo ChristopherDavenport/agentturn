@@ -36,7 +36,7 @@ type answering struct {
 func newAnswering(t *testing.T, calls ...string) *answering {
 	t.Helper()
 	g := &answering{t: t, ctx: context.Background(), calls: calls, hook: map[string]string{}, during: map[string]func(context.Context){}}
-	g.store = &deadStore{Store: agentsession.NewMemoryStore()}
+	g.store = &deadStore{Store: readStore(t)}
 	rec, s, err := Start(g.ctx, g.store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
