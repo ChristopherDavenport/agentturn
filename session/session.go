@@ -2493,8 +2493,12 @@ func (r *Recorder) CompactOptions() []compact.Option {
 // list is the segment's. A response whose items the run holds with no
 // response entry after them, the process having stopped between the
 // two, first gets the failed one a live failure leaves, with no request
-// hash; its items stay in the transcript and its calls pending. The
-// inputs queued on the path and not yet
+// hash; its items stay in the transcript and its calls pending. Where it
+// made calls, the record cannot say whether it had asked for more, so a
+// note saying so is held behind the last of them, as the loop holds one
+// for a stream that broke: the model reads it after their outputs. A
+// response cut after a message and before its first call gets none, and
+// that case is not covered. The inputs queued on the path and not yet
 // appended are queued again after it, so the run end does not close
 // them; [Recorder.Requeue] hands them to the agent. Resume is for the
 // one process continuing the session: a second one writing it while the
@@ -3881,6 +3885,12 @@ func (w *writer) closeOpenRun(ctx context.Context, s *agentsession.Session, reas
 	setOwed(end, again)
 	if cut {
 		if id := unrecordedResponse(s.Path(s.Leaf())); id != "" {
+			// Before the entry, which is what says the response has been
+			// seen to: a process that dies between the two writes both
+			// again, and the note once.
+			if err := w.holdCutNote(ctx, s.Path(s.Leaf()), id); err != nil {
+				return err
+			}
 			// What the request held is not known here, so the entry
 			// carries no hash; its error says why, so no [UnhashedNS]
 			// entry does.
@@ -7042,6 +7052,12 @@ func (w *writer) handle(ctx context.Context, ev agentturn.Event) error {
 	case *agentturn.Queued:
 		return w.queued(ctx, e)
 	case *agentturn.NotesHeld:
+		// While items wait for their response to be named, a note about
+		// a call among them would go on record before the call: the run
+		// end writes it.
+		if len(w.unnamed) > 0 {
+			return nil
+		}
 		return w.holdNotes(ctx, e.Notes)
 	case *agentturn.QuarantineAdded:
 		return w.recordQuarantine(ctx, e.Quarantined)

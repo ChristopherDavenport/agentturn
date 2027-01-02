@@ -31,6 +31,7 @@ import (
 	"github.com/ChristopherDavenport/agentturn"
 	"github.com/ChristopherDavenport/agentturn/front/a2a"
 	"github.com/ChristopherDavenport/agentturn/session"
+	"github.com/ChristopherDavenport/agentturn/session/internal/cutnote"
 	"github.com/ChristopherDavenport/openresponses"
 )
 
@@ -102,6 +103,11 @@ func cutTurn(ctx context.Context, sessions agentsession.Store, id string, read [
 			ran.CallID, out = p.Call.CallID, &ran
 		}
 		items = append(items, out)
+	}
+	// What a resume of the session would tell the model of a response that
+	// was cut off part way.
+	if note, ok := cutnote.Of(s); ok {
+		items = append(items, note.Item)
 	}
 	return agentturn.Transcript(items), nil
 }

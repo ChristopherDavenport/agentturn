@@ -650,7 +650,10 @@ type runner struct {
 	// output is where the items the turn's response added start in the
 	// transcript, as kept: an OutputGuard's replacement in place of the
 	// message it replaced.
-	output     int
+	output int
+	// whole reports that the turn's response arrived complete: a failure
+	// after it lost no call of it.
+	whole      bool
 	cfg        Config
 	transcript Transcript
 	send       func(Event) error
@@ -2238,7 +2241,13 @@ func (r *runner) modelTurn(ctx context.Context, tools agenttool.Set) (*openrespo
 			}
 		}
 		if committed || attempt >= r.cfg.Retry.MaxAttempts || !r.cfg.Retry.retryable(err) {
-			return nil, fmt.Errorf("agentturn: model: %w", err)
+			failed := fmt.Errorf("agentturn: model: %w", err)
+			if !r.whole {
+				if nerr := r.noteCut(); nerr != nil {
+					return nil, errors.Join(failed, nerr)
+				}
+			}
+			return nil, failed
 		}
 		delay := r.cfg.Retry.backoff(attempt, err)
 		if revise := r.cfg.Retry.Revise; revise != nil {
@@ -2260,6 +2269,27 @@ func (r *runner) modelTurn(ctx context.Context, tools agenttool.Set) (*openrespo
 		}
 		attempt++
 	}
+}
+
+// cutCallsNote is said to the model after the outputs of the calls of a
+// response that was cut off. The session module says the same of one a
+// dead process left, in its own copy: a test there holds the two alike.
+const cutCallsNote = "The response that made these calls was cut off as it was being written. It may have asked for more calls than these; no such further call ran. Call again what is still needed."
+
+// noteCut holds [cutCallsNote] behind the calls of the turn's response,
+// which a failure cut off, and reports it at once, so that a recorder has
+// it before the response's entry. It is said once, after the last call's
+// output. An abort is not such a failure: the person ended the response,
+// and is not asked to have it made again. A response cut after a message
+// and before its first call left no call to say it behind, so nothing is
+// said of one: that case is not covered.
+func (r *runner) noteCut() error {
+	calls := unansweredCalls(r.transcript[r.output:])
+	if len(calls) == 0 {
+		return nil
+	}
+	r.hold(Note{CallID: calls[len(calls)-1].CallID, Mode: InputTool, Item: openresponses.DeveloperText(cutCallsNote)})
+	return r.notesHeld()
 }
 
 // closeCalls appends an output of the fixed text for each function
@@ -2377,6 +2407,7 @@ func (r *runner) stream(ctx context.Context, req openresponses.Request) (resp *o
 	var acc openresponses.Accumulator
 	var halt *errStop
 	r.held, r.callAt, r.callItems, r.decided, r.opened = nil, nil, nil, nil, nil
+	r.whole = false
 	for ev, err := range openresponses.Events(ctx, r.cfg.Model, req) {
 		if halt != nil {
 			// OutputGuard withheld a message: the rest of the response
@@ -2439,6 +2470,11 @@ func (r *runner) stream(ctx context.Context, req openresponses.Request) (resp *o
 		if err := r.appendFromResponse(resp.ID); err != nil {
 			return nil, true, err
 		}
+		r.whole = true
+	} else if err := r.noteCut(); err != nil {
+		// The provider ended the response as failed part way: held
+		// before the response's entry, as for a stream that broke.
+		return nil, true, err
 	}
 	if err := r.emit(&ResponseEnd{RunID: r.runID, Turn: r.turn, Response: resp}); err != nil {
 		return nil, true, err

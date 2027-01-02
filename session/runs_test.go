@@ -641,10 +641,11 @@ func TestUnnamedItemsTakeTheirResponsesID(t *testing.T) {
 		types:  "run config item:user custom item:assistant* response run",
 		again:  true,
 	}, {
-		name:     "cut off",
-		cfg:      agentturn.Config{Model: nameless{&unnamed{cut: true}}, Tools: []agenttool.Tool{upper}},
-		reason:   agentturn.ReasonError,
-		types:    "run config item:user item:function_call custom response run",
+		name:   "cut off",
+		cfg:    agentturn.Config{Model: nameless{&unnamed{cut: true}}, Tools: []agenttool.Tool{upper}},
+		reason: agentturn.ReasonError,
+		// The second custom entry holds what the model is told of the cut.
+		types:    "run config item:user item:function_call custom response custom run",
 		unhashed: 1,
 	}} {
 		t.Run(tc.name, func(t *testing.T) {

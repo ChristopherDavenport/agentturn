@@ -1050,10 +1050,12 @@ type Note struct {
 // it waits on is appended: before a Resume's output answer that carries
 // it, and before the outputs of the batch whose call it is about, a
 // hook's, an approval's, a released call's and one said under a call
-// alike. It is reported gone, the set shrunk or emptied, only after its
-// own item is appended. So a recorder that keeps the last report holds
-// every note from before its outputs until after its item, and a process
-// that dies anywhere between loses nothing a person said. The run's end
+// alike, and so is the loop's own note about the calls of a response
+// that failed part way, as soon as it fails. It is reported gone, the set
+// shrunk or emptied, only after its own item is appended. So a recorder
+// that keeps the last report holds every note from before its outputs
+// until after its item, and a process that dies anywhere between loses
+// nothing a person said. The run's end
 // carries the same set, on [PendingCall.Notes] while calls wait and on
 // [RunEnd.Notes] when none does.
 type NotesHeld struct {
