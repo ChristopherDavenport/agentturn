@@ -13,7 +13,9 @@ versions may break the API.
   one for a turn and lets the session go after it. A write afterwards, from a
   task that kept the turn's context for one, fails with `ErrRecorderClosed` and
   reaches the store in no form, and a question that cannot be recorded is not
-  asked.
+  asked. A run in progress is not ended for it: the agent's own fails at its
+  next event and the next `Resume` closes it as cut, and a child's is not
+  failed, so its tools can still run with nothing on the record.
 
 ### Fixed
 

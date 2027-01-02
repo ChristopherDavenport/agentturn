@@ -1155,11 +1155,19 @@ var ErrRecorderClosed = errors.New("session: the recorder is closed")
 //
 // A write under way finishes first, and Close waits for it: it takes no
 // context and gives up at no time, so a store that hangs on a write holds
-// Close for as long. Close writes nothing, ends no run and does not release
-// the store, which is the host's to do after it; reading stays allowed. It is
-// safe to call again. It must not be called from a function the recorder
-// calls while it writes, [WithEnv]'s or [WithReopened]'s among them, which
-// would wait on itself.
+// Close for as long. Close writes nothing and does not release the store,
+// which is the host's to do after it; reading stays allowed. It is safe to
+// call again. It must not be called from a function the recorder calls while
+// it writes, which would wait on itself: [WithEnv]'s, [WithReopened]'s,
+// [agentturn.Config]'s Filter and the blob writer [WithMedia] gives among
+// them.
+//
+// A run in progress is not ended for it. The agent's own fails at its next
+// event, a tool not yet handed its call is not run, and the run's end is not
+// written, so the next [Resume] closes it as cut. A child's run is not
+// failed, since nothing observing a child can fail it: its tools can still
+// run with nothing on the record, as with a store that fails, so a host ends
+// its children before it closes.
 func (r *Recorder) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -5526,10 +5534,12 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 		return nil, nil
 	}
 	// The recorder's lock is held only to read and write its own
-	// state: the store's reads and writes and the host's code, the
-	// child's ToolProvider and its tools' Replay, run without it, so
-	// neither stalls the recording of every other event nor deadlocks
-	// on a host that asks the recorder something.
+	// state, and around what closes a cut run or writes its owed
+	// inputs, so [Recorder.Close] waits for those writes or refuses
+	// them: the opening and reading of the child and the host's code,
+	// the child's ToolProvider and its tools' Replay, run without it,
+	// so neither stalls the recording of every other event nor
+	// deadlocks on a host that asks the recorder something.
 	r.mu.Lock()
 	parent := r.root
 	if p, ok := r.runs[agentturn.RunIDFromContext(ctx)]; ok {
@@ -5593,8 +5603,9 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 		if cs, err = r.store.Open(bg, childID); err != nil {
 			return nil, fmt.Errorf("session: open the child session %s: %w", childID, err)
 		}
-		w := newWriter(r, childID)
-		if err := w.closeOpenRun(bg, cs, agentsession.ReasonError, cutOffRef, true); err != nil {
+		if err := r.writeLocked(childID, func(w *writer) error {
+			return w.closeOpenRun(bg, cs, agentsession.ReasonError, cutOffRef, true)
+		}); err != nil {
 			return nil, err
 		}
 		if cs, err = r.store.Open(bg, childID); err != nil {
@@ -5606,7 +5617,7 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 		if cs, err = r.store.Open(bg, childID); err != nil {
 			return nil, fmt.Errorf("session: open the child session %s: %w", childID, err)
 		}
-		if err := newWriter(r, childID).repeatOwed(bg, cs); err != nil {
+		if err := r.writeLocked(childID, func(w *writer) error { return w.repeatOwed(bg, cs) }); err != nil {
 			return nil, err
 		}
 		if cs, err = r.store.Open(bg, childID); err != nil {
@@ -5651,6 +5662,14 @@ func (r *Recorder) ChildRecord(ctx context.Context, call agenttool.Call, cfg age
 		return nil, err
 	}
 	return out, nil
+}
+
+// writeLocked runs write with a new writer of the session id, under the
+// recorder's lock, as every write of the recorder is made.
+func (r *Recorder) writeLocked(id string, write func(*writer) error) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return write(newWriter(r, id))
 }
 
 // handBack returns the inputs the child session cs owes at its leaf,
