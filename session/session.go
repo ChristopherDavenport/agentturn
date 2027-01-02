@@ -8873,7 +8873,12 @@ func (w *writer) toolDispatch(ctx context.Context, e *agentturn.ToolDispatch) er
 		// run with nothing written for it.
 		return fmt.Errorf("session: dispatch of call %s: no function call on the path", e.CallID)
 	}
-	if c == nil || c.rejected || (c.dispatched && c.dispatchRun == w.run) {
+	if c != nil && c.rejected {
+		// The record refused the call and holds no output for it, and
+		// the agent still held it: refusing the dispatch stops the tool.
+		return fmt.Errorf("session: dispatch of call %s: %w", e.CallID, agentsession.ErrCallRejected)
+	}
+	if c == nil || (c.dispatched && c.dispatchRun == w.run) {
 		return nil
 	}
 	if c.answered {
