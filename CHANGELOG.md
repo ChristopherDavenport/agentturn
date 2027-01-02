@@ -7,6 +7,14 @@ versions may break the API.
 
 ## Unreleased
 
+### Added
+
+- `session`: `Recorder.Close` ends a recorder's writing, for a host that opens
+  one for a turn and lets the session go after it. A write afterwards, from a
+  task that kept the turn's context for one, fails with `ErrRecorderClosed` and
+  reaches the store in no form, and a question that cannot be recorded is not
+  asked.
+
 ### Fixed
 
 - `session`: a call the record refused could still run. A process that

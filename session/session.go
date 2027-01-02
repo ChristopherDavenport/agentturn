@@ -1137,6 +1137,33 @@ type Recorder struct {
 	// learned it: from a reopen, or from the Open a rebase checks its
 	// session against. nil until either.
 	current *agentsession.Session
+	// closed is set by [Recorder.Close], after which nothing is written.
+	closed bool
+}
+
+// ErrRecorderClosed is what every write through a recorder fails with once
+// [Recorder.Close] has been called.
+var ErrRecorderClosed = errors.New("session: the recorder is closed")
+
+// Close ends the recorder's writing, for a host that opens a recorder for a
+// turn and lets the session go after it: what kept the turn's context, a
+// task still at work among it, then writes no more into a session the host
+// no longer holds. After Close every write through the recorder, of its
+// session or a child's, fails with [ErrRecorderClosed] and nothing reaches
+// the store: an entry, a blob, a child session. A question put to its
+// [Recorder.Elicitor] is then not asked, since it cannot be recorded.
+//
+// A write under way finishes first, and Close waits for it: it takes no
+// context and gives up at no time, so a store that hangs on a write holds
+// Close for as long. Close writes nothing, ends no run and does not release
+// the store, which is the host's to do after it; reading stays allowed. It is
+// safe to call again. It must not be called from a function the recorder
+// calls while it writes, [WithEnv]'s or [WithReopened]'s among them, which
+// would wait on itself.
+func (r *Recorder) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
 }
 
 // writer is the state of one session being written.
@@ -6111,6 +6138,9 @@ func (r *Recorder) forkHeader(w *writer, id, spawnID, at string) agentsession.He
 // at and closes the run the base left open on it, or opens the one a
 // stop left already made. The caller holds r.mu.
 func (r *Recorder) forkChild(ctx context.Context, w *writer, id, spawnID, at string) (*agentsession.Session, error) {
+	if r.closed {
+		return nil, fmt.Errorf("session: create forked child session: %w", ErrRecorderClosed)
+	}
 	cs, err := r.store.Create(ctx, r.forkHeader(w, id, spawnID, at))
 	if errors.Is(err, agentsession.ErrSessionExists) {
 		if cs, err = r.store.Open(ctx, id); err != nil {
@@ -6845,6 +6875,9 @@ func (r *Recorder) newChild(ctx context.Context, parent *writer, by childKey, li
 		if h.ID == "" {
 			h.ID = agentsession.SubsessionID(parent.id, by.call)
 		}
+	}
+	if r.closed {
+		return nil, fmt.Errorf("session: create child session: %w", ErrRecorderClosed)
 	}
 	s, err := r.store.Create(ctx, h)
 	if errors.Is(err, agentsession.ErrSessionExists) {
@@ -9567,6 +9600,9 @@ func isModelOutput(item openresponses.Item) bool {
 // sidecar media reference, and is the host's to supply; the append
 // stands.
 func (w *writer) append(ctx context.Context, e agentsession.Entry) (string, error) {
+	if w.rec.closed {
+		return "", fmt.Errorf("session: append %s: %w", e.EntryType(), ErrRecorderClosed)
+	}
 	if err := w.reopen(ctx); err != nil {
 		return "", fmt.Errorf("session: append %s: %w", e.EntryType(), err)
 	}

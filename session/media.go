@@ -119,6 +119,11 @@ func (w *writer) sidecar(ctx context.Context, item openresponses.Item) (openresp
 	if len(blobs) == 0 {
 		return item, nil
 	}
+	// A blob is put before the entry that names it, so this is a write of
+	// its own for [Recorder.Close] to refuse.
+	if w.rec.closed {
+		return nil, fmt.Errorf("session: store blob: %w", ErrRecorderClosed)
+	}
 	bw := w.rec.blobWriter()
 	if bw == nil {
 		return nil, fmt.Errorf("session: media of a sidecar session: %w", agentsession.ErrNoBlobWriter)
