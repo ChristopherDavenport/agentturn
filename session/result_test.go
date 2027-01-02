@@ -25,7 +25,7 @@ import (
 func TestACallThatReturnedBeforeACrashIsNotRunAgain(t *testing.T) {
 	t.Run("a parallel batch cut by a crash", func(t *testing.T) {
 		ctx := context.Background()
-		store := &cutStore{Store: agentsession.NewMemoryStore()}
+		store := &cutStore{Store: readStore(t)}
 		rec, s, err := Start(ctx, store, agentsession.Header{})
 		if err != nil {
 			t.Fatal(err)
@@ -145,7 +145,7 @@ func TestACallThatReturnedBeforeACrashIsNotRunAgain(t *testing.T) {
 // recorder refuses the hand-off and the tool does not run.
 func TestTheRecorderRefusesToRunAReturnedCall(t *testing.T) {
 	ctx := context.Background()
-	store := &cutStore{Store: agentsession.NewMemoryStore()}
+	store := &cutStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -222,7 +222,7 @@ func TestAResultCarriesItsOutputsTrust(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
-			store := &cutStore{Store: agentsession.NewMemoryStore()}
+			store := &cutStore{Store: readStore(t)}
 			rec, s, err := Start(ctx, store, agentsession.Header{})
 			if err != nil {
 				t.Fatal(err)

@@ -62,7 +62,7 @@ func TestADeliveryIsRecordedAsOne(t *testing.T) {
 	})
 	t.Run("at an approval prompt, across a quit", func(t *testing.T) {
 		ctx := context.Background()
-		store := agentsession.NewMemoryStore()
+		store := readStore(t)
 		rec, s, err := Start(ctx, store, agentsession.Header{})
 		if err != nil {
 			t.Fatal(err)
@@ -133,7 +133,7 @@ func TestADeliveryIsRecordedAsOne(t *testing.T) {
 // the model's answer, its first turn taking the delivery as one.
 func TestAnOwedDeliveryStartsTheRunThatTakesIt(t *testing.T) {
 	ctx := context.Background()
-	store := agentsession.NewMemoryStore()
+	store := readStore(t)
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -192,7 +192,7 @@ func TestAnOwedDeliveryStartsTheRunThatTakesIt(t *testing.T) {
 // delivered it once.
 func TestARefusedDeliveryLeavesNothingOwed(t *testing.T) {
 	ctx := context.Background()
-	store := agentsession.NewMemoryStore()
+	store := readStore(t)
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -296,7 +296,7 @@ func queuedCount(s *agentsession.Session, text string) int {
 // taken under its entry rather than written twice.
 func TestARedeliveredSteerIsWrittenFirst(t *testing.T) {
 	ctx := context.Background()
-	store := agentsession.NewMemoryStore()
+	store := readStore(t)
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -378,7 +378,7 @@ func TestARequeuedSteerIsNotRedeliveredTwice(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := agentturn.ContextWithTrigger(context.Background(), agentturn.Trigger{Kind: "a2a", Ref: "alice", Extra: map[string]any{"message": "m1"}})
-			store := agentsession.NewMemoryStore()
+			store := readStore(t)
 			rec, s, err := Start(ctx, store, agentsession.Header{})
 			if err != nil {
 				t.Fatal(err)
@@ -453,7 +453,7 @@ func TestARequeuedSteerIsNotRedeliveredTwice(t *testing.T) {
 // task's agent rather than skip it.
 func TestARequeuedSteerIsSkippedOnlyForItsHolder(t *testing.T) {
 	ctx := agentturn.ContextWithTrigger(context.Background(), agentturn.Trigger{Kind: "a2a", Ref: "alice", Extra: map[string]any{"message": "m1"}})
-	store := agentsession.NewMemoryStore()
+	store := readStore(t)
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)

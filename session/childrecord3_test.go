@@ -60,7 +60,7 @@ func invokesChild() agenttool.Tool {
 // made does, rather than start afresh on a new root.
 func TestANestedChildsOpenQuestionIsAskedAgainAfterARestart(t *testing.T) {
 	ctx := context.Background()
-	store := &cutStore{Store: agentsession.NewMemoryStore()}
+	store := &cutStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -189,8 +189,8 @@ func TestANestedCallRunAgainWithNoChildOnTheRecordIsNotRunAfresh(t *testing.T) {
 		}
 		opts []Option
 	}{
-		{name: "without child sessions", store: &dyingStore{cutStore: &cutStore{Store: agentsession.NewMemoryStore()}}, opts: []Option{WithoutChildSessions()}},
-		{name: "cut before the link", store: &dyingLinkStore{linkCutStore: &linkCutStore{Store: agentsession.NewMemoryStore()}}},
+		{name: "without child sessions", store: &dyingStore{cutStore: &cutStore{Store: readStore(t)}}, opts: []Option{WithoutChildSessions()}},
+		{name: "cut before the link", store: &dyingLinkStore{linkCutStore: &linkCutStore{Store: readStore(t)}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -272,7 +272,7 @@ func TestANestedCallRunAgainWithNoChildOnTheRecordIsNotRunAfresh(t *testing.T) {
 // child's run takes the steer under the entry the record holds.
 func TestAHeldChildKeepsTheInputsItOwes(t *testing.T) {
 	ctx := context.Background()
-	store := &cutStore{Store: agentsession.NewMemoryStore()}
+	store := &cutStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)

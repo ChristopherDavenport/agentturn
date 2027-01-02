@@ -162,10 +162,12 @@ type lostRig struct {
 }
 
 func newLostRig(t *testing.T, mode string) *lostRig {
+	store := agentsession.NewMemoryStore()
+	session.ReadsAsResumed(t, store)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	return &lostRig{t: t, ctx: ctx, mode: mode, far: newFarTask(), release: make(chan struct{}), calls: callsModel{"work"},
-		store: &endStore{MemoryStore: agentsession.NewMemoryStore(), died: make(chan struct{})}}
+		store: &endStore{MemoryStore: store, died: make(chan struct{})}}
 }
 
 func (r *lostRig) must(err error) {

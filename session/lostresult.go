@@ -82,10 +82,19 @@ func endedByClose(reason string) bool {
 	return reason == closed || strings.HasPrefix(reason, closed+": ")
 }
 
-// lostResults returns, for each call on s's path, the late outputs owed for
-// its tasks: those with an ended record, not the close's, whose result the
-// call did not take and the session holds nowhere.
-func lostResults(s *agentsession.Session) ([]openresponses.Item, error) {
+// owedResult is a task a call still waits to hear of that the record ends
+// without holding its result.
+type owedResult struct {
+	call         *agentsession.Call
+	task, reason string
+	// trust is that of the call's output, nil with none.
+	trust *agentsession.Trust
+}
+
+// owedResults returns, for the calls on s's path, the tasks with an ended
+// record, not the close's, whose result the call did not take and the
+// session holds nowhere.
+func owedResults(s *agentsession.Session) ([]owedResult, error) {
 	ends := taskEnds(s)
 	if len(ends) == 0 {
 		return nil, nil
@@ -96,7 +105,7 @@ func lostResults(s *agentsession.Session) ([]openresponses.Item, error) {
 	}
 	held := lateHeld(s)
 	started := startedTasks(s.Path(s.Leaf()))
-	var out []openresponses.Item
+	var out []owedResult
 	for _, c := range calls {
 		// The task the call still waits to hear of: the one its interim
 		// output names, or for a call with no output yet, the one
@@ -121,9 +130,22 @@ func lostResults(s *agentsession.Session) ([]openresponses.Item, error) {
 		if _, have := held[k]; task == "" || !ended || have || c.Copied() || s.Prefix(end.entry) || endedByClose(end.reason) {
 			continue
 		}
-		item, err := lostResult(c.ID(), c.Call.Name, task, end.reason, trust)
+		out = append(out, owedResult{call: c, task: task, reason: end.reason, trust: trust})
+	}
+	return out, nil
+}
+
+// lostResults returns the late outputs owed for [owedResults].
+func lostResults(s *agentsession.Session) ([]openresponses.Item, error) {
+	owed, err := owedResults(s)
+	if err != nil {
+		return nil, err
+	}
+	var out []openresponses.Item
+	for _, o := range owed {
+		item, err := lostResult(o.call.ID(), o.call.Call.Name, o.task, o.reason, o.trust)
 		if err != nil {
-			return nil, fmt.Errorf("session: lost result of call %s: %w", c.ID(), err)
+			return nil, fmt.Errorf("session: lost result of call %s: %w", o.call.ID(), err)
 		}
 		out = append(out, item)
 	}

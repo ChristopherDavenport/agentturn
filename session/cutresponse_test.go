@@ -352,7 +352,7 @@ func failedResponses(s *agentsession.Session) int {
 func cutRoot(t *testing.T, m cutModel, die func(string, agentsession.Entry) bool) *agentsession.Session {
 	t.Helper()
 	ctx := context.Background()
-	store := &deadStore{Store: agentsession.NewMemoryStore(), die: die}
+	store := &deadStore{Store: readStore(t), die: die}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -390,7 +390,7 @@ func cutRoot(t *testing.T, m cutModel, die func(string, agentsession.Entry) bool
 func cutChild(t *testing.T, m cutModel, die func(string, agentsession.Entry) bool, copied bool) (*agentsession.Session, string) {
 	t.Helper()
 	ctx := context.Background()
-	store := &deadStore{Store: agentsession.NewMemoryStore()}
+	store := &deadStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
