@@ -322,12 +322,12 @@ func (e *Executor) settle(ctx context.Context, reqCtx *a2asrv.RequestContext, pr
 	if end == nil {
 		return fmt.Errorf("settle the calls of task %q: %w", reqCtx.TaskID, err)
 	}
-	if err := e.persist(ctx, reqCtx.ContextID, transcript, outcome{end: end, items: end.Items}); err != nil {
+	if err := e.persist(ctx, reqCtx.ContextID, transcript, outcome{end: end, items: end.Items, cut: answers}); err != nil {
 		return err
 	}
 	if end.Reason != agentturn.ReasonStopped {
-		// A subscriber failed the run, and the store dropped the calls
-		// as after any failed run; the cancel fails, so the record's
+		// A subscriber failed the run, and the store has each call with
+		// its refusal all the same; the cancel fails, so the record's
 		// failure is not taken for a settled task.
 		cause := end.Err
 		if cause == nil {
