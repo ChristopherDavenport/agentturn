@@ -5852,7 +5852,7 @@ func runItems(s *agentsession.Session, run *agentsession.Run, opts []ReadOption)
 // error naming its end.
 func recordedEnd(run *agentsession.Run, items openresponses.Items) *agentturn.RunEnd {
 	end := &agentturn.RunEnd{RunID: run.RunID(), Items: agentturn.Transcript(items)}
-	if run.End == nil || run.End.Ref == cutOffRef {
+	if run.End == nil || wasCut(run) {
 		// Cut: an answer the model gave before the cut stands.
 		if _, ok := end.Answer(); !ok {
 			return nil

@@ -26,7 +26,7 @@ import (
 // the child's answer.
 func TestAChildsOpenQuestionIsAskedAgainAfterARestart(t *testing.T) {
 	ctx := context.Background()
-	store := &cutStore{Store: agentsession.NewMemoryStore()}
+	store := &cutStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +153,7 @@ func TestAChildsOpenQuestionIsAskedAgainAfterARestart(t *testing.T) {
 // nothing, and the child's session gets no run of its own for it.
 func TestAChildThatAnsweredIsNotRunAgainAfterARestart(t *testing.T) {
 	ctx := context.Background()
-	store := &cutStore{Store: agentsession.NewMemoryStore()}
+	store := &cutStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)

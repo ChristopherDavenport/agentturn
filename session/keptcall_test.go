@@ -121,7 +121,7 @@ func TestASessionWithKeptCallsGoesOn(t *testing.T) {
 			// the last one nothing dies.
 			for n, died := 1, true; died; n++ {
 				left := n
-				store := &deadStore{Store: agentsession.NewMemoryStore(), die: func(string, agentsession.Entry) bool { left--; return left == 0 }}
+				store := &deadStore{Store: readStore(t), die: func(string, agentsession.Entry) bool { left--; return left == 0 }}
 				rec, s, err := Start(ctx, store, agentsession.Header{Records: agentsession.AllRecords})
 				if err != nil {
 					t.Fatal(err)
@@ -369,7 +369,7 @@ func TestAKeptCallReadsAsTheTranscriptHoldsIt(t *testing.T) {
 				// A completed response's call is left with no output by a
 				// process that stops as it writes it.
 				armed := how == "completed"
-				store := &deadStore{Store: agentsession.NewMemoryStore(), die: atOutput(&armed)}
+				store := &deadStore{Store: readStore(t), die: atOutput(&armed)}
 				rec, s, err := Start(ctx, store, agentsession.Header{Records: agentsession.AllRecords})
 				if err != nil {
 					t.Fatal(err)
@@ -428,7 +428,7 @@ func TestACallTakingAFoldedKeptCallsID(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			armed := false
-			store := &deadStore{Store: agentsession.NewMemoryStore(), die: atOutput(&armed)}
+			store := &deadStore{Store: readStore(t), die: atOutput(&armed)}
 			rec, s, err := Start(ctx, store, agentsession.Header{Records: agentsession.AllRecords})
 			if err != nil {
 				t.Fatal(err)

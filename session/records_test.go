@@ -1704,7 +1704,7 @@ func TestAskedNestedCallsAreRecorded(t *testing.T) {
 // the outcome-unknown answer it gives the call.
 func TestOpenQuestionSurvivesACut(t *testing.T) {
 	ctx := context.Background()
-	store := &cutStore{Store: agentsession.NewMemoryStore()}
+	store := &cutStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -2661,7 +2661,7 @@ func restart(t *testing.T, store agentsession.Store, id string, cfg agentturn.Co
 // keeps it, with its mode, trigger and call.
 func TestAPersonsNoteSurvivesACrashAfterTheOutput(t *testing.T) {
 	ctx := context.Background()
-	store := &cutStore{Store: agentsession.NewMemoryStore()}
+	store := &cutStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -2901,7 +2901,7 @@ func TestNotesAlreadySaidAreNotOwed(t *testing.T) {
 	run := func(t *testing.T, cutAt string) (*cutStore, *Recorder, *agentsession.Session) {
 		t.Helper()
 		ctx := context.Background()
-		store := &cutStore{Store: agentsession.NewMemoryStore()}
+		store := &cutStore{Store: readStore(t)}
 		rec, s, err := Start(ctx, store, agentsession.Header{})
 		if err != nil {
 			t.Fatal(err)
@@ -3056,7 +3056,7 @@ func TestANoteSurvivesACrashBeforeItsItem(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			store := &cutStore{Store: agentsession.NewMemoryStore()}
+			store := &cutStore{Store: readStore(t)}
 			rec, s, err := Start(ctx, store, agentsession.Header{})
 			if err != nil {
 				t.Fatal(err)
