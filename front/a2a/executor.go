@@ -74,6 +74,8 @@ type Executor struct {
 	heard map[string]map[[sha256.Size]byte]int
 	// holdWatches is [WithHoldForWatches].
 	holdWatches bool
+	// answerWait bounds [Executor.answerCut], closeTasksWait when zero.
+	answerWait time.Duration
 	// parks holds, by task, the agents of tasks that stopped for their
 	// caller's answer with background work running, and parkedFor is
 	// [WithParkedFor]; maxParked is [WithMaxParked].
@@ -821,6 +823,13 @@ func (e *Executor) Execute(ctx context.Context, reqCtx *a2asrv.RequestContext, q
 	}
 	e.keepQuarantine(reqCtx.ContextID, quarantined)
 	e.keepHeard(reqCtx.ContextID, agent.PersonMessages())
+	// Before the record lets go of the session, and before the conversation
+	// is stored.
+	if isCut(out.end.Reason) && e.answerCut(runCtx, agent, &out) && detach != nil {
+		// What hangs may hold what the detach waits for.
+		d := detach
+		detach = func() { go d() }
+	}
 	if err := e.persist(ctx, reqCtx.ContextID, transcript, out); err != nil {
 		return err
 	}
@@ -1190,6 +1199,10 @@ type outcome struct {
 	// undecided is [UndecidedText] when no run answered the message, whose
 	// answers the agent's BeforeRelease failed on.
 	undecided string
+	// cut is what each call a failed or aborted run left without an output
+	// is answered with, and notes what waited on those calls.
+	cut   []agentturn.Answer
+	notes []agentturn.Note
 	// origin is that of the last item the model wrote, and outputs those of
 	// the calls' outputs, by call ID; both nil where origins do not cross.
 	origin  map[string]any
@@ -1707,14 +1720,15 @@ func terminatingText(items openresponses.Items, results []*agentturn.ToolEnd) (*
 // since the caller answers it on the next message; a held call to one
 // of the agent's own tools was answered within the run, by the
 // elicitor or a refusal, so none is left pending. After an abort or a
-// failure the calls that will never be answered are dropped so the
-// next message is a valid input.
+// failure no call stays unanswered: [Executor.answerCut] answered them,
+// and one its run could not is answered here, so the next message is a
+// valid input that says what became of each call.
 func (e *Executor) persist(ctx context.Context, contextID string, transcript agentturn.Transcript, out outcome) error {
 	next := append(transcript, out.items...)
 	switch out.end.Reason {
 	case agentturn.ReasonDone, agentturn.ReasonStopped, agentturn.ReasonInputRequired:
 	default:
-		next = stripUnanswered(next)
+		next = closeCut(next, out.cut, out.notes)
 	}
 	if err := e.store.Save(ctx, contextID, next); err != nil {
 		return fmt.Errorf("save conversation %q: %w", contextID, err)
@@ -1870,7 +1884,7 @@ func (e *Executor) transfers(name string) bool {
 // one in the store was left by an older release or seeded; the caller
 // cannot answer it, and listing it to the caller again on every message
 // would wedge the conversation, so it is dropped as a call that will
-// never be answered, as [stripUnanswered] drops an aborted run's.
+// never be answered.
 //
 // Ownership is judged by the configuration that made the call, the one
 // the conversation up to that call starts under as [WithStart] or the
@@ -2283,21 +2297,6 @@ func checkAnswers(t agentturn.Transcript, prompts openresponses.Items, approvals
 		return fmt.Errorf("%d pending call(s) unanswered", len(want))
 	}
 	return nil
-}
-
-// stripUnanswered drops every function_call item that has no output,
-// so the stored conversation stays a valid input after an aborted or
-// failed run.
-func stripUnanswered(items openresponses.Items) openresponses.Items {
-	answered := answeredCalls(items)
-	out := make(openresponses.Items, 0, len(items))
-	for _, item := range items {
-		if fc, ok := item.(*openresponses.FunctionCall); ok && !answered[fc.CallID] {
-			continue
-		}
-		out = append(out, item)
-	}
-	return out
 }
 
 // inputRequired ends the execution with the pending calls on the status

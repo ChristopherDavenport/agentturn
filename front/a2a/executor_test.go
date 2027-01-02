@@ -478,9 +478,6 @@ func TestStripHelpers(t *testing.T) {
 		openresponses.NewFunctionCallOutput("b", "pending"),
 		&openresponses.FunctionCall{CallID: "c", Name: "z"},
 	}
-	if got := stripUnanswered(items); len(got) != 5 {
-		t.Errorf("stripUnanswered = %d items", len(got))
-	}
 	if got := unanswered(items); len(got) != 1 || got[0].CallID != "c" {
 		t.Errorf("unanswered = %+v", got)
 	}

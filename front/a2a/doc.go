@@ -137,8 +137,8 @@
 // nonetheless holds a pending call to a tool the agent offered when it
 // made the call and the caller does not own, left by an older release
 // or seeded, is not the caller's to answer: the call is dropped when
-// the conversation is loaded, as an aborted run's unanswered calls are,
-// so the next message goes on without it, and a message that answers
+// the conversation is loaded, so the next message goes on without it,
+// and a message that answers
 // it is refused as invalid params. Which configuration made a call is
 // what the conversation up to it starts under, as [WithStart] or the
 // route of [WithTransfers] picks it, the executor's own without either;
@@ -159,12 +159,28 @@
 // subscriber sees every event in step with the run, before the
 // executor relays it, and its failure fails the task; a record that
 // cannot be opened fails the send before any task exists. The
-// transcript still comes from the [ConversationStore], which drops
-// the calls an aborted or failed run left unanswered while the session
-// keeps them as cut off, so the store is the conversation's source and
-// the session its record. After a kill, Recover of package
+// transcript still comes from the [ConversationStore], so the store is
+// the conversation's source and the session its record. After a kill,
+// Recover of package
 // agentturn/session/a2arecord puts the turn that was cut back into a
 // [FileStore] from its conversation's session.
+//
+// # Calls a cut run leaves
+//
+// A run that fails or is aborted can leave calls without an output. The
+// executor answers them through the agent before it stores the
+// conversation: [agentturn.OutcomeUnknown]'s words for one that had
+// been handed to its tool, and for one that had not, that it did not
+// run; behind the outputs, the notes that waited on the calls, that of
+// a response cut off among them. The next message reads all of it. It
+// does so with a further run of the agent, which calls no model and no
+// tool, asks neither BeforeToolCall nor BeforeRelease, and ends at
+// once, stopped. Whatever records the conversation or counts runs sees
+// that run: the outputs are on its record, each call decided by
+// "policy" and no person. The caller sees none of it: the task ends as
+// the cut run did. Should the record refuse that run, or hang on it for
+// more than a few seconds, the conversation is stored with the same
+// outputs all the same, and the record may lack them.
 //
 // # Authentication
 //

@@ -23,8 +23,30 @@ versions may break the API.
   `Resume` has closed it. `ReadLeft` and `Left` are experimental, as
   `OpenTask` is: they carry the tasks of agenttool RFC 0002, a draft.
 
+### Changed
+
+- `front/a2a`: a run that failed or was aborted, and left calls without an
+  output, is followed by one more run of the same agent, which answers them.
+  Whoever counts runs or listens to events sees one more after a cut one: a
+  `RunStart` from a resume, an output for each such call, and a `RunEnd` that
+  is stopped (`StopRefused`), under the same trigger as the run that was cut.
+  It calls no model and no tool, and asks neither `BeforeToolCall` nor
+  `BeforeRelease`. A record has it as a run of its own, with a decision for
+  each call, made by `policy`: `answer` for one that had been handed to its
+  tool, `reject` for one that had not. The A2A caller sees nothing of it.
+
 ### Fixed
 
+- `front/a2a`: a failed or aborted run dropped every call that had no output
+  from the conversation, one that had been handed to its tool too, so at the
+  next message the agent heard nothing of it and could do it again; after a
+  response cut off it heard neither the calls nor the note v0.0.73 added. The
+  calls are now kept. One that had been handed to its tool is answered with
+  `OutcomeUnknown`'s words, one that had not with "Error: this call was cut off
+  before it reached its tool; it did not run.", and the notes that waited on
+  them follow the outputs. A record that refuses the run above, or hangs on it
+  for more than 5 seconds, leaves the conversation with the same outputs and
+  the record possibly without them.
 - An approval's arguments were lost when the call did not reach its tool. A
   person approved a call with their own arguments (`ApproveWith`), or one a
   hook had rewritten and held, and the process died or the run was aborted
