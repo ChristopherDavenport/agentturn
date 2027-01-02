@@ -1060,6 +1060,15 @@ ended, the refusal's reason it had, except that a
 call the resume approved and the cut reached first is `undispatched`,
 or `aborted` when it was dispatched before it was held.
 
+A call approved and not handed to its tool MUST stay pending with the
+arguments the approval was given for, those of the answer or else those
+the call was held with, so the next resume puts those to the decision
+hook and never the model's in their place. A record says the same after
+a process that stopped: the arguments in force when a `proceed` answered
+the call's `hold`, or else those a decider other than the policy gave
+it. A rewrite of a call nobody was asked about is the hook's, which
+makes it again.
+
 The pending list is empty for `done` and `stopped`. Whatever ended the
 run, the calls without an output are the caller's to answer, and the
 transcript is valid input again once each has one.

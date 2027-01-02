@@ -791,6 +791,10 @@ type runner struct {
 	// before its dispatch reads as never handed over rather than as
 	// waiting for an answer it has had.
 	approved map[string]bool
+	// approvedWith are the arguments each approval of this run was given
+	// for, where they are not the call's own: a call that ends the run
+	// not handed to its tool is left pending with them.
+	approvedWith map[string]json.RawMessage
 	// prior is what the agent knew of the calls pending when the run
 	// started, so a call this run did not dispatch keeps the reason and
 	// the key an earlier run gave it.
@@ -1266,6 +1270,16 @@ func (r *runner) run(ctx context.Context, prompts openresponses.Items, approved 
 	r.mark = len(r.transcript)
 	r.arrived = continuedInputs(r.transcript)
 	r.ctxReserved = reservedFromContext(ctx)
+	// Set for all of them before any runs: a run that ends before it
+	// reaches a call leaves it as approved too.
+	for _, ap := range approved {
+		if ap.args != nil {
+			if r.approvedWith == nil {
+				r.approvedWith = map[string]json.RawMessage{}
+			}
+			r.approvedWith[ap.call.CallID] = ap.args
+		}
+	}
 	// Everything the run calls, transform, hooks, model and tools, can
 	// tell which run it serves.
 	ctx = ContextWithRunID(ctx, r.runID)
@@ -1396,6 +1410,12 @@ func (r *runner) pending() []PendingCall {
 			// decided nothing new.
 			p.Reason, p.Dispatched, p.IdempotencyKey, p.Args = before.Reason, before.Dispatched, before.IdempotencyKey, before.Args
 			p.Ran, p.RanWhere, p.Decision, p.Question = before.Ran, before.RanWhere, before.Decision, before.Question
+		}
+		if args, ok := r.approvedWith[call.CallID]; ok && p.Reason == PendingUndispatched {
+			p.Args = nil
+			if !sameArgs(args, orEmpty(nil, call.Arguments)) {
+				p.Args = args
+			}
 		}
 		if p.Tool == nil {
 			p.Tool = before.Tool
