@@ -25,6 +25,18 @@ versions may break the API.
 
 ### Fixed
 
+- An approval's arguments were lost when the call did not reach its tool. A
+  person approved a call with their own arguments (`ApproveWith`), or one a
+  hook had rewritten and held, and the process died or the run was aborted
+  before the dispatch: the call was pending with the model's arguments, and
+  the next resume ran those if the hook then allowed them. It now stays
+  pending with the arguments approved (`PendingCall.Args`), which is what
+  `BeforeToolCall` is shown and what an allow runs. A hook's rewrite of a
+  call nobody was asked about is made again, as before. A session an earlier
+  release wrote reads the same way, so a hook that rewrites may now be shown
+  arguments it had rewritten itself when it held the call: its rewrite has
+  to be safe to make twice. Arguments given to `ApproveWith` without saying
+  who decided (`Answer.WithBy`) are not kept over a death.
 - `session`: a call the record refused could still run. A process that
   stopped between the `reject` and its output left the call refused on
   the record, and an agent that had held it before the refusal could
