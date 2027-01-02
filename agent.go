@@ -978,11 +978,14 @@ func OutcomeUnknown(callID string) Answer {
 
 // Approve runs the pending call with the arguments it is pending with,
 // [PendingCall.Args], which a decision that held it, an approval that
-// did not reach its tool or a hand-off it may have run in gave it, else those the model gave.
+// did not reach its tool or a hand-off it may have run in gave it, else
+// those the model gave.
 func Approve(callID string) Answer { return Answer{CallID: callID} }
 
 // ApproveWith runs the pending call with args in place of the model's
-// and of any [PendingCall.Args].
+// and of any [PendingCall.Args]. Say who decided with [Answer.WithBy]:
+// a record takes arguments given by nobody for the policy's, and where
+// the process dies before the tool has the call they are not kept.
 func ApproveWith(callID string, args json.RawMessage) Answer {
 	return Answer{CallID: callID, Args: args}
 }

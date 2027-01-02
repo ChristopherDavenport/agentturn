@@ -28,7 +28,9 @@ versions may break the API.
   `BeforeToolCall` is shown and what an allow runs. A hook's rewrite of a
   call nobody was asked about is made again, as before. A session an earlier
   release wrote reads the same way, so a hook that rewrites may now be shown
-  arguments it had rewritten itself when it held the call.
+  arguments it had rewritten itself when it held the call: its rewrite has
+  to be safe to make twice. Arguments given to `ApproveWith` without saying
+  who decided (`Answer.WithBy`) are not kept over a death.
 - `session`: a call the record refused could still run. A process that
   stopped between the `reject` and its output left the call refused on
   the record, and an agent that had held it before the refusal could
