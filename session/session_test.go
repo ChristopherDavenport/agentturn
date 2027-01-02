@@ -139,6 +139,18 @@ func verifySources(t *testing.T, s *agentsession.Session, leaf string) {
 				break scan
 			}
 		}
+		// The format takes a resume that ended before it took up a call as
+		// written: nothing in context, no response, dispatch or decision.
+		if r.Start.Source == agentsession.SourceResume && !slices.ContainsFunc(r.Segment, func(e agentsession.Entry) bool {
+			switch e.(type) {
+			case *agentsession.ItemEntry, *agentsession.CompactionEntry, *agentsession.BranchSummaryEntry,
+				*agentsession.ResponseEntry, *agentsession.DispatchEntry, *agentsession.DecisionEntry:
+				return true
+			}
+			return false
+		}) {
+			continue
+		}
 		if r.Start.Source != want {
 			t.Errorf("run %s wrote source %s, its segment reads %s", r.RunID(), r.Start.Source, want)
 		}

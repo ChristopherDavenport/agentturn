@@ -5,6 +5,17 @@ All user-visible changes to this library. The format follows
 uses [Semantic Versioning](https://semver.org/); before v1.0.0 minor
 versions may break the API.
 
+## Unreleased
+
+### Fixed
+
+- `session`: a call the record refused could still run. A process that
+  stopped between the `reject` and its output left the call refused on
+  the record, and an agent that had held it before the refusal could
+  approve it: the tool ran, and no dispatch was written for it. The
+  recorder now refuses the dispatch with `agentsession.ErrCallRejected`,
+  so the tool does not run and the run ends with that error.
+
 ## v0.0.73 - 2027-01-02
 
 ### Fixed
