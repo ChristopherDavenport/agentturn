@@ -831,7 +831,9 @@ const (
 	// recorder registered before a subscriber that refused has already
 	// written the dispatch; see [ToolDispatch]. Nothing has decided to
 	// run it, so an approval of it through [Agent.Resume] is put to
-	// BeforeToolCall as the call would be in a run.
+	// BeforeToolCall as the call would be in a run, with
+	// [PendingCall.Args]: an approval given before the run ended did not
+	// run it, and what it was given for is what is put to the hook.
 	PendingUndispatched PendingReason = "undispatched"
 	// PendingUnknown: the call was found without an output in a
 	// transcript the agent was seeded with, so the loop cannot say
@@ -891,9 +893,12 @@ type PendingCall struct {
 	// Args are the arguments the call runs with when it is approved:
 	// for a call that may have run, those its last hand-off gave the
 	// tool, and for a deferred one, those the decision that held it
-	// rewrote them to, so an approval runs what was decided on. They
-	// are nil when they are the call's own, or the call was neither
-	// handed over nor rewritten. An approval runs the call with them
+	// rewrote them to, so an approval runs what was decided on. For a
+	// call approved that ended its run not handed to its tool they are
+	// the ones approved, the approver's own or the hold's. They are nil
+	// when they are the call's own, or nobody decided on others: a
+	// hook's rewrite of a call nobody was asked about is not kept, and
+	// the hook makes it again. An approval runs the call with them
 	// unless the answer carries its own.
 	Args json.RawMessage
 	// Ran is the output the call has where it ran, when a record shows

@@ -85,7 +85,7 @@ func (r *lateRig) settle() {
 // before.
 func TestATasksEndSaysItsCancelWasSent(t *testing.T) {
 	const url = "https://remote.example/a2a"
-	r := newLateRig(t, agentsession.NewMemoryStore(), reachedRecord(url, "task-1", "ctx-1", "subsession", ""))
+	r := newLateRig(t, readStore(t), reachedRecord(url, "task-1", "ctx-1", "subsession", ""))
 	r.work.finish(agenttool.TaskCancelled, "", reachedRecord(url, "task-1", "ctx-1", "", "sent"))
 	r.settle()
 	callees, err := r.s.Callees(r.s.Leaf())
@@ -106,7 +106,7 @@ func TestATasksEndSaysItsCancelWasSent(t *testing.T) {
 // given its result.
 func TestATasksEndAtTheCloseReachesTheResumedModel(t *testing.T) {
 	ctx := context.Background()
-	store := agentsession.NewMemoryStore()
+	store := readStore(t)
 	r := newLateRig(t, store, reachedRecord("https://remote.example/a2a", "task-1", "ctx-1", "subsession", ""))
 	cfg := r.a.Config()
 	cfg.RedeliverLate = r.rec.Redeliver

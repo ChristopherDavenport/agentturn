@@ -36,7 +36,7 @@ type answering struct {
 func newAnswering(t *testing.T, calls ...string) *answering {
 	t.Helper()
 	g := &answering{t: t, ctx: context.Background(), calls: calls, hook: map[string]string{}, during: map[string]func(context.Context){}}
-	g.store = &deadStore{Store: agentsession.NewMemoryStore()}
+	g.store = &deadStore{Store: readStore(t)}
 	rec, s, err := Start(g.ctx, g.store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -429,7 +429,7 @@ func TestARewindsOwedInputs(t *testing.T) {
 // runs the call again writes it and hands the input to the child.
 func TestAChildsInputOwedAtAClosedRunIsHandedBack(t *testing.T) {
 	ctx := context.Background()
-	store := &deadStore{Store: agentsession.NewMemoryStore()}
+	store := &deadStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)

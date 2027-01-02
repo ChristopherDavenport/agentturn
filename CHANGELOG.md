@@ -16,6 +16,12 @@ versions may break the API.
   asked. A run in progress is not ended for it: the agent's own fails at its
   next event and the next `Resume` closes it as cut, and a child's is not
   failed, so its tools can still run with nothing on the record.
+- `session`: `ReadLeft` gives what a record leaves to do at its leaf, for a
+  host that reads a session without resuming it: the last run and whether it
+  is open, was cut or had said all it had to, the pending calls, the inputs
+  owed and the tasks not over. A record with a run open reads as it will once
+  `Resume` has closed it. `ReadLeft` and `Left` are experimental, as
+  `OpenTask` is: they carry the tasks of agenttool RFC 0002, a draft.
 
 ### Changed
 
@@ -41,6 +47,18 @@ versions may break the API.
   them follow the outputs. A record that refuses the run above, or hangs on it
   for more than 5 seconds, leaves the conversation with the same outputs and
   the record possibly without them.
+- An approval's arguments were lost when the call did not reach its tool. A
+  person approved a call with their own arguments (`ApproveWith`), or one a
+  hook had rewritten and held, and the process died or the run was aborted
+  before the dispatch: the call was pending with the model's arguments, and
+  the next resume ran those if the hook then allowed them. It now stays
+  pending with the arguments approved (`PendingCall.Args`), which is what
+  `BeforeToolCall` is shown and what an allow runs. A hook's rewrite of a
+  call nobody was asked about is made again, as before. A session an earlier
+  release wrote reads the same way, so a hook that rewrites may now be shown
+  arguments it had rewritten itself when it held the call: its rewrite has
+  to be safe to make twice. Arguments given to `ApproveWith` without saying
+  who decided (`Answer.WithBy`) are not kept over a death.
 - `session`: a call the record refused could still run. A process that
   stopped between the `reject` and its output left the call refused on
   the record, and an agent that had held it before the refusal could

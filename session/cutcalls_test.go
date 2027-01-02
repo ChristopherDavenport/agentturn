@@ -67,7 +67,7 @@ func atNote(_ string, e agentsession.Entry) bool {
 func promptCut(t *testing.T, first []string, broke bool, die func(string, agentsession.Entry) bool) (*deadStore, string) {
 	t.Helper()
 	ctx := context.Background()
-	store := &deadStore{Store: agentsession.NewMemoryStore(), die: die}
+	store := &deadStore{Store: readStore(t), die: die}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -201,7 +201,7 @@ func TestACutResponseIsNotTakenForAllOfIt(t *testing.T) {
 func TestAnAbortedResponseIsNotSaidToBeCut(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	store := &deadStore{Store: agentsession.NewMemoryStore()}
+	store := &deadStore{Store: readStore(t)}
 	rec, s, err := Start(context.Background(), store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -231,7 +231,7 @@ func TestAnAbortedResponseIsNotSaidToBeCut(t *testing.T) {
 // reads the note as any session does.
 func TestACutChildIsToldOfTheCut(t *testing.T) {
 	ctx := context.Background()
-	store := &deadStore{Store: agentsession.NewMemoryStore()}
+	store := &deadStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)

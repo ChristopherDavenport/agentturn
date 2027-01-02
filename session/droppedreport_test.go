@@ -49,7 +49,7 @@ func TestADropWhileTheQueuedReportIsInFlight(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			store := agentsession.NewMemoryStore()
+			store := readStore(t)
 			rec, s, err := Start(ctx, store, agentsession.Header{})
 			if err != nil {
 				t.Fatal(err)

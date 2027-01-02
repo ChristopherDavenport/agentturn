@@ -384,7 +384,7 @@ func TestAForkedCallsChildIsRestoredAfterARestart(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			store := &cutStore{Store: agentsession.NewMemoryStore()}
+			store := &cutStore{Store: readStore(t)}
 			rec, s, err := Start(ctx, store, agentsession.Header{})
 			if err != nil {
 				t.Fatal(err)
@@ -654,7 +654,7 @@ func TestForkCallTakesUpAnAttemptThatNeverRan(t *testing.T) {
 // left as it was.
 func TestARestoredSecondAttemptIsFiledInItsOwnSession(t *testing.T) {
 	ctx := context.Background()
-	store := &cutStore{Store: agentsession.NewMemoryStore()}
+	store := &cutStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)

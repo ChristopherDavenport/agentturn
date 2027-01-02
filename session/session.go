@@ -2856,6 +2856,8 @@ func pendingCalls(s *agentsession.Session, opts []ReadOption) ([]agentturn.Pendi
 			// A held call runs, when approved, with the arguments the
 			// decision that held it gave it.
 			args = c.Args()
+		case p.Reason == agentturn.PendingUndispatched:
+			args = approvedArgs(c)
 		case !p.MayHaveRun():
 		case off != nil:
 			p.IdempotencyKey, args = off.IdempotencyKey(), off.DispatchedArgs()
@@ -2897,6 +2899,31 @@ func pendingCalls(s *agentsession.Session, opts []ReadOption) ([]agentturn.Pendi
 		out[len(out)-1].Notes = notes
 	}
 	return out, ranAt, nil
+}
+
+// approvedArgs returns the arguments c, a call that has not been handed to
+// its tool, was approved with, and "" when the record does not say anyone
+// decided on any: those in force when a proceed answered the call's hold,
+// and else those a decider other than the policy gave it. A rewrite after
+// that, or one of a call nobody was asked about, is a hook's, which it
+// makes again.
+func approvedArgs(c *agentsession.Call) string {
+	cur, approved, held := c.Call.Arguments, "", false
+	for _, d := range c.Decisions {
+		if len(d.Args) > 0 {
+			cur = string(d.Args)
+		}
+		switch d.Verdict {
+		case agentsession.VerdictHold:
+			approved, held = "", true
+		case agentsession.VerdictProceed:
+			if held || len(d.Args) > 0 && d.By != agentsession.ByPolicy {
+				approved = cur
+			}
+			held = false
+		}
+	}
+	return approved
 }
 
 // unansweredAt returns the calls on path, the session's path to its leaf,
@@ -5825,7 +5852,7 @@ func runItems(s *agentsession.Session, run *agentsession.Run, opts []ReadOption)
 // error naming its end.
 func recordedEnd(run *agentsession.Run, items openresponses.Items) *agentturn.RunEnd {
 	end := &agentturn.RunEnd{RunID: run.RunID(), Items: agentturn.Transcript(items)}
-	if run.End == nil || run.End.Ref == cutOffRef {
+	if run.End == nil || wasCut(run) {
 		// Cut: an answer the model gave before the cut stands.
 		if _, ok := end.Answer(); !ok {
 			return nil

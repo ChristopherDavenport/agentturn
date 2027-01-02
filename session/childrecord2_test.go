@@ -154,8 +154,8 @@ func TestACallRunAgainWithNoChildOnTheRecordIsNotRunAfresh(t *testing.T) {
 		}
 		opts []Option
 	}{
-		{name: "without child sessions", store: &dyingStore{cutStore: &cutStore{Store: agentsession.NewMemoryStore()}}, opts: []Option{WithoutChildSessions()}},
-		{name: "cut before the link", store: &dyingLinkStore{linkCutStore: &linkCutStore{Store: agentsession.NewMemoryStore()}}},
+		{name: "without child sessions", store: &dyingStore{cutStore: &cutStore{Store: readStore(t)}}, opts: []Option{WithoutChildSessions()}},
+		{name: "cut before the link", store: &dyingLinkStore{linkCutStore: &linkCutStore{Store: readStore(t)}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -348,7 +348,7 @@ func TestAChildsOwedInputIsHandedBackToIt(t *testing.T) {
 // that drains it carrying what check wants.
 func testOwedInputHandedBack(t *testing.T, steerWith openresponses.Item, check func(*testing.T, *agentsession.ItemEntry)) {
 	ctx := context.Background()
-	store := &cutStore{Store: agentsession.NewMemoryStore()}
+	store := &cutStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -492,7 +492,7 @@ func TestARecordedEndIsTheLastRunsOwn(t *testing.T) {
 func recordedChild(t *testing.T, cut bool) (*Recorder, string) {
 	t.Helper()
 	ctx := context.Background()
-	store := &cutStore{Store: agentsession.NewMemoryStore()}
+	store := &cutStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -607,7 +607,7 @@ func (s *openCounter) reset() {
 // which nothing writes, is read without taking the store's hold of it.
 func TestChildRecordReadsOnlyWhatItNeeds(t *testing.T) {
 	ctx := context.Background()
-	store := &openCounter{MemoryStore: agentsession.NewMemoryStore()}
+	store := &openCounter{MemoryStore: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)

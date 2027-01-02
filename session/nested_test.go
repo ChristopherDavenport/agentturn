@@ -53,7 +53,7 @@ func (callsRunCode) CreateStream(_ context.Context, req openresponses.Request, s
 // under its recorded ID and key, as its keyed tool's replay allows.
 func TestANestedCallMadeAgainAfterARestartKeepsItsIDAndKey(t *testing.T) {
 	ctx := context.Background()
-	store := &cutStore{Store: agentsession.NewMemoryStore()}
+	store := &cutStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
@@ -187,7 +187,7 @@ func (l lookupTool) Execute(context.Context, agenttool.Call) (agenttool.Result, 
 // a hook refused, the refusal with its reason, not only the text.
 func TestAReplayedNestedCallGivesItsResultWhole(t *testing.T) {
 	ctx := context.Background()
-	store := &cutStore{Store: agentsession.NewMemoryStore()}
+	store := &cutStore{Store: readStore(t)}
 	rec, s, err := Start(ctx, store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
