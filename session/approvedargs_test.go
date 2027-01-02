@@ -30,7 +30,7 @@ type approvedCall struct {
 
 func newApprovedCall(t *testing.T, hook *agentturn.ToolDecision) *approvedCall {
 	t.Helper()
-	g := &approvedCall{t: t, ctx: context.Background(), hook: hook, store: &deadStore{Store: agentsession.NewMemoryStore()}}
+	g := &approvedCall{t: t, ctx: context.Background(), hook: hook, store: &deadStore{Store: readStore(t)}}
 	rec, s, err := Start(g.ctx, g.store, agentsession.Header{})
 	if err != nil {
 		t.Fatal(err)
